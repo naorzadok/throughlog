@@ -42,8 +42,12 @@ class _Resp:
         return False
 
 
-def _chat_opener(capture: list | None = None, reply: str = "pong"):
-    """A fake urlopen for the chat endpoint that records each request and echoes a reply."""
+def _chat_opener(capture: list | None = None, reply: str = "pong", *,
+                 context_length: int = 0):
+    """A fake urlopen for a model server: records every request, echoes a chat reply, and
+    answers the context probe. Non-chat, non-probe URLs 404 — the same way llama.cpp's
+    server (which has no ``/api/show``) really behaves, so the probe's fallback is exercised
+    rather than papered over."""
     body = json.dumps({"choices": [{"message": {"content": reply}}]}).encode()
 
     def opener(req, timeout=None):
@@ -51,10 +55,20 @@ def _chat_opener(capture: list | None = None, reply: str = "pong"):
             capture.append({
                 "url": req.full_url,
                 "headers": {k.lower(): v for k, v in req.header_items()},
-                "body": json.loads(req.data.decode()),
+                "body": json.loads(req.data.decode()) if req.data else None,
             })
+        if req.full_url.endswith("/api/show"):
+            if not context_length:
+                raise urllib.error.HTTPError(req.full_url, 404, "no", {}, None)  # type: ignore[arg-type]
+            return _Resp(json.dumps(
+                {"model_info": {"llama.context_length": context_length}}).encode())
         return _Resp(body)
     return opener
+
+
+def _chats(capture: list) -> list[dict]:
+    """Just the chat requests from a capture log (the context probe is infrastructure)."""
+    return [c for c in capture if c["url"].endswith("/chat/completions")]
 
 
 def _cfg(**llm) -> dict:
@@ -85,10 +99,11 @@ class LocalClientWiring(unittest.TestCase):
                                                  local_model="nano")),
                       opener=_chat_opener(cap), sleep=lambda _: None)
         self.assertEqual(c.chat("s", "u"), "pong")
-        self.assertEqual(cap[0]["url"], "http://localhost:11434/v1/chat/completions")
-        self.assertEqual(cap[0]["body"]["model"], "nano")
-        self.assertEqual(cap[0]["headers"]["authorization"], "Bearer sk-local")
-        self.assertNotIn("http-referer", cap[0]["headers"])   # OpenRouter attribution dropped
+        sent = _chats(cap)[0]
+        self.assertEqual(sent["url"], "http://localhost:11434/v1/chat/completions")
+        self.assertEqual(sent["body"]["model"], "nano")
+        self.assertEqual(sent["headers"]["authorization"], "Bearer sk-local")
+        self.assertNotIn("http-referer", sent["headers"])     # OpenRouter attribution dropped
 
     def test_cloud_wire_keeps_referer_and_real_key(self):
         cap = []
@@ -107,7 +122,7 @@ class LocalClientWiring(unittest.TestCase):
                         opener=_chat_opener(), sleep=lambda _: None).chat("s", "u")
         self.assertEqual(out, "pong")
 
-    def test_hybrid_local_primary_cloud_fallback(self):
+    def test_hybrid_local_primary_cloud_fallback_when_EXPLICITLY_chosen(self):
         seen = []
         good = json.dumps({"choices": [{"message": {"content": "cloud"}}]}).encode()
 
@@ -118,6 +133,7 @@ class LocalClientWiring(unittest.TestCase):
             return _Resp(good)
 
         c = LLMClient(LLMConfig.from_config(_cfg(
+            mode="hybrid",                            # <- the deliberate opt-in
             provider="local", local_endpoint="http://localhost:11434", local_model="nano",
             model_fallback="cloud/model", api_key="k", base_url="https://openrouter.ai/api/v1")),
             opener=opener, sleep=lambda _: None)
@@ -126,12 +142,370 @@ class LocalClientWiring(unittest.TestCase):
         self.assertIn("openrouter.ai", seen[-1])      # fell back to cloud
         self.assertTrue(c.calls[-1].fallback_used)
 
+    def test_local_mode_NEVER_falls_back_to_cloud(self):
+        """The privacy guarantee. Same config as the hybrid test — a resolvable key and a
+        cloud model_fallback both present — but without an explicit `mode: hybrid` the cloud
+        hop must not exist. This is the inversion of the behaviour shipped in PR #2, where
+        leftover cloud config silently re-opened egress under a "local" label."""
+        seen = []
+
+        def opener(req, timeout=None):
+            seen.append(req.full_url)
+            raise urllib.error.URLError("refused")    # local is down; nothing may replace it
+
+        cfg = LLMConfig.from_config(_cfg(
+            provider="local", local_endpoint="http://127.0.0.1:8080", local_model="nano",
+            model_fallback="cloud/model", api_key="k", base_url="https://openrouter.ai/api/v1"))
+        self.assertEqual(cfg.mode, "local")           # derived, not hybrid
+        c = LLMClient(cfg, opener=opener, sleep=lambda _: None)
+        self.assertEqual(len(c._targets()), 1)
+        with self.assertRaises(LLMError):             # degrades instead of egressing
+            c.chat("s", "u")
+        self.assertTrue(seen, "expected the local endpoint to be tried")
+        for url in seen:
+            self.assertNotIn("openrouter.ai", url)
+        self.assertFalse(c.metrics_summary()["egressed"])
+
+    def test_local_mode_refuses_a_non_loopback_endpoint(self):
+        """`mode: local` pointed at a remote host must be refused before the send, not
+        quietly honoured — otherwise "local" is a label anyone can misapply."""
+        sent = []
+        cfg = LLMConfig.from_config(_cfg(
+            mode="local", local_endpoint="https://not-my-machine.example.com",
+            local_model="nano"))
+        self.assertFalse(cfg.is_local)                # honest: this is NOT in-machine
+        self.assertTrue(cfg.local_only)               # ...but the user asked for local-only
+        self.assertIn("not this machine", cfg.endpoint_problem())
+        c = LLMClient(cfg, opener=_chat_opener(sent), sleep=lambda _: None)
+        with self.assertRaises(LLMError) as ctx:
+            c.chat("s", "u")
+        self.assertIn("local-only", str(ctx.exception))
+        self.assertEqual(sent, [], "nothing may reach the wire")
+
     def test_pure_local_has_no_cloud_fallback_without_key(self):
         c = LLMClient(LLMConfig.from_config(_cfg(provider="local", local_model="nano",
                                                  model_fallback="cloud/model")))
         targets = c._targets()
         self.assertEqual(len(targets), 1)             # no key -> no cloud fallback target
         self.assertTrue(targets[0].is_local)
+
+    def test_explicit_mode_overrides_legacy_provider(self):
+        self.assertEqual(LLMConfig.from_config(_cfg(provider="local")).mode, "local")
+        self.assertEqual(LLMConfig.from_config(_cfg(provider="openrouter")).mode, "cloud")
+        self.assertEqual(LLMConfig.from_config(_cfg(mode="hybrid", provider="local")).mode,
+                         "hybrid")
+        self.assertEqual(LLMConfig.from_config(_cfg(mode="junk")).mode, "cloud")  # bad -> safe
+
+    def test_zero_address_is_not_loopback(self):
+        """0.0.0.0 is a bind address meaning "every interface"; as a destination it must not
+        be blessed as in-machine (that server is reachable from the whole LAN)."""
+        self.assertFalse(LLMConfig.from_config(_cfg(base_url="http://0.0.0.0:8080/v1")).is_local)
+
+    def test_metrics_record_the_host_that_answered(self):
+        c = LLMClient(LLMConfig.from_config(_cfg(provider="local", local_model="nano",
+                                                 local_endpoint="http://127.0.0.1:8080")),
+                      opener=_chat_opener(), sleep=lambda _: None)
+        c.chat("s", "u")
+        self.assertEqual(c.calls[-1].target_host, "127.0.0.1")
+        self.assertEqual(c.metrics_summary()["hosts"], ["127.0.0.1"])
+        self.assertFalse(c.metrics_summary()["egressed"])
+
+
+class ContextWindow(unittest.TestCase):
+    """The window contract. The first cut of this backend never established it: llama.cpp
+    ran at its own 2048 default while real prompts measured ~2.3k tokens before a 1.5k reply,
+    so every Phase-2 call overflowed — and because llama.cpp truncates the *reply* silently,
+    the journal simply came out looking like a keyless run."""
+
+    def test_serve_command_always_passes_n_ctx(self):
+        cmd = L.serve_command("m.gguf")
+        self.assertIn("--n_ctx", cmd)
+        self.assertEqual(cmd[cmd.index("--n_ctx") + 1], str(L.DEFAULT_N_CTX))
+        self.assertGreater(L.DEFAULT_N_CTX, 2048, "must beat llama.cpp's own default")
+        self.assertEqual(L.serve_command("m.gguf", n_ctx=4096)[-1], "4096")
+
+    def test_n_threads_is_a_passthrough_not_a_default(self):
+        self.assertNotIn("--n_threads", L.serve_command("m.gguf"))
+        cmd = L.serve_command("m.gguf", n_threads=10)
+        self.assertEqual(cmd[cmd.index("--n_threads") + 1], "10")
+
+    def test_ram_warning_only_when_it_will_not_fit(self):
+        self.assertEqual(L.ram_warning(8192, 2.8, total_gb=32.0), "")
+        warn = L.ram_warning(32768, 14.0, total_gb=16.0)
+        self.assertIn("16.0 GB RAM", warn)
+        self.assertEqual(L.ram_warning(8192, 0.0, total_gb=8.0), "")   # unknown size -> quiet
+
+    def test_probe_context_reads_our_own_launch(self):
+        with TemporaryDirectory() as td:
+            p = Path(td) / ".serve_status.json"
+            L.write_serve_status({"pid": os.getpid(), "endpoint": "http://127.0.0.1:8080",
+                                  "n_ctx": 8192}, p)
+            self.assertEqual(
+                L.probe_context("http://127.0.0.1:8080/v1", status_path=p), 8192)
+            # a different endpoint must not inherit that window
+            self.assertEqual(
+                L.probe_context("http://127.0.0.1:9999/v1", status_path=p,
+                                opener=_chat_opener()), 0)
+
+    def test_probe_context_reads_ollama(self):
+        with TemporaryDirectory() as td:
+            self.assertEqual(
+                L.probe_context("http://127.0.0.1:11434/v1", "qwen3:4b",
+                                opener=_chat_opener(context_length=40960),
+                                status_path=Path(td) / "none.json"), 40960)
+
+    def test_resolve_context_falls_back_low_never_high(self):
+        with TemporaryDirectory() as td:
+            none = Path(td) / "none.json"
+            self.assertEqual(L.resolve_context("http://127.0.0.1:8080", opener=_chat_opener(),
+                                               status_path=none), L.CONSERVATIVE_N_CTX)
+            self.assertEqual(L.resolve_context("http://127.0.0.1:8080", override=16384,
+                                               opener=_chat_opener(), status_path=none), 16384)
+
+    def test_an_assumed_window_is_reported_as_assumed(self):
+        """A bare llama.cpp server cannot report its window, so we guess low — and the guess
+        has to be visible, or a user silently runs an 8192 server at a quarter capacity."""
+        with TemporaryDirectory() as td:
+            none = Path(td) / "none.json"
+            self.assertEqual(
+                L.resolve_context_detail("http://127.0.0.1:8080", opener=_chat_opener(),
+                                         status_path=none),
+                (L.CONSERVATIVE_N_CTX, "assumed"))
+            self.assertEqual(
+                L.resolve_context_detail("http://127.0.0.1:8080", override=16384,
+                                         opener=_chat_opener(), status_path=none),
+                (16384, "config"))
+            self.assertEqual(
+                L.resolve_context_detail("http://127.0.0.1:11434/v1", "qwen3:4b",
+                                         opener=_chat_opener(context_length=40960),
+                                         status_path=none),
+                (40960, "server"))
+
+    def test_max_tokens_clamped_so_prompt_plus_reply_fits(self):
+        cap = []
+        c = LLMClient(LLMConfig.from_config(_cfg(
+            mode="local", local_endpoint="http://127.0.0.1:8080", local_model="nano",
+            local_context=2048)), opener=_chat_opener(cap), sleep=lambda _: None)
+        c.chat("s", "x" * 4000, max_tokens=1500)       # ~1000-token prompt
+        body = _chats(cap)[0]["body"]
+        self.assertLess(body["max_tokens"], 1500, "must shrink to fit the window")
+        prompt = sum(len(m["content"]) // 4 for m in body["messages"])
+        self.assertLessEqual(prompt + body["max_tokens"], 2048)
+
+    def test_cloud_max_tokens_is_never_touched(self):
+        cap = []
+        c = LLMClient(LLMConfig.from_config(_cfg(model="m", api_key="k")),
+                      opener=_chat_opener(cap), sleep=lambda _: None)
+        c.chat("s", "x" * 40000, max_tokens=1500)
+        self.assertEqual(_chats(cap)[0]["body"]["max_tokens"], 1500)
+
+    def test_auto_input_budget_derives_from_the_local_window(self):
+        """It used to size the budget from `llm.model` — the *cloud* model — even when every
+        prompt was going to a 2048-token local server."""
+        from throughlog.config import _resolve_input_budget, LOCAL_BUDGET_FRACTION
+        self.assertEqual(
+            _resolve_input_budget("auto", {"llm": {"mode": "local", "local_context": 8192,
+                                                   "local_endpoint": "http://127.0.0.1:8080"}}),
+            int(8192 * LOCAL_BUDGET_FRACTION))
+        # cloud is unchanged: the budget still comes from the model tier
+        self.assertEqual(_resolve_input_budget("auto", {"llm": {"model": "some/model:free"}}),
+                         6000)
+
+    def test_the_budget_leaves_room_for_the_estimator_being_wrong(self):
+        """The budget is denominated in est_tokens (len//4), which a real tokenizer beats by
+        ~1.43x on our path-heavy event lines (measured, see LOCAL_BUDGET_FRACTION). Half a
+        window has to survive that bias *and* still fit a full-size reply, or an over-window
+        400 comes back and the day degrades to the deterministic archive."""
+        from throughlog.config import _resolve_input_budget
+        window, reply, measured_bias = 8192, 1500, 1.43
+        budget = _resolve_input_budget(
+            "auto", {"llm": {"mode": "local", "local_context": window,
+                             "local_endpoint": "http://127.0.0.1:8080"}})
+        self.assertLessEqual(budget * measured_bias + reply, window)
+
+
+class ReplyHygieneAndRetry(unittest.TestCase):
+    def test_think_block_stripped_from_every_reply(self):
+        """Small local models think out loud. categorize.py tolerated it while hunting for
+        JSON; the prose callers did not, so reasoning landed verbatim in overview.md."""
+        c = LLMClient(LLMConfig.from_config(_cfg(provider="local", local_model="nano")),
+                      opener=_chat_opener(reply="<think>weighing it up</think>\nShipped auth."),
+                      sleep=lambda _: None)
+        self.assertEqual(c.chat("s", "u"), "Shipped auth.")
+
+    def test_think_only_reply_does_not_become_empty(self):
+        from throughlog.llm.client import strip_reasoning
+        self.assertEqual(strip_reasoning("<think>all of it</think>"), "all of it")
+        self.assertEqual(strip_reasoning("<think>cut off mid-thou"), "cut off mid-thou")
+        self.assertEqual(strip_reasoning("plain"), "plain")
+
+    def test_local_gets_a_far_longer_timeout_than_cloud(self):
+        """A cloud model silent for 10 minutes is dead; a CPU-bound local model is just slow.
+        Measured on this machine, one 2.3k-token entry prompt + 1.5k reply needs ~13 minutes
+        on a 4B Q4 — the cloud ceiling would kill Phase 2 calls that were working."""
+        seen: list[float | None] = []
+
+        def timing(req, timeout=None):
+            seen.append(timeout)
+            return _chat_opener()(req, timeout=timeout)
+
+        LLMClient(LLMConfig.from_config(_cfg(mode="local", local_model="nano",
+                                             local_endpoint="http://127.0.0.1:8080")),
+                  opener=timing, sleep=lambda _: None).chat("s", "u")
+        self.assertEqual(seen[-1], 1800.0)
+
+        seen.clear()
+        LLMClient(LLMConfig.from_config(_cfg(model="m", api_key="k")),
+                  opener=timing, sleep=lambda _: None).chat("s", "u")
+        self.assertEqual(seen[-1], 600.0)          # cloud unchanged
+
+    def test_local_target_is_tried_once_cloud_still_retries(self):
+        """A local server that refused the connection will refuse it again; retrying with
+        capped backoff turns a fast failure into a 30-minute stall (600s timeout x 3)."""
+        def dead(req, timeout=None):
+            hits.append(req.full_url)
+            raise urllib.error.URLError("refused")
+
+        hits: list[str] = []
+        with self.assertRaises(LLMError):
+            LLMClient(LLMConfig.from_config(_cfg(mode="local", local_model="nano",
+                                                 local_endpoint="http://127.0.0.1:8080")),
+                      opener=dead, sleep=lambda _: None).chat("s", "u")
+        self.assertEqual(len([h for h in hits if "chat/completions" in h]), 1)
+
+        hits.clear()
+        with self.assertRaises(LLMError):
+            LLMClient(LLMConfig.from_config(_cfg(model="m", api_key="k", max_retries=3)),
+                      opener=dead, sleep=lambda _: None).chat("s", "u")
+        self.assertEqual(len(hits), 3)                 # cloud retry unchanged
+
+
+class ServeLifecycle(unittest.TestCase):
+    def test_status_round_trip_and_dead_pid_reads_as_stopped(self):
+        with TemporaryDirectory() as td:
+            p = Path(td) / ".serve_status.json"
+            self.assertEqual(L.read_serve_status(p), {})
+            L.write_serve_status({"pid": os.getpid(), "n_ctx": 8192}, p)
+            self.assertTrue(L.read_serve_status(p)["running"])
+            L.write_serve_status({"pid": 999999999, "n_ctx": 8192}, p)
+            self.assertFalse(L.read_serve_status(p)["running"])
+            L.clear_serve_status(p)
+            self.assertEqual(L.read_serve_status(p), {})
+
+    def test_stop_is_a_no_op_when_nothing_of_ours_runs(self):
+        with TemporaryDirectory() as td:
+            p = Path(td) / ".serve_status.json"
+            L.write_serve_status({"pid": 999999999}, p)
+            self.assertFalse(L.stop_server(path=p))    # never signals a pid we didn't record
+
+    def test_serve_refuses_a_port_already_in_use(self):
+        """The dashboard's Serve button had no guard: each click spawned another 2.6 GB
+        loader that then failed to bind — detached, so the failure was invisible."""
+        if not L.have_llama_cpp():
+            self.skipTest("llama-cpp-python not installed")
+        import socket
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        s.listen(16)                                   # room for the probes, not just one
+        port = s.getsockname()[1]
+        try:
+            self.assertTrue(L.port_in_use("127.0.0.1", port))
+            with TemporaryDirectory() as td:
+                gguf = Path(td) / "m.gguf"
+                gguf.write_bytes(b"x")
+                with self.assertRaises(L.LocalError) as ctx:
+                    L.serve(gguf, port=port, status_path=Path(td) / ".serve_status.json")
+                self.assertIn("already in use", str(ctx.exception))
+        finally:
+            s.close()
+
+
+class DeadLocalModelDegradesWithoutEgress(unittest.TestCase):
+    """The whole pipeline against a local server that isn't running, with a cloud key and a
+    fallback model sitting right there in config.
+
+    This is the case the first cut got wrong in both directions at once: it degraded
+    correctly (which is why nobody noticed anything), and it degraded *by quietly calling
+    OpenRouter*. Both halves are asserted here — the deterministic output survives, and not
+    one byte was offered to a non-loopback host."""
+
+    def _events(self):
+        from throughlog.schema import make_event, FOCUS_SESSION
+        evs = []
+        for i in range(3):
+            ev = make_event(FOCUS_SESSION, kind="os", adapter="os_focus",
+                            ts_wall=f"2026-06-21T1{i}:00:00+03:00",
+                            payload={"anchor": f"window {i}", "process": "Code.exe",
+                                     "satellites": [], "duration_sec": 1800,
+                                     "mode": "producing",
+                                     "intent": {"label": f"unclear work {i}",
+                                                "method": "title", "confidence": 0.3}})
+            evs.append(ev)
+        return evs
+
+    def test_pipeline_degrades_deterministically_and_stays_on_this_machine(self):
+        from throughlog.categorize import categorize_events
+        from throughlog import synthesize as syn
+
+        attempted: list[str] = []
+
+        def dead(req, timeout=None):
+            attempted.append(req.full_url)
+            raise urllib.error.URLError("connection refused")
+
+        client = LLMClient(
+            LLMConfig.from_config(_cfg(
+                mode="local", local_endpoint="http://127.0.0.1:8080", local_model="nano",
+                api_key="a-real-cloud-key", model_fallback="some/cloud-model:free")),
+            opener=dead, sleep=lambda _: None)
+
+        projects = [{"id": "logger", "name": "ThroughLog", "description": "the pipeline"}]
+        events = categorize_events(self._events(), projects, client=client)
+
+        # C5: never dropped, never crashed — just unattributed.
+        self.assertEqual(len(events), 3)
+        self.assertTrue(all(e.attribution.method == "needs_review" for e in events))
+        self.assertTrue(all(not e.attribution.project_id for e in events))
+
+        events[0].attribution.project_id = "logger"        # give Phase 2 something to write
+        events[0].attribution.method = "signal_path"
+        events[0].attribution.confidence = 0.95
+        with TemporaryDirectory() as td:
+            run = syn.run(events, projects, journal_dir=td, client=client,
+                          today="2026-06-21")
+            archive = Path(td) / "project_logger" / "archive.md"
+            self.assertTrue(archive.is_file(), "deterministic archive must survive")
+            self.assertIn("### Sessions", archive.read_text(encoding="utf-8"))
+            self.assertTrue([p for p in run.projects if p.error],
+                            "the degrade should be reported, not silent")
+
+        # The privacy assertion. Every physical request — including the context probe and
+        # anything a fallback would have issued — went to loopback.
+        self.assertTrue(attempted, "the local target should at least have been tried")
+        for url in attempted:
+            self.assertRegex(url, r"^http://(127\.0\.0\.1|localhost|\[::1\]):", url)
+        self.assertFalse(client.metrics_summary()["egressed"])
+        self.assertEqual(client.metrics_summary()["hosts"], ["127.0.0.1"])
+
+
+class ModeSelectorUI(unittest.TestCase):
+    def test_selector_is_three_way(self):
+        out = S.settings_html({}, [], token="t")
+        for value in ('value="cloud"', 'value="local"', 'value="hybrid"'):
+            self.assertIn(value, out)
+
+    def test_hybrid_names_the_host_prompts_can_reach(self):
+        out = S.settings_html({"llm": {"mode": "hybrid", "base_url": "https://openrouter.ai/api/v1",
+                                       "model_fallback": "some/model"}}, [], token="t")
+        self.assertIn("can leave this machine", out)
+        self.assertIn("openrouter.ai", out)
+
+    def test_local_states_the_fallback_is_off(self):
+        out = S.settings_html({"llm": {"mode": "local",
+                                       "local_endpoint": "http://127.0.0.1:8080"}}, [],
+                              token="t")
+        self.assertIn("No prompt leaves this machine", out)
+        self.assertIn("fallback is disabled", out)
 
 
 class BuildClientKeylessLocal(unittest.TestCase):

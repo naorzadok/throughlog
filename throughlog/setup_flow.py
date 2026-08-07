@@ -131,8 +131,10 @@ _KEY_WHY = ("Enables the narrative journal — the overview, detailed entries, a
             "executive summary. Without a key ThroughLog still runs fully "
             "deterministically (archive + timeline); it just skips the prose. "
             "Prefer to keep everything on-machine? Skip the key and run a local model "
-            "instead (`tl local pull nemotron-3-nano-4b` + `tl local serve`, or point it "
-            "at Ollama) — no key, nothing leaves the box. See Settings → Local model.")
+            "instead (`tl local pull` + `tl local serve --use`, or point it at Ollama) "
+            "and set llm.mode=\"local\" — no key, and prompts are refused any destination "
+            "off this machine. Expect minutes per call on a CPU, so it suits the nightly "
+            "run better than interactive use. See Settings → Local model.")
 
 
 def plan_steps(state: SetupState) -> list[Step]:

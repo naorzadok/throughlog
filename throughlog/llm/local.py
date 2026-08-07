@@ -26,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -41,6 +42,21 @@ DEFAULT_PORT = 8080
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_ALIAS = "local"          # the model name our bundled server reports
 DEFAULT_QUANT = "Q4_K_M"
+
+# Context window, in tokens. llama.cpp's OWN default is 2048, which is far too small for
+# this pipeline: a real entry prompt measures ~2.3k tokens before its 1.5k-token reply, so
+# every Phase-2 call overflows — and llama.cpp fails asymmetrically, raising when the
+# *prompt* overflows but SILENTLY TRUNCATING the reply when only prompt+max_tokens does.
+# That combination produces a journal that looks like a keyless run, with no error anywhere,
+# which is exactly how the undersized window shipped unnoticed. So we always pass --n_ctx
+# explicitly and size it for the real workload.
+DEFAULT_N_CTX = 8192
+# What to assume when the window cannot be established: llama.cpp's own default. Guessing
+# LOW is the safe direction — it makes the pipeline chunk more than necessary, whereas
+# guessing high silently truncates output.
+CONSERVATIVE_N_CTX = 2048
+# Rough RAM cost of KV cache + overhead beyond the weights, per 1k of context.
+_KV_GB_PER_1K_CTX = 0.13
 
 
 class LocalError(RuntimeError):
@@ -326,18 +342,254 @@ def have_llama_cpp() -> bool:
 
 
 def serve_command(model_file: Path | str, *, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
-                  alias: str = DEFAULT_ALIAS) -> list[str]:
+                  alias: str = DEFAULT_ALIAS, n_ctx: int = DEFAULT_N_CTX,
+                  n_threads: int = 0) -> list[str]:
     """The argv to run llama-cpp-python's OpenAI-compatible server over ``model_file`` (pure —
-    so the exact command is testable and printable)."""
-    return [sys.executable, "-m", "llama_cpp.server", "--model", str(model_file),
-            "--host", host, "--port", str(port), "--model_alias", alias]
+    so the exact command is testable and printable). ``--n_ctx`` is always passed explicitly;
+    see ``DEFAULT_N_CTX`` for why inheriting llama.cpp's 2048 default silently breaks the
+    pipeline. ``n_threads`` is a passthrough for tuning (0 = llama.cpp's own default, which is
+    half the logical cores); on a CPU-only machine this is the one knob that measurably moves
+    throughput, and throughput is what decides whether a nightly run finishes."""
+    cmd = [sys.executable, "-m", "llama_cpp.server", "--model", str(model_file),
+           "--host", host, "--port", str(port), "--model_alias", alias,
+           "--n_ctx", str(int(n_ctx))]
+    if n_threads > 0:
+        cmd += ["--n_threads", str(int(n_threads))]
+    return cmd
+
+
+def total_ram_gb() -> float:
+    """Physical RAM in GiB, or 0.0 when it can't be determined. Stdlib only (``psutil`` is an
+    optional capture extra and must not become a requirement of the local backend)."""
+    try:
+        if hasattr(os, "sysconf") and "SC_PHYS_PAGES" in os.sysconf_names:  # type: ignore[attr-defined]
+            return (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1 << 30)
+        import ctypes                              # Windows: ask the kernel directly
+
+        class _MemStatus(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+        st = _MemStatus()
+        st.dwLength = ctypes.sizeof(_MemStatus)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))  # type: ignore[attr-defined]
+        return st.ullTotalPhys / (1 << 30)
+    except Exception:
+        return 0.0
+
+
+def ram_warning(n_ctx: int, approx_gb: float, *, total_gb: float | None = None) -> str:
+    """A caution when a context size looks unaffordable beside the model's own footprint, or
+    "" when it looks fine. Advisory only — we warn and proceed, never refuse: a heuristic has
+    no business blocking a user who knows their own machine. ``total_gb`` is injectable so
+    this stays testable without depending on the test runner's RAM."""
+    if approx_gb <= 0 or n_ctx <= 0:
+        return ""
+    total = total_ram_gb() if total_gb is None else total_gb
+    if total <= 0:
+        return ""
+    need = approx_gb + (n_ctx / 1000.0) * _KV_GB_PER_1K_CTX
+    if need <= total * 0.7:
+        return ""
+    return (f"~{need:.1f} GB needed to serve this model at n_ctx={n_ctx}, but this machine has "
+            f"~{total:.1f} GB RAM — it may swap badly or fail to load. Consider a smaller "
+            f"--n-ctx or a smaller model.")
+
+
+# --------------------------------------------------------------------------- #
+# Serve status — the heartbeat that makes the served window knowable
+# --------------------------------------------------------------------------- #
+# Mirrors the capture daemon's `data/daemon_status.json` + `server.capture_is_live` idiom:
+# whoever launches the server records what it launched, so every other surface (the budget
+# resolver, the dashboard card, `tl local status`, the nightly run) can answer "is a local
+# model up, and what window does it have?" without guessing.
+def serve_status_path(directory: Path | None = None) -> Path:
+    return (directory or models_dir()) / ".serve_status.json"
+
+
+def read_serve_status(path: Path | None = None) -> dict[str, Any]:
+    """The last recorded launch, annotated with a live ``running`` flag (the recorded pid is
+    re-checked, so a crashed server reads as stopped). Never raises — {} when unknown."""
+    try:
+        data = json.loads((path or serve_status_path()).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    data["running"] = pid_alive(int(data.get("pid") or 0))
+    return data
+
+
+def write_serve_status(data: dict[str, Any], path: Path | None = None) -> None:
+    """Record a launch. Best-effort — failing to write status must never fail a serve."""
+    p = path or serve_status_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def clear_serve_status(path: Path | None = None) -> None:
+    try:
+        (path or serve_status_path()).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def pid_alive(pid: int) -> bool:
+    """Is that process still around? Stdlib only, both platforms."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32          # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == 259           # STILL_ACTIVE
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:                            # exists, just not ours
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def port_in_use(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, *,
+                timeout: float = 0.4) -> bool:
+    """Is something already listening there? Guards the dashboard's Serve button, which used
+    to happily spawn a second 2.6 GB process that could then never bind."""
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def server_status(*, path: Path | None = None, host: str = DEFAULT_HOST,
+                  port: int = DEFAULT_PORT) -> dict[str, Any]:
+    """What the dashboard / CLI show: whether a local server is up, whether it is *ours*, and
+    the window it was launched with. ``foreign`` means the port is busy but not by a process
+    we recorded — so we must not claim its window and must not offer to stop it."""
+    status = read_serve_status(path)
+    listening = port_in_use(status.get("host") or host, int(status.get("port") or port))
+    ours = bool(status.get("running")) and listening
+    return {"running": ours, "listening": listening, "foreign": listening and not ours,
+            "pid": int(status.get("pid") or 0), "endpoint": status.get("endpoint", ""),
+            "model": status.get("model", ""), "alias": status.get("alias", ""),
+            "n_ctx": int(status.get("n_ctx") or 0) if ours else 0,
+            "host": status.get("host") or host, "port": int(status.get("port") or port)}
+
+
+def stop_server(*, path: Path | None = None) -> bool:
+    """Terminate a server we launched. Returns whether one was actually stopped; only ever
+    signals a pid we recorded ourselves, never a foreign listener on the same port."""
+    status = read_serve_status(path)
+    pid = int(status.get("pid") or 0)
+    if not status.get("running") or pid <= 0:
+        clear_serve_status(path)
+        return False
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, timeout=15)
+        else:
+            import signal
+            os.kill(pid, signal.SIGTERM)
+    except Exception:
+        return False
+    clear_serve_status(path)
+    return True
+
+
+# --------------------------------------------------------------------------- #
+# Context discovery — never assume the window
+# --------------------------------------------------------------------------- #
+def probe_context(endpoint: str, model: str = "", *, opener: Callable[..., Any] | None = None,
+                  status_path: Path | None = None) -> int:
+    """Best-known context window (in tokens) of the server at ``endpoint``, or 0 if unknown.
+
+    ``GET /v1/models`` is deliberately NOT consulted: llama-cpp-python's implementation of it
+    returns ids only and carries no window, so it cannot answer this question. Instead:
+      1. our own bundled server — we launched it, so the ``--n_ctx`` we passed is recorded in
+         the serve-status heartbeat and is authoritative;
+      2. Ollama — ``POST /api/show`` reports ``model_info["<arch>.context_length"]``;
+      3. unknown (0) — the caller falls back to ``CONSERVATIVE_N_CTX`` rather than guess high.
+    Never raises; an unreachable or surprising server simply yields 0."""
+    root = endpoint.rstrip("/").removesuffix("/v1")
+    status = read_serve_status(status_path)
+    if status.get("running") and str(status.get("endpoint", "")).rstrip("/") == root:
+        try:
+            return int(status.get("n_ctx") or 0)
+        except (TypeError, ValueError):
+            return 0
+    opener = opener or urllib.request.urlopen
+    try:
+        req = urllib.request.Request(f"{root}/api/show", method="POST",
+                                     data=json.dumps({"model": model}).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+        with opener(req, timeout=2) as resp:
+            info = json.loads(resp.read().decode("utf-8", "replace")).get("model_info") or {}
+        for key, val in info.items():
+            if key.endswith(".context_length"):
+                return int(val)
+    except Exception:
+        return 0
+    return 0
+
+
+def resolve_context_detail(endpoint: str, model: str = "", *, override: int = 0,
+                           opener: Callable[..., Any] | None = None,
+                           status_path: Path | None = None) -> tuple[int, str]:
+    """``(window, source)`` where source is ``"config"`` (an explicit ``llm.local_context``),
+    ``"server"`` (discovered), or ``"assumed"`` (nothing could tell us, so the conservative
+    floor). The source matters as much as the number: an *assumed* 2048 against a server
+    actually serving 8192 wastes three quarters of the window on every call, and the only
+    way a user ever finds that out is if we say so."""
+    if override and override > 0:
+        return int(override), "config"
+    found = probe_context(endpoint, model, opener=opener, status_path=status_path)
+    return (found, "server") if found else (CONSERVATIVE_N_CTX, "assumed")
+
+
+def resolve_context(endpoint: str, model: str = "", *, override: int = 0,
+                    opener: Callable[..., Any] | None = None,
+                    status_path: Path | None = None) -> int:
+    """The window to budget against: an explicit ``llm.local_context`` override, else what the
+    server tells us, else the conservative floor. Always returns a usable positive number, so
+    callers never have to handle "unknown"."""
+    return resolve_context_detail(endpoint, model, override=override, opener=opener,
+                                  status_path=status_path)[0]
 
 
 def serve(model_file: Path | str, *, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
-          alias: str = DEFAULT_ALIAS, detach: bool = False) -> subprocess.Popen:
+          alias: str = DEFAULT_ALIAS, detach: bool = False, n_ctx: int = DEFAULT_N_CTX,
+          n_threads: int = 0, status_path: Path | None = None) -> subprocess.Popen:
     """Launch the bundled server over ``model_file``. Raises ``LocalError`` when the optional
-    dependency or the file is missing. ``detach`` starts it in the background (for the
-    dashboard); otherwise it runs in the foreground (Ctrl+C to stop)."""
+    dependency or the file is missing, or when the port is already taken (spawning a second
+    loader just burns gigabytes and then fails to bind, invisibly, when detached). ``detach``
+    starts it in the background (for the dashboard); otherwise it runs in the foreground
+    (Ctrl+C to stop). The launch — including ``n_ctx`` — is recorded so the rest of the
+    product can size prompts against the window this server actually has."""
     if not have_llama_cpp():
         raise LocalError('llama-cpp-python is not installed — run: pip install "throughlog[local]" '
                          "(no C/C++ compiler? add: --extra-index-url "
@@ -345,13 +597,23 @@ def serve(model_file: Path | str, *, host: str = DEFAULT_HOST, port: int = DEFAU
                          "Or use Ollama and point local_endpoint at http://localhost:11434.")
     if not Path(model_file).is_file():
         raise LocalError(f"model file not found: {model_file} — run `tl local pull` first.")
-    cmd = serve_command(model_file, host=host, port=port, alias=alias)
+    if port_in_use(host, port):
+        raise LocalError(f"port {port} on {host} is already in use — a local model server is "
+                         f"probably already running (`tl local status`). Stop it first, or "
+                         f"pass --port to serve a second model.")
+    cmd = serve_command(model_file, host=host, port=port, alias=alias, n_ctx=n_ctx,
+                        n_threads=n_threads)
     kwargs: dict[str, Any] = {}
     if detach and os.name == "nt":
         kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS|NEW_PROCESS_GROUP
     elif detach:
         kwargs["start_new_session"] = True
-    return subprocess.Popen(cmd, **kwargs)
+    proc = subprocess.Popen(cmd, **kwargs)
+    write_serve_status({"pid": proc.pid, "host": host, "port": port, "alias": alias,
+                        "n_ctx": int(n_ctx), "model": str(model_file),
+                        "endpoint": endpoint_url(host, port), "started": time.time()},
+                       status_path)
+    return proc
 
 
 def endpoint_url(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> str:
@@ -363,10 +625,13 @@ def endpoint_url(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> str:
 # --------------------------------------------------------------------------- #
 # Config write — reuse the guarded chokepoint (no new config path)
 # --------------------------------------------------------------------------- #
-def configure(*, endpoint: str, model: str, config_path: str | Path | None = None) -> dict[str, Any]:
-    """Point config at a local model: provider=local + local_endpoint + local_model, written
-    through the same known-keys-only ``appconfig.update_llm`` chokepoint the dashboard uses."""
+def configure(*, endpoint: str, model: str, mode: str = "local",
+              config_path: str | Path | None = None) -> dict[str, Any]:
+    """Point config at a local model: mode + provider=local + local_endpoint + local_model,
+    written through the same known-keys-only ``appconfig.update_llm`` chokepoint the dashboard
+    uses. ``mode`` defaults to ``"local"`` — choosing a local model means no egress unless the
+    caller explicitly asks for ``"hybrid"``."""
     from throughlog import appconfig
     return appconfig.update_llm(
-        {"provider": "local", "local_endpoint": endpoint, "local_model": model},
+        {"mode": mode, "provider": "local", "local_endpoint": endpoint, "local_model": model},
         config_path=config_path)

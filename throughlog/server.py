@@ -780,12 +780,14 @@ def local_settings_card(cfg: dict[str, Any], token: str, *,
     with progress), test the connection. Composes the pure detectors above + the shared form
     helpers; config writes go through the same guarded ``appconfig.update_llm`` chokepoint."""
     from throughlog.llm import local as L
+    from throughlog.llm.client import _derive_mode
     md = models_dir or L.models_dir()
     llm = cfg.get("llm") or {}
-    is_local = str(llm.get("provider", "")).lower() == "local"
+    is_local = _derive_mode(llm.get("mode"), str(llm.get("provider", "") or "")) != "cloud"
     choices = local_model_choices(cfg, md, opener=opener)
     reg = L.load_registry()
     status = read_pull_status(md)
+    srv = L.server_status()
 
     parts = ['<section class="card"><h2 class="sech" style="margin-top:0">Local model '
              '<span class="empty" style="font-weight:400">(no key — nothing leaves your '
@@ -798,6 +800,22 @@ def local_settings_card(cfg: dict[str, Any], token: str, *,
            f'<code>{html.escape(str(llm.get("local_endpoint", "")))}</code>' if is_local else "")
     parts.append(f'<p class="meta">Backend now: '
                  f'<code>{html.escape(str(llm.get("provider", "openrouter")))}</code>{cur}</p>')
+
+    # Live server state. Without this the Serve button was fire-and-forget: a detached
+    # process with no visible outcome, so the only way to know it had failed was that the
+    # journal quietly came out deterministic.
+    if srv["running"]:
+        parts.append(
+            f'<p class="ok">Model server running (pid {srv["pid"]}) at '
+            f'<code>{html.escape(srv["endpoint"])}/v1</code> — context window '
+            f'<b>{srv["n_ctx"]}</b> tokens.'
+            '<form method="post" action="/settings/local/stop" style="display:inline">'
+            + _hidden_token(token) +
+            '<button class="btn" style="margin-left:8px">Stop server</button></form></p>')
+    elif srv["foreign"]:
+        parts.append(f'<p class="note">Something is already listening on port '
+                     f'{srv["port"]} that we did not start — we will not touch it. '
+                     f'If that is your own model server, point the endpoint at it above.</p>')
 
     if status and status.get("state") == "downloading":
         done, total = int(status.get("done", 0)), int(status.get("total", 0))
@@ -825,8 +843,10 @@ def local_settings_card(cfg: dict[str, Any], token: str, *,
             '<span class="fld"><label for="choice">Detected models</label>'
             f'<select id="choice" name="choice">{opts}</select></span>'
             '<button class="btn primary">Use selected</button> '
-            '<button class="btn" formaction="/settings/local/test">Test connection</button> '
-            '<button class="btn" formaction="/settings/local/serve">Start local server</button>'
+            '<button class="btn" formaction="/settings/local/test">Test connection</button>'
+            + ('' if srv["running"] else
+               ' <button class="btn" formaction="/settings/local/serve">'
+               'Start local server</button>') +
             '</form>')
     else:
         parts.append('<p class="empty" style="font-size:13px">No local models detected yet — '
@@ -851,6 +871,28 @@ def local_settings_card(cfg: dict[str, Any], token: str, *,
         '<code>pip install "throughlog[local]"</code>; Ollama models need no serve step.</p>'
         '</section>')
     return "".join(parts)
+
+
+def _mode_notice(mode: str, llm: dict[str, Any]) -> str:
+    """The one-line consequence of the selected egress mode, in plain language.
+
+    Hybrid is the mode that can surprise someone — it is the only one where prompts leave the
+    machine without the user picking "cloud" — so it names the host they will go to rather
+    than saying something vague about "a fallback"."""
+    if mode == "local":
+        endpoint = str(llm.get("local_endpoint", "") or "")
+        return ('<p class="ok" style="font-size:13px">No prompt leaves this machine. The cloud '
+                f'fallback is disabled while this is selected. Model server: '
+                f'<code>{html.escape(endpoint or "not set")}</code></p>')
+    if mode == "hybrid":
+        from throughlog.llm.client import _host_of
+        host = _host_of(str(llm.get("base_url", "") or "")) or "the configured base URL"
+        fb = str(llm.get("model_fallback", "") or "(no fallback model set)")
+        return ('<p class="note" style="font-size:13px">Prompts <b>can leave this machine</b>: '
+                f'when the local model fails or is not running, they are sent to '
+                f'<code>{html.escape(host)}</code> as <code>{html.escape(fb)}</code>. '
+                'Choose <b>Local only</b> if that is not what you want.</p>')
+    return ""
 
 
 def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
@@ -898,19 +940,21 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
     parts = ["<h1>Settings</h1>", banner]
 
     # -- LLM (cloud / advanced) --
-    prov_cur = str(llm.get("provider", "openrouter")).lower()
+    from throughlog.llm.client import _derive_mode
+    mode_cur = _derive_mode(llm.get("mode"), str(llm.get("provider", "") or ""))
     parts.append(
         '<section class="card"><h2 class="sech" style="margin-top:0">Language model'
         '</h2>'
-        '<p class="empty" style="font-size:13px">Pick <b>Cloud</b> for a hosted model (needs a '
-        'key) or <b>Local</b> to run on this machine (set up in the next card — no key, no '
-        'egress). For a <b>hybrid</b>, choose Local and set a cloud <i>fallback model</i> + key '
-        'below.</p>'
+        '<p class="empty" style="font-size:13px">Where your prompts are allowed to go. '
+        '<b>Local</b> is enforced, not just preferred: with it selected, a prompt addressed '
+        'anywhere but this machine is refused before it is sent — even if a key and a '
+        'fallback model are configured below.</p>'
+        + _mode_notice(mode_cur, llm) +
         '<form method="post" action="/settings/llm">' + _hidden_token(token) +
-        _select("provider", "Backend",
-                "local" if prov_cur == "local" else "cloud",
-                [("cloud", "Cloud — OpenRouter / OpenAI-compatible"),
-                 ("local", "Local — a model on this machine")]) +
+        _select("mode", "Where prompts may go", mode_cur,
+                [("cloud", "Cloud — a hosted model (needs a key)"),
+                 ("local", "Local only — this machine, nothing leaves it"),
+                 ("hybrid", "Hybrid — local first, cloud when local fails")]) +
         f'<span class="fld"><label for="api_key">API key '
         f'<span class="empty" style="font-weight:400">(cloud / fallback only)</span></label>'
         f'<input type="password" id="api_key" name="api_key" autocomplete="off" '
@@ -1490,12 +1534,16 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                         "base_url": field("base_url").strip() or None,
                         "model_fallback": field("model_fallback").strip(),
                     }
-                    mode = field("provider").strip().lower()
-                    if mode == "local":
-                        patch["provider"] = "local"
-                    elif mode == "cloud":          # leave a non-openrouter cloud provider intact
-                        cur = str((self._cfg().get("llm") or {}).get("provider", "")).lower()
-                        patch["provider"] = "openrouter" if cur in ("", "local") else cur
+                    mode = field("mode").strip().lower()
+                    if mode in ("local", "hybrid", "cloud"):
+                        patch["mode"] = mode
+                        # `provider` still names the wire dialect; keep the two consistent so
+                        # a config written here reads the same to an older/other caller.
+                        if mode == "cloud":        # leave a non-openrouter cloud provider intact
+                            cur = str((self._cfg().get("llm") or {}).get("provider", "")).lower()
+                            patch["provider"] = "openrouter" if cur in ("", "local") else cur
+                        else:
+                            patch["provider"] = "local"
                     effort = field("reasoning_effort").strip().lower()
                     if effort in ("", "low", "medium", "high"):
                         patch["reasoning_effort"] = effort     # "" clears -> default
@@ -1516,6 +1564,8 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                     self._handle_local_test()
                 elif path == "/settings/local/serve":
                     self._handle_local_serve()
+                elif path == "/settings/local/stop":
+                    self._handle_local_stop()
                 elif path == "/settings/privacy":
                     patch = {
                         "capture_diffs": "capture_diffs" in form,
@@ -1640,22 +1690,42 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                 self._render_settings(error=f"Test failed — {verdict}", code=200)
 
         def _handle_local_serve(self) -> None:
-            """Best-effort launch of the bundled server over the first downloaded model, so a
-            non-technical user can close the loop without a terminal."""
+            """Launch the bundled server over the first downloaded model, so a non-technical
+            user can close the loop without a terminal.
+
+            ``L.serve`` refuses when the port is already taken — without that guard a second
+            click silently started another process that loaded ~2.6 GB and then failed to
+            bind, invisibly, because it is detached and its stderr goes nowhere."""
             from throughlog.llm import local as L
+            srv = L.server_status()
+            if srv["running"]:
+                self._render_settings(
+                    note=f"A local server is already running (pid {srv['pid']}) at "
+                         f"{srv['endpoint']}/v1 with n_ctx={srv['n_ctx']}.")
+                return
             inst = L.installed_models()
             if not inst:
                 self._render_settings(error="No downloaded model to serve — download one first "
                                             "(Ollama models need no serve step).", code=400)
                 return
             try:
-                L.serve(inst[0]["file"], detach=True)
+                L.serve(inst[0]["file"], detach=True, n_ctx=L.DEFAULT_N_CTX)
                 L.configure(endpoint=_BUNDLED_ENDPOINT, model=L.DEFAULT_ALIAS)
                 self._render_settings(
                     note=f"Starting local server for {Path(inst[0]['file']).name} at "
-                         f"{_BUNDLED_ENDPOINT}/v1 — give it a moment, then Test connection.")
+                         f"{_BUNDLED_ENDPOINT}/v1 (n_ctx={L.DEFAULT_N_CTX}) — give it a moment "
+                         f"to load, then Test connection.")
             except L.LocalError as exc:
                 self._render_settings(error=str(exc), code=400)
+
+        def _handle_local_stop(self) -> None:
+            """Stop a server we started. Only ever signals a pid we recorded ourselves, so a
+            model server the user runs in their own terminal is never killed from here."""
+            from throughlog.llm import local as L
+            if L.stop_server():
+                self._render_settings(note="Local model server stopped.")
+            else:
+                self._render_settings(error="No local server of ours is running.", code=400)
 
         # -- POST helpers --------------------------------------------------- #
         def _handle_ask(self, question: str) -> None:

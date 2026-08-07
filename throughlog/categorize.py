@@ -34,7 +34,7 @@ from throughlog.schema import (
     IDLE_START, IDLE_END, LONG_RUN, AGENT_REPORT,
 )
 from throughlog.privacy.redactors import normalize_home_paths
-from throughlog.llm.client import LLMError
+from throughlog.llm.client import LLMError, strip_reasoning
 from throughlog.llm.prompts import build_categorize_prompt
 
 THRESHOLD = 0.51
@@ -265,10 +265,15 @@ def event_summary(ev: NormalizedEvent, index: int) -> str:
 
 def _extract_json_object(raw: str) -> dict[str, Any] | None:
     """Best-effort JSON-object recovery from a model reply: strip <think> traces
-    and code fences, then take the outermost {...}."""
+    and code fences, then take the outermost {...}.
+
+    The reasoning strip is shared with every other caller (``client.strip_reasoning``, applied
+    to all replies) rather than reimplemented here — this call is now belt-and-braces for a
+    reply that reached us by some other route, and it handles the unterminated-block case the
+    old local regex silently passed through."""
     if not raw:
         return None
-    text = re.sub(r"<think>.*?</think>", "", raw, flags=re.S | re.I).strip()
+    text = strip_reasoning(raw).strip()
     if "```" in text:
         m = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
         if m:
