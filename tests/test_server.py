@@ -670,6 +670,27 @@ class ControlBar(unittest.TestCase):
         self.assertIn("/action/quit", out)
         self.assertIn("Quit app", out)
 
+    def test_no_capture_anywhere_says_start_it(self):
+        out = server.control_bar_html("t", has_capture=False, paused=False)
+        self.assertIn("tl up", out)
+        self.assertIn("not running", out)
+
+    def test_capture_elsewhere_points_at_tray_not_tl_up(self):
+        # Capture is live in another process (the tray): don't tell the user to run
+        # `tl up` (they effectively have) — point them at the tray to pause/resume.
+        out = server.control_bar_html("t", has_capture=False, paused=False,
+                                      capture_elsewhere=True)
+        self.assertIn("tray", out)
+        self.assertNotIn("tl up", out)
+        self.assertNotIn("/action/pause", out)   # this window can't control it
+
+    def test_has_capture_hides_both_footer_notes(self):
+        out = server.control_bar_html("t", has_capture=True, paused=False,
+                                      capture_elsewhere=True)
+        self.assertIn("/action/pause", out)      # real control instead
+        self.assertNotIn("tl up", out)
+        self.assertNotIn("in the ThroughLog tray", out)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -642,10 +642,15 @@ def _reasoning_select(current: Any) -> str:
 
 
 def control_bar_html(token: str, *, has_capture: bool, paused: bool,
-                     can_quit: bool = False) -> str:
+                     can_quit: bool = False, capture_elsewhere: bool = False) -> str:
     """The Overview action bar: Pause/Resume (only when capture is running here),
     Synthesize now (always), and Quit the app (only when ``tl up`` is the running
-    process — the fool-proof stop when it was launched detached with no console)."""
+    process — the fool-proof stop when it was launched detached with no console).
+
+    ``capture_elsewhere`` is True when a *different* ThroughLog process (the tray or a
+    headless ``tl capture``) owns the live capture: this window can't Pause/Resume it,
+    but capture IS running, so the footer must say that rather than the misleading
+    "not running — start it with tl up" (which the user has, in effect, already done)."""
     parts = ['<section class="card controls">']
     if has_capture:
         act = "/action/resume" if paused else "/action/pause"
@@ -664,8 +669,13 @@ def control_bar_html(token: str, *, has_capture: bool, paused: bool,
             'onclick="return confirm(\'Stop capturing and close the app?\')">'
             'Quit app</button></form>')
     if not has_capture:
-        parts.append('<span class="empty" style="font-size:13px">capture not running '
-                     'here — start it with <code>tl up</code></span>')
+        if capture_elsewhere:
+            parts.append('<span class="empty" style="font-size:13px">capture is running '
+                         'in the ThroughLog tray — pause or resume it from the tray '
+                         'icon</span>')
+        else:
+            parts.append('<span class="empty" style="font-size:13px">capture not running '
+                         '— start it with <code>tl up</code></span>')
     parts.append('</section>')
     return "".join(parts)
 
@@ -1436,8 +1446,11 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
 
         def _render_overview(self, *, question: str = "", ans_html: str = "") -> None:
             projects_nav = discover_projects(journal_dir, registry)
-            controls = control_bar_html(token, has_capture=ctrl.has_capture,
-                                        paused=ctrl.paused(), can_quit=ctrl.can_quit)
+            controls = control_bar_html(
+                token, has_capture=ctrl.has_capture, paused=ctrl.paused(),
+                can_quit=ctrl.can_quit,
+                capture_elsewhere=(not ctrl.has_capture
+                                   and capture_is_live(data_dir_path)))
             ask = ask_box_html(token, question=question, answer_html=ans_html)
             body = overview_html(journal_dir, projects_nav, controls_html=controls,
                                  chart_svg=self._chart_svg(), ask_html=ask)
