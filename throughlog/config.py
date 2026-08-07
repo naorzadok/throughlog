@@ -134,11 +134,34 @@ def local_input_budget(config: dict[str, Any]) -> int:
     return max(512, int(window * LOCAL_BUDGET_FRACTION))
 
 
+def cap_to_local_window(budget: int, config: dict[str, Any]) -> int:
+    """A hand-set ``max_input_tokens``, held to what the local server can actually accept.
+
+    ``"auto"`` derives from the window (``local_input_budget``), but an explicit integer used
+    to be honoured verbatim — so ``max_input_tokens: 6000`` against an 8192-token local server
+    produced a prompt *estimated* at 6000 and *delivered* at ~8600 (see
+    ``LOCAL_BUDGET_FRACTION`` for the bias), which llama.cpp rejects outright with a 400.
+    Nothing downstream recovers that: ``LLMClient._fit_tokens`` clamps the *reply*, and here it
+    is the prompt that overflows, so every call fails and the whole day degrades to the
+    deterministic archive. A budget the server cannot accept is not a preference, it is a
+    broken run — so the number is capped rather than obeyed, and the CLI preflight says so.
+
+    Only ever shrinks, and only when prompts are going to a local server: the cloud path and
+    the ``<= 0`` legacy condense path are byte-identical."""
+    if budget <= 0:
+        return budget
+    llm = config.get("llm", {}) or {}
+    from throughlog.llm.client import _derive_mode
+    if _derive_mode(llm.get("mode"), str(llm.get("provider", "") or "")) == "cloud":
+        return budget
+    return min(budget, local_input_budget(config))
+
+
 def _resolve_input_budget(raw: Any, config: dict[str, Any]) -> int:
     """Map the ``max_input_tokens`` config value to an int budget: ``"auto"`` -> tier
     (via ``budget_for_model`` on ``llm.model``, or the discovered window when the prompts
-    are going to a local server); an int/number -> itself; junk -> 0 (the legacy condense
-    path, byte-identical)."""
+    are going to a local server); an int/number -> itself, capped to the local window when
+    there is one; junk -> 0 (the legacy condense path, byte-identical)."""
     if isinstance(raw, str):
         if raw.strip().lower() == "auto":
             llm = config.get("llm", {}) or {}
@@ -147,13 +170,17 @@ def _resolve_input_budget(raw: Any, config: dict[str, Any]) -> int:
                 return local_input_budget(config)
             return budget_for_model(llm.get("model", ""))
         try:
-            return int(raw.strip())
+            explicit = int(raw.strip())
         except ValueError:
             return 0
-    try:
-        return max(0, int(raw))
-    except (TypeError, ValueError):
-        return 0
+    else:
+        try:
+            explicit = max(0, int(raw))
+        except (TypeError, ValueError):
+            return 0
+    # Capped outside the try: a probe failure inside must not be mistaken for junk input
+    # and silently turn the budget off.
+    return cap_to_local_window(explicit, config)
 
 
 def synthesis_options_from(config: dict[str, Any] | None = None):

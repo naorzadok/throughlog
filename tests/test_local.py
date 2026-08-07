@@ -324,6 +324,82 @@ class ContextWindow(unittest.TestCase):
         self.assertLessEqual(budget * measured_bias + reply, window)
 
 
+class AnExplicitBudgetStillHasToFitTheWindow(unittest.TestCase):
+    """LOCAL_BUDGET_FRACTION only ever applied to `max_input_tokens: "auto"`. A hand-set
+    integer went through untouched, so it could name a prompt the server rejects outright —
+    and _fit_tokens cannot rescue that, because it clamps the reply and the prompt is what
+    overflows. The budget is capped instead."""
+
+    LOCAL = {"mode": "local", "local_context": 8192,
+             "local_endpoint": "http://127.0.0.1:8080"}
+
+    def test_an_oversized_explicit_budget_is_capped(self):
+        from throughlog.config import _resolve_input_budget, local_input_budget
+        cfg = {"llm": dict(self.LOCAL)}
+        self.assertEqual(_resolve_input_budget(6000, cfg), local_input_budget(cfg))
+
+    def test_the_string_form_is_capped_too(self):
+        """Config written by hand says "6000"; the dashboard writes an int. Same wall."""
+        from throughlog.config import _resolve_input_budget, local_input_budget
+        cfg = {"llm": dict(self.LOCAL)}
+        self.assertEqual(_resolve_input_budget(" 6000 ", cfg), local_input_budget(cfg))
+
+    def test_a_budget_that_already_fits_is_left_alone(self):
+        """The cap only shrinks. Asking for less detail than the window allows is a real
+        preference — usually "make each call faster" — and must be honoured."""
+        from throughlog.config import _resolve_input_budget
+        self.assertEqual(_resolve_input_budget(1200, {"llm": dict(self.LOCAL)}), 1200)
+
+    def test_hybrid_is_capped_to_the_local_hop(self):
+        """In hybrid the local server is the *primary*. Sizing prompts for the cloud fallback
+        would mean the primary 400s on every call and the fallback does all the work — which
+        is the opposite of what choosing hybrid asks for."""
+        from throughlog.config import _resolve_input_budget, local_input_budget
+        cfg = {"llm": dict(self.LOCAL, mode="hybrid", model="some/model", api_key="k")}
+        self.assertEqual(_resolve_input_budget(6000, cfg), local_input_budget(cfg))
+
+    def test_cloud_budgets_are_byte_identical(self):
+        """Including the pre-existing asymmetry on negatives — the int path floors at 0, the
+        string path does not. Pinned as-is rather than tidied: both mean "unbounded" to every
+        consumer, and changing either is a behaviour change that does not belong here."""
+        from throughlog.config import _resolve_input_budget
+        expected = {6000: 6000, "6000": 6000, 200000: 200000, 0: 0,
+                    -5: 0, "-5": -5, "nonsense": 0, None: 0}
+        for raw, want in expected.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(_resolve_input_budget(raw, {"llm": {"model": "x/y:free"}}),
+                                 want)
+
+    def test_the_legacy_condense_path_is_untouched(self):
+        """0 means "no budget, use the old condense path". Capping it to a positive local
+        window would silently switch a local user onto chunking they never asked for."""
+        from throughlog.config import _resolve_input_budget
+        self.assertEqual(_resolve_input_budget(0, {"llm": dict(self.LOCAL)}), 0)
+
+    def test_the_preflight_names_the_number_it_overrode(self):
+        """Shrinking a number the user typed, silently, sends them hunting in the wrong place
+        when the entries come back thin."""
+        import io, contextlib
+        from throughlog import cli
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cli._warn_budget_capped({"llm": dict(self.LOCAL),
+                                     "synthesis": {"max_input_tokens": 6000}})
+        out = buf.getvalue()
+        self.assertIn("6000", out)
+        self.assertIn("4096", out)                       # 8192 * LOCAL_BUDGET_FRACTION
+
+    def test_the_preflight_stays_quiet_when_nothing_was_overridden(self):
+        import io, contextlib
+        from throughlog import cli
+        for syn in ({"max_input_tokens": "auto"}, {"max_input_tokens": 1200}, {}):
+            with self.subTest(syn=syn):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    cli._warn_budget_capped({"llm": dict(self.LOCAL), "synthesis": syn})
+                self.assertEqual(buf.getvalue(), "")
+
+
 class ReplyHygieneAndRetry(unittest.TestCase):
     def test_think_block_stripped_from_every_reply(self):
         """Small local models think out loud. categorize.py tolerated it while hunting for
@@ -506,6 +582,20 @@ class ModeSelectorUI(unittest.TestCase):
                               token="t")
         self.assertIn("No prompt leaves this machine", out)
         self.assertIn("fallback is disabled", out)
+
+    def test_the_budget_presets_say_what_the_local_window_allows(self):
+        """Every preset above "auto" is bigger than a typical local window, and the settings
+        page is where a user would pick one. Choosing too much doesn't buy a bigger prompt —
+        it buys a 400 and a day of raw archive — so the effective cap has to be on screen."""
+        out = S.settings_html({"llm": {"mode": "local", "local_context": 8192,
+                                       "local_endpoint": "http://127.0.0.1:8080"}}, [],
+                              token="t")
+        self.assertIn("4096", out)                       # 8192 * LOCAL_BUDGET_FRACTION
+        self.assertIn("capped to that", out)
+
+    def test_cloud_settings_say_nothing_about_a_window(self):
+        out = S.settings_html({"llm": {"model": "x/y:free"}}, [], token="t")
+        self.assertNotIn("capped to that", out)
 
 
 class BuildClientKeylessLocal(unittest.TestCase):

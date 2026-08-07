@@ -69,7 +69,7 @@ def build_client(cfg: dict[str, Any], *, enable: bool):
     from throughlog.llm.client import LLMConfig, LLMClient
     llm_cfg = LLMConfig.from_config(cfg)
     if llm_cfg.mode != "cloud":
-        _warn_local_preflight(llm_cfg)
+        _warn_local_preflight(llm_cfg, cfg)
     # A local endpoint needs no key; only the cloud path requires one.
     elif not llm_cfg.resolve_key():
         print("[tl] no API key resolved — running deterministic-only "
@@ -79,7 +79,7 @@ def build_client(cfg: dict[str, Any], *, enable: bool):
     return LLMClient(llm_cfg)
 
 
-def _warn_local_preflight(llm_cfg: Any) -> None:
+def _warn_local_preflight(llm_cfg: Any, cfg: dict[str, Any] | None = None) -> None:
     """Say up front when a local-backed run is going to degrade.
 
     A nightly synthesis at 22:30 against a model server that isn't running produces a
@@ -111,6 +111,31 @@ def _warn_local_preflight(llm_cfg: Any) -> None:
     else:
         print(f"[tl] local model at {llm_cfg.local_endpoint} — context window {window} tokens "
               f"(from {source}); prompts are sized to fit it.")
+    _warn_budget_capped(cfg or {})
+
+
+def _warn_budget_capped(cfg: dict[str, Any]) -> None:
+    """Say when a hand-set ``max_input_tokens`` is being held down to the local window.
+
+    ``config.cap_to_local_window`` shrinks it silently because obeying it would make every
+    call 400 — but silently overriding a number the user typed is its own small betrayal, and
+    the natural reading of a shrunken budget ("why are my entries so thin?") points at the
+    wrong thing. So the preflight names the number they set, the number in force, and why."""
+    from throughlog.config import cap_to_local_window
+
+    raw = (cfg.get("synthesis", {}) or {}).get("max_input_tokens", "auto")
+    if isinstance(raw, str) and raw.strip().lower() == "auto":
+        return                                  # derived, not overridden — nothing to report
+    try:
+        asked = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return
+    capped = cap_to_local_window(asked, cfg)
+    if capped < asked:
+        print(f"[tl] synthesis.max_input_tokens is {asked}, but this local server can only "
+              f"take {capped} — using {capped}. A bigger prompt is rejected outright (the "
+              f"day would fall back to the deterministic archive), so raise the window "
+              f"instead: `tl local serve --n-ctx` and llm.local_context.")
 
 
 def _host_port(endpoint: str) -> tuple[str, int]:

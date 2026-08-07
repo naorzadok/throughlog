@@ -1009,12 +1009,23 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
     budget_cur = str(syn.get("max_input_tokens", "auto")).strip().lower()
     if budget_cur not in {v for v, _ in budget_presets}:
         budget_cur = "auto"
+    # Every preset above "auto" is larger than a typical local window, and picking one that
+    # the server cannot accept doesn't produce a bigger prompt — it produces a 400 and a day
+    # of raw archive. The budget is capped for you; this is where you find that out.
+    budget_note = ""
+    if mode_cur != "cloud":
+        from throughlog.config import local_input_budget
+        budget_note = (
+            f' Your local model takes about <b>{local_input_budget(cfg)}</b> tokens of input '
+            f'per call — a larger choice below is capped to that, because a prompt over the '
+            f'window is rejected outright rather than trimmed.')
     parts.append(
         '<section class="card"><h2 class="sech" style="margin-top:0">Journal &amp; '
         'summaries</h2>'
         '<p class="empty" style="font-size:13px">The detailed entries keep the specifics '
         '(values tried, results, decisions); the living overview stays high-level. A period '
-        'summary distils a week or month across all projects (needs an LLM key).</p>'
+        'summary distils a week or month across all projects (needs an LLM key).'
+        + budget_note + '</p>'
         '<form method="post" action="/settings/synthesis">' + _hidden_token(token) +
         _checkbox("write_entries", "Write the detailed entries",
                   bool(syn.get("write_entries", True))) +

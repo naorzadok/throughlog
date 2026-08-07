@@ -176,7 +176,7 @@ Set expectations on *quality* too. At Q4 on a CPU, a 1.5B model frequently decli
 The first two commands run on a **fresh clone with zero setup** — no API key, no `pip install`, no `config.json` (Python ≥ 3.12 only); they're fully deterministic and offline. The `--smoke` checks below are optional and need a key.
 
 ```bash
-python -m unittest discover -s tests -p "test_*.py"   # deterministic unit suite (623 tests)
+python -m unittest discover -s tests -p "test_*.py"   # deterministic unit suite (633 tests)
 python -m sim.simulator --all                          # case-matrix scenarios (O1–O4, A1–A7, C1–C7, M1)
 python -m throughlog.llm.client  --smoke                      # live: connectivity
 python -m throughlog.categorize  --smoke                      # live: Phase 1 on an ambiguous event
