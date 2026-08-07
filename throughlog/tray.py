@@ -9,8 +9,12 @@ tray icon so the day-long recording is visible and controllable without a consol
     also bound to the global ``Ctrl+Shift+P`` hotkey;
   * *Whisper note…* pops the intent dialog — also bound to ``Ctrl+Shift+M``;
   * *Synthesize now* runs the analysis pipeline over what's captured so far;
+  * *Open dashboard* raises the web dashboard in the browser — the tray serves it
+    in-process, bound to this supervisor, so Pause/Resume/Synthesize work from the
+    page too (the badge and control bar stay truthful);
   * *Open journal folder* / *Quit* do the obvious thing — Quit shuts the
-    supervisor down cleanly (each source flushes) and writes a final status.
+    supervisor (and the dashboard) down cleanly (each source flushes) and writes a
+    final status.
 
 The two global hotkeys are registered here (best-effort, via the ``keyboard`` lib
 if present) so they work the same whether capture runs headless or behind the tray;
@@ -97,6 +101,35 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
 
     threading.Thread(target=_heartbeat, name="tl-tray-heartbeat", daemon=True).start()
 
+    # In-process dashboard, bound to *this* supervisor, so the tray is a complete
+    # front-end: Pause/Resume/Synthesize work from the browser (``has_capture`` is
+    # True) and the badge stays truthful. Served on the same port ``tl up`` uses; if
+    # that port is already taken (a ``tl up`` is already serving), skip serving and
+    # just point "Open dashboard" at the one that's already there.
+    import webbrowser
+
+    from throughlog.server import Controller, DEFAULT_PORT, make_server
+
+    dash_host, dash_port = "127.0.0.1", DEFAULT_PORT
+    dash_url = f"http://{dash_host}:{dash_port}/"
+    httpd: Any = None
+    try:
+        projects = cfgmod.load_projects() if cfgmod.PROJECTS_PATH.exists() else []
+    except Exception:
+        projects = []
+    registry = {p["id"]: p.get("name", p["id"]) for p in projects}
+    try:
+        httpd = make_server(dash_host, dash_port, journal_dir=rt.journal_dir,
+                            data_dir_path=rt.data_dir, registry=registry,
+                            projects=projects, controller=Controller(supervisor=sup))
+        threading.Thread(target=httpd.serve_forever, name="tl-tray-dashboard",
+                         daemon=True).start()
+        print(f"[tl] dashboard at {dash_url}")
+    except OSError:
+        httpd = None
+        print(f"[tl] dashboard already running at {dash_url} — "
+              "'Open dashboard' will use it.")
+
     icon = pystray.Icon("tl", _icon_image(_GREEN), "ThroughLog")
 
     def _refresh() -> None:
@@ -140,8 +173,19 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
         except Exception:
             pass
 
+    def on_open_dashboard(_icon: Any, _item: Any) -> None:
+        try:
+            webbrowser.open(dash_url)
+        except Exception:
+            pass
+
     def on_quit(_icon: Any, _item: Any) -> None:
         hb_stop.set()
+        if httpd is not None:
+            try:
+                httpd.shutdown()   # from this (non-serving) thread — unblocks serve_forever
+            except Exception:
+                pass
         sup.stop()
         icon.stop()
 
@@ -153,6 +197,7 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
             on_pause),
         pystray.MenuItem(menu_label("Whisper note…", whisper_hk), on_whisper),
         pystray.MenuItem("Synthesize now", on_synthesize),
+        pystray.MenuItem("Open dashboard", on_open_dashboard, default=True),
         pystray.MenuItem("Open journal folder", on_open),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Quit", on_quit),
@@ -163,7 +208,8 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
         print("[tl] WARNING: no allowlist roots — fs watching is off.")
     if pause_hk:
         print("[tl] hotkeys: ctrl+shift+m whisper · ctrl+shift+p pause")
-    print("[tl] right-click the tray icon to pause / whisper / synthesize / quit.")
+    print("[tl] double-click the tray icon (or right-click → Open dashboard) to raise "
+          "the dashboard; right-click to pause / whisper / synthesize / quit.")
 
     try:
         icon.run()
@@ -173,6 +219,15 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
             try:
                 import keyboard
                 keyboard.remove_all_hotkeys()
+            except Exception:
+                pass
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+            except Exception:
+                pass
+            try:
+                httpd.server_close()
             except Exception:
                 pass
         sup.stop()
