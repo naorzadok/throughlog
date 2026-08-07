@@ -34,7 +34,12 @@ from throughlog import config as cfgmod
 # disk is preserved untouched.
 ALLOWED_LLM = frozenset({"api_key", "model", "base_url", "model_fallback",
                          "provider", "api_key_env", "local_endpoint", "local_model",
-                         "reasoning_effort", "max_requests_per_min"})
+                         "reasoning_effort", "max_requests_per_min", "mode",
+                         "local_context", "local_timeout_sec"})
+# Egress modes for `llm.mode`. Validated on write because this key is a PRIVACY control,
+# not a preference: a typo that silently fell back to a cloud-capable chain would defeat
+# the guarantee. An unrecognised value is rejected rather than coerced.
+LLM_MODES = frozenset({"cloud", "local", "hybrid"})
 ALLOWED_PRIVACY = frozenset({"capture_diffs", "clipboard_preview", "diff_max_lines",
                              "diff_max_bytes", "clipboard_preview_chars",
                              "allowlist_extra", "ignore_globs"})
@@ -101,6 +106,11 @@ def update_config_section(section: str, patch: dict[str, Any], *,
 
 def update_llm(patch: dict[str, Any], *,
                config_path: str | Path | None = None) -> dict[str, Any]:
+    """Write the LLM section. ``mode`` is enum-validated here (the guarded chokepoint) so a
+    bad value can never reach disk and quietly widen where prompts may be sent."""
+    mode = patch.get("mode")
+    if mode is not None and str(mode).strip().lower() not in LLM_MODES:
+        raise ValueError(f"llm.mode must be one of {sorted(LLM_MODES)}, got {mode!r}")
     return update_config_section("llm", patch, allowed=ALLOWED_LLM,
                                  config_path=config_path)
 

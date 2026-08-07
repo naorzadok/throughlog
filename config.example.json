@@ -11,8 +11,11 @@
     "max_retries": 3,
     "max_requests_per_min": 18,
     "circuit_breaker": false,
-    "local_endpoint": "http://127.0.0.1:11434",
-    "local_model": "nemotron-3-nano-4b"
+    "mode": "cloud",
+    "local_endpoint": "http://127.0.0.1:8080",
+    "local_model": "local",
+    "local_context": 0,
+    "local_timeout_sec": 1800
   },
   "privacy": {
     "allowlist_extra": [],

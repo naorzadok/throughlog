@@ -97,21 +97,90 @@ def budget_for_model(model: str) -> int:
     return 16000
 
 
+#: Fraction of a local window the ``"auto"`` budget hands to the prompt. Deliberately *half*,
+#: not the two-thirds that looks natural, because the budget is denominated in ``est_tokens``
+#: (``len//4``) and that heuristic is calibrated on English prose. Our event lines are not
+#: prose — ``[21:52] file modified: ~\Desktop\...\throughlog\llm\client.py`` is timestamps,
+#: backslashes and snake_case, all of which tokenize far denser than 4 chars/token. Measured
+#: against a real server's own tokenizer on a real day (440 events): the rendered event block
+#: came back **1.43x** its estimate (11,023 est -> 15,738 real), while the prose scaffolding
+#: measured 0.92x. At two thirds of an 8192 window that lands a "5,461-token" prompt on the
+#: server as ~7,600 real tokens, leaving too little for the reply; at one half it lands as
+#: ~5,600 and the full ``entry_max_tokens`` reply still fits. Against a 128k cloud window the
+#: same estimator error is free, which is why it went unnoticed for so long.
+LOCAL_BUDGET_FRACTION = 0.5
+
+
+def local_input_budget(config: dict[str, Any]) -> int:
+    """The ``"auto"`` input budget when prompts go to an in-machine model: derived from the
+    window that server actually has, not from the cloud model id.
+
+    A local server's limit is a hard wall a few thousand tokens wide, and overflowing it is
+    the difference between real journal prose and a silently truncated stub — so the budget
+    must come from the machine, never from ``llm.model`` (which in local mode names a cloud
+    model that isn't even being called). See ``LOCAL_BUDGET_FRACTION`` for why only half the
+    window is offered to the prompt; the rest absorbs the estimator's bias on path-heavy
+    content plus the reply and the chat template."""
+    from throughlog.llm import local as local_backend
+
+    llm = (config.get("llm", {}) or {})
+    try:
+        override = int(llm.get("local_context", 0) or 0)
+    except (TypeError, ValueError):
+        override = 0
+    window = local_backend.resolve_context(
+        str(llm.get("local_endpoint", "") or ""), str(llm.get("local_model", "") or ""),
+        override=override)
+    return max(512, int(window * LOCAL_BUDGET_FRACTION))
+
+
+def cap_to_local_window(budget: int, config: dict[str, Any]) -> int:
+    """A hand-set ``max_input_tokens``, held to what the local server can actually accept.
+
+    ``"auto"`` derives from the window (``local_input_budget``), but an explicit integer used
+    to be honoured verbatim — so ``max_input_tokens: 6000`` against an 8192-token local server
+    produced a prompt *estimated* at 6000 and *delivered* at ~8600 (see
+    ``LOCAL_BUDGET_FRACTION`` for the bias), which llama.cpp rejects outright with a 400.
+    Nothing downstream recovers that: ``LLMClient._fit_tokens`` clamps the *reply*, and here it
+    is the prompt that overflows, so every call fails and the whole day degrades to the
+    deterministic archive. A budget the server cannot accept is not a preference, it is a
+    broken run — so the number is capped rather than obeyed, and the CLI preflight says so.
+
+    Only ever shrinks, and only when prompts are going to a local server: the cloud path and
+    the ``<= 0`` legacy condense path are byte-identical."""
+    if budget <= 0:
+        return budget
+    llm = config.get("llm", {}) or {}
+    from throughlog.llm.client import _derive_mode
+    if _derive_mode(llm.get("mode"), str(llm.get("provider", "") or "")) == "cloud":
+        return budget
+    return min(budget, local_input_budget(config))
+
+
 def _resolve_input_budget(raw: Any, config: dict[str, Any]) -> int:
     """Map the ``max_input_tokens`` config value to an int budget: ``"auto"`` -> tier
-    (via ``budget_for_model`` on ``llm.model``); an int/number -> itself; junk -> 0
-    (the legacy condense path, byte-identical)."""
+    (via ``budget_for_model`` on ``llm.model``, or the discovered window when the prompts
+    are going to a local server); an int/number -> itself, capped to the local window when
+    there is one; junk -> 0 (the legacy condense path, byte-identical)."""
     if isinstance(raw, str):
         if raw.strip().lower() == "auto":
-            return budget_for_model((config.get("llm", {}) or {}).get("model", ""))
+            llm = config.get("llm", {}) or {}
+            from throughlog.llm.client import _derive_mode
+            if _derive_mode(llm.get("mode"), str(llm.get("provider", "") or "")) != "cloud":
+                return local_input_budget(config)
+            return budget_for_model(llm.get("model", ""))
         try:
-            return int(raw.strip())
+            explicit = int(raw.strip())
         except ValueError:
             return 0
-    try:
-        return max(0, int(raw))
-    except (TypeError, ValueError):
-        return 0
+    else:
+        try:
+            explicit = max(0, int(raw))
+        except (TypeError, ValueError):
+            return 0
+    # Capped outside the try: a probe failure inside must not be mistaken for junk input
+    # and silently turn the budget off.
+    return cap_to_local_window(explicit, config)
 
 
 def synthesis_options_from(config: dict[str, Any] | None = None):

@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -438,6 +439,8 @@ def _entry_for_day(project: dict[str, Any], day_events: list[NormalizedEvent],
         entry = raw.strip()
         if not entry:                                   # empty reply -> deterministic fallback
             raise LLMError("empty entry reply")
+        if is_echoed_prompt(entry, user):               # regurgitated prompt -> same
+            raise LLMError("model echoed the prompt instead of writing an entry")
         return (_entry_section_wrap(date_label, entry),
                 f"## {date_label}\n{entry}", calls + 1, None)
     except LLMError as exc:
@@ -475,7 +478,9 @@ def pack_days_by_budget(dates: list[str], by_date: dict[str, list[NormalizedEven
     * ``entry_batch='adaptive'`` -> greedy: flush the current unit when the NEXT day would
       push it over ``max_input_tokens`` OR it already spans ``max_batch_days`` calendar
       days — whichever first. A single day whose own rendered input exceeds the budget
-      still forms its own (over-budget) unit rather than being split mid-day.
+      still forms its own (over-budget) unit here; ``_entry_for_unit`` then splits that day
+      across calls via ``chunk_day_by_budget``, because a small local context window makes
+      an over-budget single day the common case rather than a curiosity.
     """
     if options.entry_batch == "day":
         return [[d] for d in dates]
@@ -501,6 +506,136 @@ def pack_days_by_budget(dates: list[str], by_date: dict[str, list[NormalizedEven
     if unit:
         units.append(unit)
     return units
+
+
+def entry_prompt_overhead(project: dict[str, Any]) -> int:
+    """Tokens the entry prompt costs *before* a single event goes in it.
+
+    ``max_input_tokens`` is a budget for the whole request, but the packer and the chunker
+    were both measuring only the rendered event block, so the system prompt, project
+    description, keyword list and entry hints rode along unbudgeted. On a real project that
+    is ~480 tokens — modest next to an 8k window, but it is real, and it is the part a
+    caller can never see. Measured by building the real prompt with an empty block, so it
+    can never drift from the actual template.
+
+    Note this is the *smaller* of the two reasons a budgeted batch can still overflow. The
+    larger one is that the budget is denominated in ``est_tokens`` (``len//4``), which
+    under-counts our path-heavy event lines by ~43%; that bias is absorbed by
+    ``config.LOCAL_BUDGET_FRACTION``, not here."""
+    system, user = build_entry_prompt(project, "", "0000-00-00", _entry_hints(project))
+    return est_tokens(system) + est_tokens(user)
+
+
+def budget_for_events(project: dict[str, Any], options: SynthesisOptions) -> SynthesisOptions:
+    """``options`` with ``max_input_tokens`` reduced to what is actually left for EVENTS.
+
+    Returned as options (not a bare int) so the packer and the chunker cannot accidentally
+    be handed different budgets. Unbounded stays unbounded — the cloud path is unchanged."""
+    if options.max_input_tokens <= 0:
+        return options
+    return replace(options,
+                   max_input_tokens=max(1, options.max_input_tokens
+                                        - entry_prompt_overhead(project)))
+
+
+def chunk_day_by_budget(events: list[NormalizedEvent], budget: int) -> list[list[NormalizedEvent]]:
+    """Split ONE day's events into chunks whose rendered raw block fits ``budget`` tokens.
+
+    The packer treats a day as atomic and lets an over-budget day form its own oversized
+    unit. Against a 128k cloud window that is free — a day never gets that big. Against an
+    8k local window a single ordinary day (370 events ≈ 13.4k tokens) is 2.5x the window,
+    the call is rejected outright, and the detailed-entries tier silently degrades to the
+    deterministic archive for every busy day. So when — and only when — one day cannot fit,
+    cut it into time-ordered chunks and spend one call each. Still chunk-not-condense: no
+    event is summarized away, the cut is just finer than a day boundary.
+
+    ``budget <= 0`` (unbounded) or a day that already fits returns a single chunk, so the
+    cloud path is byte-identical.
+    """
+    if budget <= 0 or not events:
+        return [list(events)]
+    if est_tokens(_raw_day_block(events)) <= budget:
+        return [list(events)]
+
+    # Count CHARACTERS and convert once, exactly as ``est_tokens(_raw_day_block(chunk))``
+    # does. Summing per-event token estimates instead under-counts (it loses both the
+    # "\n\n" joiner and every floor division), which is how a chunk lands one token over
+    # the budget it was built to respect.
+    chunks: list[list[NormalizedEvent]] = []
+    cur: list[NormalizedEvent] = []
+    cur_chars = 0
+    for e in events:
+        rendered = summarize_event(e) or ""
+        add = len(rendered) + (2 if cur_chars and rendered else 0)   # the "\n\n" joiner
+        # An event bigger than the whole budget still has to go somewhere: give it its own
+        # chunk rather than dropping it (C5 — events are never lost).
+        if cur and rendered and max(1, (cur_chars + add) // 4) > budget:   # == est_tokens
+            chunks.append(cur)
+            cur, cur_chars = [], 0
+            add = len(rendered)
+        cur.append(e)
+        cur_chars += add
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+#: Leading list decoration a model adds when it "reformats" rather than writes: "- ", "* ",
+#: "+ ", "1. ", "2) ", and blockquote "> ".
+_ECHO_MARKER = re.compile(r"^(?:[-*+>]\s+|\d+[.)]\s+)+")
+
+
+def _echo_norm(line: str) -> str:
+    """A line reduced to its text, so a re-decorated echo still matches its source.
+
+    Strips leading list/quote markers and surrounding markdown emphasis. Nothing inside the
+    line is touched — this recognizes reformatting, not paraphrase."""
+    s = _ECHO_MARKER.sub("", (line or "").strip())
+    while len(s) > 4 and s[:2] in ("**", "__") and s.endswith(s[:2]):
+        s = s[2:-2].strip()
+    while len(s) > 2 and s[0] in "*_" and s.endswith(s[0]):
+        s = s[1:-1].strip()
+    return s
+
+
+def is_echoed_prompt(reply: str, user_prompt: str, *, threshold: float = 0.6) -> bool:
+    """True when ``reply`` is mostly the prompt handed back verbatim.
+
+    A small quantized model asked for prose will sometimes just re-emit its input — the
+    project description, the hint list and the raw ``[22:33] file modified: ...`` lines,
+    wrapped in a code fence. Observed live from qwen2.5-1.5b-Q4. That is a *failure*, but
+    it is a non-empty one, so the existing empty-reply check waves it through and the
+    scaffolding lands in the journal looking like a real entry — strictly worse than the
+    deterministic archive, which is at least honest about being raw.
+
+    Deliberately generic (line-overlap, not a search for known template strings) so it does
+    not rot when the prompts change. Genuine prose paraphrases; it does not reproduce whole
+    input lines, so an occasional quoted filename stays well under the threshold.
+
+    ``threshold`` is not a guess. Scored against 30 real entry sections on a live journal,
+    each versus its own day's archive block, the distribution is strictly bimodal: **17 at
+    0.0** (model-written prose — not one whole input line reproduced) and **13 at 1.00**
+    (deterministic archive fallbacks already written into ``entries/`` by earlier failed
+    runs). Nothing landed in between, so 0.6 sits in an empty band with wide margin either
+    side. If a future change starts putting real prose near the boundary, that is a signal
+    the *prompt* changed shape, not a reason to nudge the number.
+
+    Lines are compared after ``_echo_norm`` strips list markers and markdown emphasis,
+    because the observed failures do not always echo *cleanly*: one live reply handed the
+    task instruction back wrapped in ``**...**``, which exact matching missed — enough to
+    drop that chunk just under the threshold and let it through. Normalizing the decoration
+    is not a quality judgement (the line still has to be the prompt's own text); it just
+    stops a reformatted echo from counting as original writing."""
+    substantive = [n for n in (_echo_norm(ln) for ln in (reply or "").splitlines())
+                   if len(n) > 20]
+    if len(substantive) < 3:                       # too short to judge — let it through
+        return False
+    source = {n for n in (_echo_norm(ln) for ln in (user_prompt or "").splitlines())
+              if len(n) > 20}
+    if not source:
+        return False
+    echoed = sum(1 for ln in substantive if ln in source)
+    return echoed / len(substantive) >= threshold
 
 
 def _split_batched_reply(text: str) -> dict[str, str]:
@@ -530,18 +665,33 @@ def _entry_for_unit(project: dict[str, Any], unit: list[str],
 
     if len(unit) == 1:                                     # single day — raw, no condense
         d = unit[0]
-        block = _raw_day_block(by_date[d])
-        system, user = build_entry_prompt(project, block, labels[d], _entry_hints(project))
-        try:
-            entry = client.chat(system, user, max_tokens=options.entry_max_tokens,
-                                 label="entry").strip()
-            if not entry:
-                raise LLMError("empty entry reply")
-            return ({d: _entry_section_wrap(labels[d], entry)},
-                    [f"## {labels[d]}\n{entry}"], 1, [])
-        except LLMError as exc:
+        # One call per chunk. A day that fits the budget yields exactly one chunk, so this
+        # is the same single call it always was; only an over-budget day splits further.
+        chunks = chunk_day_by_budget(by_date[d], options.max_input_tokens)
+        parts: list[str] = []
+        calls = 0
+        errs: list[str] = []
+        for i, chunk in enumerate(chunks):
+            block = _raw_day_block(chunk)
+            label = labels[d] if len(chunks) == 1 else f"{labels[d]} (part {i + 1}/{len(chunks)})"
+            system, user = build_entry_prompt(project, block, label, _entry_hints(project))
+            try:
+                entry = client.chat(system, user, max_tokens=options.entry_max_tokens,
+                                     label="entry").strip()
+                if not entry:
+                    raise LLMError("empty entry reply")
+                if is_echoed_prompt(entry, user):
+                    raise LLMError("model echoed the prompt instead of writing an entry")
+                parts.append(entry)
+                calls += 1
+            except LLMError as exc:
+                errs.append(f"entry LLM failed ({label}): {exc}")
+        if not parts:                                      # every chunk failed -> archive (C5)
             fb = build_archive_section(labels[d], by_date[d])
-            return ({d: fb}, [fb], 0, [f"entry LLM failed ({labels[d]}): {exc}"])
+            return ({d: fb}, [fb], calls, errs)
+        entry = "\n\n".join(parts)
+        return ({d: _entry_section_wrap(labels[d], entry)},
+                [f"## {labels[d]}\n{entry}"], calls, errs)
 
     # Multi-day batch — one call emitting per-day sections.
     days_block = "\n\n".join(f"## {labels[d]}\n{_raw_day_block(by_date[d])}" for d in unit)
@@ -624,9 +774,11 @@ def synthesize_project(project: dict[str, Any], events: list[NormalizedEvent],
                 if err:
                     entry_errs.append(err)
         else:                                              # F1/F2 — budget-packed batches
-            for unit in pack_days_by_budget(entry_dates, by_date, options):
+            # The budget has to pay for the prompt scaffolding too, not just the events.
+            ev_options = budget_for_events(project, options)
+            for unit in pack_days_by_budget(entry_dates, by_date, ev_options):
                 sections, feeds, calls, errs = _entry_for_unit(
-                    project, unit, by_date, client, options)
+                    project, unit, by_date, client, ev_options)
                 entry_calls += calls
                 for d in unit:
                     entries_by_period.setdefault(

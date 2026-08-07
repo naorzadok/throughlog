@@ -1,17 +1,18 @@
 {
   "_comment": "Curated local-model registry (DATA, not code) for `tl local pull <alias>` and the dashboard model picker. Adding/curating a model is a data edit, not a release. This is only a convenience shortlist — ANY GGUF works via the escape hatch `tl local pull hf.co/<org>/<repo>:<quant>` (or --repo/--file), so models released after this file was written need no code change. Sizes are approximate for the default quant. Only vendor-official, verified GGUF repos are listed here.",
-  "default": "nemotron-3-nano-4b",
+  "_throughput_comment": "Listed FASTEST-FIRST on the bundled no-compiler wheel (llama-cpp-python from the whl/cpu index), not by benchmark score — that wheel is a generic build with no per-CPU tuning, and prefill is the bottleneck for this workload (2-7k-token prompts, short replies). Measured on a 12-thread AVX2 laptop, no GPU: qwen2.5-1.5b ~31 prompt tok/s / ~9.7 gen tok/s; nemotron-3-nano-4b ~10 / ~2.8 (its hybrid Mamba/SSM layers are what the generic build handles worst). That is ~3.8 min vs ~12.7 min for ONE entry call. With a GPU or a compiled llama.cpp, ignore this ordering and take the biggest model that fits.",
+  "default": "qwen2.5-1.5b",
   "default_quant": "Q4_K_M",
   "models": [
     {
-      "id": "nemotron-3-nano-4b",
-      "name": "NVIDIA Nemotron-3 Nano 4B",
-      "hf_repo": "nvidia/NVIDIA-Nemotron-3-Nano-4B-GGUF",
-      "gguf_pattern": "*Q4_K_M*.gguf",
-      "approx_gb": 2.5,
-      "license": "NVIDIA Open Model License",
+      "id": "qwen2.5-1.5b",
+      "name": "Qwen2.5 1.5B Instruct",
+      "hf_repo": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+      "gguf_pattern": "*q4_k_m*.gguf",
+      "approx_gb": 1.1,
+      "license": "Apache-2.0",
       "recommended": true,
-      "note": "Top pick: same family as the cloud default (nemotron-3-super-120b), so one prompt style spans local primary + cloud fallback (ideal hybrid). Explicitly post-trained on structured-output + instruction-following, which targets the JSON/overview calls. Needs a recent llama.cpp for the Nemotron architecture."
+      "note": "Default: the only shortlist entry measured fast enough that a nightly local synthesis finishes in minutes rather than hours on a plain CPU (~3.8 min per entry call), and Apache-2.0. Weaker on long structured markdown than the 3B/4B; the deterministic fallbacks cover the misses, which is the trade this backend is built around. Move up the list once you have a GPU or a tuned llama.cpp build."
     },
     {
       "id": "qwen2.5-3b",
@@ -20,16 +21,7 @@
       "gguf_pattern": "*q4_k_m*.gguf",
       "approx_gb": 2.0,
       "license": "Qwen Research License (non-Apache)",
-      "note": "Strong JSON/instruction-following for its size; runs comfortably on CPU. Note the 3B is under Qwen's own license, not Apache-2.0 (the 7B/1.5B are Apache)."
-    },
-    {
-      "id": "qwen2.5-1.5b",
-      "name": "Qwen2.5 1.5B Instruct",
-      "hf_repo": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
-      "gguf_pattern": "*q4_k_m*.gguf",
-      "approx_gb": 1.1,
-      "license": "Apache-2.0",
-      "note": "Smallest/fastest permissive option for weak CPUs. Weaker on long structured markdown; the deterministic fallbacks cover the misses."
+      "note": "Strong JSON/instruction-following for its size and a dense architecture, so it degrades gracefully on CPU. Note the 3B is under Qwen's own license, not Apache-2.0 (the 7B/1.5B are Apache)."
     },
     {
       "id": "qwen2.5-7b",
@@ -38,7 +30,16 @@
       "gguf_pattern": "*q4_k_m*.gguf",
       "approx_gb": 4.7,
       "license": "Apache-2.0",
-      "note": "Best quality/size on a laptop with RAM to spare; permissive license. May ship as split GGUF parts."
+      "note": "Best quality/size on a laptop with RAM to spare; permissive license. Realistically wants a GPU for the nightly run to finish quickly. May ship as split GGUF parts."
+    },
+    {
+      "id": "nemotron-3-nano-4b",
+      "name": "NVIDIA Nemotron-3 Nano 4B",
+      "hf_repo": "nvidia/NVIDIA-Nemotron-3-Nano-4B-GGUF",
+      "gguf_pattern": "*Q4_K_M*.gguf",
+      "approx_gb": 2.5,
+      "license": "NVIDIA Open Model License",
+      "note": "Best QUALITY of the shortlist and the same family as the cloud default (nemotron-3-super-120b), so one prompt style spans local primary and cloud fallback — the ideal mode=hybrid pick, and the right pick on a GPU. But it is the SLOWEST here by a wide margin on the bundled CPU wheel (~12.7 min for one entry call; see _throughput_comment), which is why it is no longer the default. Needs a recent llama.cpp for the Nemotron architecture."
     }
   ]
 }

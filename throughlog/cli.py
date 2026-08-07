@@ -68,13 +68,83 @@ def build_client(cfg: dict[str, Any], *, enable: bool):
         return None
     from throughlog.llm.client import LLMConfig, LLMClient
     llm_cfg = LLMConfig.from_config(cfg)
+    if llm_cfg.mode != "cloud":
+        _warn_local_preflight(llm_cfg, cfg)
     # A local endpoint needs no key; only the cloud path requires one.
-    if not llm_cfg.resolve_key() and not llm_cfg.is_local:
+    elif not llm_cfg.resolve_key():
         print("[tl] no API key resolved — running deterministic-only "
               "(set llm.api_key in config.json or $OPENROUTER_API_KEY, or use a local "
               "model — see `tl local`).")
         return None
     return LLMClient(llm_cfg)
+
+
+def _warn_local_preflight(llm_cfg: Any, cfg: dict[str, Any] | None = None) -> None:
+    """Say up front when a local-backed run is going to degrade.
+
+    A nightly synthesis at 22:30 against a model server that isn't running produces a
+    perfectly valid deterministic journal and no error — the failure is invisible until you
+    read the output weeks later and notice there is no prose in it. So we check reachability
+    *before* the run and say so plainly. This only warns; the run proceeds and degrades
+    exactly as it always would, because refusing to synthesize would lose the day's archive."""
+    from throughlog.llm import local as L
+
+    problem = llm_cfg.endpoint_problem()
+    if problem:
+        print(f"[tl] {problem}")
+        return
+    host, port = _host_port(llm_cfg.local_endpoint)
+    if not L.port_in_use(host, port):
+        print(f"[tl] no local model server answering at {llm_cfg.local_endpoint} — "
+              f"start one with `tl local serve`. This run will still produce the "
+              f"deterministic archive, but without model-written prose"
+              + (", unless the cloud fallback picks it up (mode=hybrid)."
+                 if llm_cfg.mode == "hybrid" else "."))
+        return
+    window, source = L.resolve_context_detail(llm_cfg.local_endpoint, llm_cfg.local_model,
+                                              override=llm_cfg.local_context)
+    if source == "assumed":
+        print(f"[tl] local model at {llm_cfg.local_endpoint} — could not discover its context "
+              f"window, assuming a conservative {window} tokens. If your server was started "
+              f"with more (llama.cpp's API does not report it), set llm.local_context so "
+              f"prompts can use the whole window.")
+    else:
+        print(f"[tl] local model at {llm_cfg.local_endpoint} — context window {window} tokens "
+              f"(from {source}); prompts are sized to fit it.")
+    _warn_budget_capped(cfg or {})
+
+
+def _warn_budget_capped(cfg: dict[str, Any]) -> None:
+    """Say when a hand-set ``max_input_tokens`` is being held down to the local window.
+
+    ``config.cap_to_local_window`` shrinks it silently because obeying it would make every
+    call 400 — but silently overriding a number the user typed is its own small betrayal, and
+    the natural reading of a shrunken budget ("why are my entries so thin?") points at the
+    wrong thing. So the preflight names the number they set, the number in force, and why."""
+    from throughlog.config import cap_to_local_window
+
+    raw = (cfg.get("synthesis", {}) or {}).get("max_input_tokens", "auto")
+    if isinstance(raw, str) and raw.strip().lower() == "auto":
+        return                                  # derived, not overridden — nothing to report
+    try:
+        asked = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return
+    capped = cap_to_local_window(asked, cfg)
+    if capped < asked:
+        print(f"[tl] synthesis.max_input_tokens is {asked}, but this local server can only "
+              f"take {capped} — using {capped}. A bigger prompt is rejected outright (the "
+              f"day would fall back to the deterministic archive), so raise the window "
+              f"instead: `tl local serve --n-ctx` and llm.local_context.")
+
+
+def _host_port(endpoint: str) -> tuple[str, int]:
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(endpoint)
+        return (parts.hostname or "127.0.0.1"), int(parts.port or 80)
+    except ValueError:
+        return "127.0.0.1", 80
 
 
 # --------------------------------------------------------------------------- #
@@ -653,10 +723,33 @@ def cmd_local(args: argparse.Namespace) -> int:
             print(f"  ollama: {r['name']}")
         llama = "installed" if L.have_llama_cpp() else 'not installed (pip install "throughlog[local]")'
         print(f"llama-cpp  : {llama}")
+        srv = L.server_status()
+        if srv["running"]:
+            print(f"server     : running (pid {srv['pid']}) at {srv['endpoint']}/v1  "
+                  f"n_ctx={srv['n_ctx']}  model={Path(srv['model']).name}")
+        elif srv["foreign"]:
+            print(f"server     : port {srv['port']} is in use by something we did not start")
+        else:
+            print("server     : not running (`tl local serve`)")
         llm = (load_config() or {}).get("llm", {})
-        print(f"config     : provider={llm.get('provider')}  "
+        from throughlog.llm.client import _derive_mode
+        mode = _derive_mode(llm.get("mode"), str(llm.get("provider", "") or ""))
+        egress = {"local": "none — local only, enforced",
+                  "hybrid": "ALLOWED — falls back to the cloud model when local fails",
+                  "cloud": "cloud endpoint"}[mode]
+        print(f"config     : mode={mode}  provider={llm.get('provider')}  "
               f"local_model={llm.get('local_model','')}  "
               f"local_endpoint={llm.get('local_endpoint','')}")
+        print(f"egress     : {egress}")
+        if mode != "cloud":
+            window, source = L.resolve_context_detail(
+                str(llm.get("local_endpoint", "") or ""),
+                str(llm.get("local_model", "") or ""),
+                override=int(llm.get("local_context", 0) or 0))
+            print(f"context    : {window} tokens ({source}) — prompts are budgeted to fit it")
+            if source == "assumed":
+                print("             set llm.local_context to your server's real --n_ctx; "
+                      "llama.cpp's API does not report it")
         return 0
 
     if args.action == "pull":
@@ -680,6 +773,13 @@ def cmd_local(args: argparse.Namespace) -> int:
             print(f"[tl] next: tl local serve \"{path}\" --use")
         return 0
 
+    if args.action == "stop":
+        if L.stop_server():
+            print("[tl] local model server stopped.")
+            return 0
+        print("[tl] no local model server of ours is running.")
+        return 1
+
     if args.action == "serve":
         model = args.model
         if not model:
@@ -691,18 +791,42 @@ def cmd_local(args: argparse.Namespace) -> int:
         endpoint = L.endpoint_url(host=args.host, port=args.port)
         if args.use:
             L.configure(endpoint=endpoint, model=L.DEFAULT_ALIAS)
-            print(f"[tl] config set to provider=local at {endpoint}/v1 (model id: {L.DEFAULT_ALIAS}).")
+            print(f"[tl] config set to mode=local at {endpoint}/v1 (model id: {L.DEFAULT_ALIAS}) "
+                  f"— no prompt will leave this machine.")
+        warn = L.ram_warning(args.n_ctx, _approx_gb_for(L, model))
+        if warn:
+            print(f"[tl] warning: {warn}")
         try:
-            print(f"[tl] serving {model} at {endpoint}/v1 — Ctrl+C to stop.")
-            proc = L.serve(model, host=args.host, port=args.port)
-            proc.wait()
+            threads = f", n_threads={args.n_threads}" if args.n_threads else ""
+            print(f"[tl] serving {model} at {endpoint}/v1 with n_ctx={args.n_ctx}{threads} "
+                  f"— Ctrl+C to stop.")
+            proc = L.serve(model, host=args.host, port=args.port, n_ctx=args.n_ctx,
+                           n_threads=args.n_threads)
+            try:
+                proc.wait()
+            finally:                     # foreground exit: don't leave a stale heartbeat
+                L.clear_serve_status()
             return proc.returncode or 0
         except KeyboardInterrupt:
+            L.clear_serve_status()
             return 0
         except L.LocalError as exc:
             print(f"[tl] {exc}")
             return 1
     return 0
+
+
+def _approx_gb_for(L: Any, model_file: str) -> float:
+    """The on-disk size of the GGUF we're about to serve, in GB — the input to the RAM
+    warning. Measured, with the registry's published estimate as the fallback."""
+    try:
+        return Path(model_file).stat().st_size / (1 << 30)
+    except OSError:
+        pass
+    for m in L.load_registry().get("models", []):
+        if m.get("id") and m["id"] in str(model_file):
+            return float(m.get("approx_gb") or 0.0)
+    return 0.0
 
 
 def cmd_schedule(args: argparse.Namespace) -> int:
@@ -1106,7 +1230,7 @@ def build_parser() -> argparse.ArgumentParser:
     lo = sub.add_parser(
         "local",
         help="download & serve a small local model (no API key, no egress)")
-    lo.add_argument("action", choices=["pull", "serve", "status", "list"])
+    lo.add_argument("action", choices=["pull", "serve", "stop", "status", "list"])
     lo.add_argument("model", nargs="?", default="",
                     help="alias (see `tl local list`) or hf.co/<org>/<repo>[:quant]; "
                          "for `serve`, an optional path to a downloaded .gguf")
@@ -1114,8 +1238,16 @@ def build_parser() -> argparse.ArgumentParser:
                     help="quant to fetch, e.g. Q4_K_M (default) / Q5_K_M / Q8_0")
     lo.add_argument("--host", default="127.0.0.1", help="bind host for `serve` (default loopback)")
     lo.add_argument("--port", type=int, default=8080, help="port for `serve` (default 8080)")
+    lo.add_argument("--n-ctx", dest="n_ctx", type=int, default=8192,
+                    help="context window in tokens (default 8192). Bigger fits more of a day "
+                         "in one call but costs RAM; llama.cpp's own default of 2048 is too "
+                         "small for this pipeline's prompts")
+    lo.add_argument("--n-threads", dest="n_threads", type=int, default=0,
+                    help="CPU threads for `serve` (default: llama.cpp's own, half the logical "
+                         "cores). On a CPU-only machine this is the main throughput knob — "
+                         "try your physical core count if a nightly run is too slow")
     lo.add_argument("--use", action="store_true",
-                    help="also point config.json at this local model (provider=local)")
+                    help="also point config.json at this local model (mode=local: no egress)")
     lo.set_defaults(func=cmd_local)
 
     st = sub.add_parser(

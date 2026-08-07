@@ -3,6 +3,7 @@ import sys
 import tempfile
 import shutil
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -442,6 +443,219 @@ class PeriodFake:
                 raise LLMError("period model down")
             return self.period_reply
         return self.overview_reply
+
+
+class OverBudgetSingleDay(unittest.TestCase):
+    """A day too big for ONE call must still get prose.
+
+    The packer cuts only between days, so a single over-budget day used to form its own
+    oversized unit and be sent anyway. A 128k cloud window hides that; an 8k local window
+    rejects the request outright (measured: a 370-event day renders ~13.4k tokens against
+    an 8192 window -> HTTP 400 -> every busy day silently degrades to the raw archive)."""
+
+    def _day(self, n, ts="2026-06-21T10:00:00+03:00"):
+        return [focus(f"editing module_{i}.py - Visual Studio Code", pid="logger",
+                      active_file=f"C:/repo/module_{i}.py", ts=ts) for i in range(n)]
+
+    def test_a_day_that_fits_is_one_chunk(self):
+        evs = self._day(3)
+        self.assertEqual(syn.chunk_day_by_budget(evs, 100_000), [evs])
+
+    def test_unbounded_budget_never_splits(self):
+        evs = self._day(50)
+        self.assertEqual(len(syn.chunk_day_by_budget(evs, 0)), 1)
+
+    def test_over_budget_day_splits_and_keeps_every_event(self):
+        evs = self._day(40)
+        budget = syn.est_tokens(syn._raw_day_block(evs)) // 4
+        chunks = syn.chunk_day_by_budget(evs, budget)
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual([e for c in chunks for e in c], evs)     # C5 — nothing dropped
+        for c in chunks[:-1]:
+            self.assertLessEqual(syn.est_tokens(syn._raw_day_block(c)), budget)
+
+    def test_entry_call_is_split_so_prose_survives_a_small_window(self):
+        evs = self._day(40)
+        by_date = {"20260621": evs}
+        budget = syn.est_tokens(syn._raw_day_block(evs)) // 4
+        client = FakeClient("Worked through the module edits.")
+        opts = SynthesisOptions(write_entries=True, entry_batch="adaptive",
+                                max_input_tokens=budget)
+        sections, feeds, calls, errs = syn._entry_for_unit(
+            PROJECTS[0], ["20260621"], by_date, client, opts)
+
+        self.assertGreater(calls, 1)                              # split across calls
+        self.assertEqual(errs, [])
+        self.assertIn("Worked through the module edits.", sections["20260621"])
+        # Every chunk's prompt fits the budget — the whole point of the split.
+        for _system, user in client.sent:
+            self.assertLessEqual(syn.est_tokens(user), budget * 2)
+        # One day heading, not one per chunk.
+        self.assertEqual(sections["20260621"].count("## 2026-06-21"), 1)
+
+    def test_the_budget_pays_for_the_prompt_scaffolding_too(self):
+        """The packer measured only the rendered event block, so the system prompt, project
+        description and keyword list rode along unbudgeted — a real request is always bigger
+        than the batch the caller sized."""
+        project = {"id": "logger", "name": "ThroughLog",
+                   "description": "d " * 400,
+                   "signals": {"keywords": [f"kw{i}" for i in range(60)]}}
+        opts = SynthesisOptions(write_entries=True, entry_batch="adaptive",
+                                max_input_tokens=5461)
+        overhead = syn.entry_prompt_overhead(project)
+        self.assertGreater(overhead, 100)                        # the template is not free
+        tightened = syn.budget_for_events(project, opts)
+        self.assertEqual(tightened.max_input_tokens, 5461 - overhead)
+        # Unbounded stays unbounded — cloud path untouched.
+        self.assertEqual(
+            syn.budget_for_events(project, replace(opts, max_input_tokens=0)).max_input_tokens, 0)
+
+    def test_rendered_entry_prompt_fits_the_window(self):
+        """The assertion the earlier tests were missing: measure the prompt that is
+        actually SENT, not the block that goes into it."""
+        window, reply = 8192, 1500
+        budget = (window - reply) * 2 // 3
+        project = {"id": "logger", "name": "ThroughLog",
+                   "description": "a long project description. " * 60,
+                   "signals": {"keywords": [f"kw{i}" for i in range(40)]}}
+        evs = self._day(300)
+        by_date = {"20260621": evs}
+        opts = syn.budget_for_events(
+            project, SynthesisOptions(write_entries=True, entry_batch="adaptive",
+                                      max_input_tokens=budget, entry_max_tokens=reply))
+        client = FakeClient("Prose.")
+        syn._entry_for_unit(project, ["20260621"], by_date, client, opts)
+
+        self.assertGreater(len(client.sent), 1)                  # it did have to split
+        for system, user in client.sent:
+            total = syn.est_tokens(system) + syn.est_tokens(user) + reply
+            self.assertLessEqual(total, window,
+                                 f"request of {total} tok would be rejected by a {window} window")
+
+    def test_one_failed_chunk_still_yields_the_others(self):
+        evs = self._day(40)
+        by_date = {"20260621": evs}
+        budget = syn.est_tokens(syn._raw_day_block(evs)) // 4
+
+        class FlakyFirst:
+            def __init__(self):
+                self.calls = 0
+
+            def chat(self, system, user, **kw):
+                self.calls += 1
+                if self.calls == 1:
+                    raise LLMError("model down")
+                return "Second half went fine."
+
+        client = FlakyFirst()
+        opts = SynthesisOptions(write_entries=True, entry_batch="adaptive",
+                                max_input_tokens=budget)
+        sections, _feeds, calls, errs = syn._entry_for_unit(
+            PROJECTS[0], ["20260621"], by_date, client, opts)
+        self.assertTrue(errs)
+        self.assertIn("Second half went fine.", sections["20260621"])
+
+    def test_every_chunk_failing_falls_back_to_the_archive(self):
+        evs = self._day(40)
+        by_date = {"20260621": evs}
+        budget = syn.est_tokens(syn._raw_day_block(evs)) // 4
+        opts = SynthesisOptions(write_entries=True, entry_batch="adaptive",
+                                max_input_tokens=budget)
+        sections, _feeds, calls, errs = syn._entry_for_unit(
+            PROJECTS[0], ["20260621"], by_date, FakeClient(LLMError("dead")), opts)
+        self.assertEqual(calls, 0)
+        self.assertTrue(errs)
+        self.assertIn("module_0.py", sections["20260621"])         # deterministic archive
+
+
+class EchoedPromptIsAFailure(unittest.TestCase):
+    """A small model handing the prompt back is a failure that is not empty, so the
+    empty-reply check waved it through and the scaffolding landed in the journal looking
+    like a real entry. Observed live from qwen2.5-1.5b-Q4."""
+
+    PROMPT = (
+        "PROJECT: \"Smart Activity Logger\"\n"
+        "DATE: 2026-08-06\n"
+        "For THIS project, be especially sure to capture: the signal stack and the gate\n"
+        "[22:33] file modified: ~/repo/tests/test_nightly.py\n"
+        "[22:33] file modified: ~/repo/tests/test_onboard.py\n"
+        "[22:34] file modified: ~/repo/tests/test_os_focus.py\n"
+    )
+
+    def test_verbatim_echo_is_caught(self):
+        self.assertTrue(syn.is_echoed_prompt(self.PROMPT, self.PROMPT))
+
+    def test_fenced_echo_is_caught(self):
+        self.assertTrue(syn.is_echoed_prompt(f"```markdown\n{self.PROMPT}```", self.PROMPT))
+
+    def test_real_prose_is_not_flagged_even_when_it_quotes_a_line(self):
+        prose = (
+            "Spent the evening on the test suite, touching the nightly scheduler and the\n"
+            "onboarding path. The focus-probe tests were updated alongside them, which\n"
+            "suggests the platform dispatch changed shape rather than just gaining cases.\n"
+            "[22:33] file modified: ~/repo/tests/test_nightly.py\n"
+        )
+        self.assertFalse(syn.is_echoed_prompt(prose, self.PROMPT))
+
+    def test_short_replies_are_left_alone(self):
+        self.assertFalse(syn.is_echoed_prompt("Fixed the gate.", self.PROMPT))
+
+    def test_reformatted_echo_still_counts_as_echo(self):
+        """The live miss: chunk 4 of 4 handed the task instruction back wrapped in `**...**`
+        and bulleted the event lines, so exact matching scored it as original writing and it
+        landed just under the threshold. Re-decoration is not authorship."""
+        reply = (
+            "- **[22:33] file modified: ~/repo/tests/test_nightly.py**\n"
+            "* [22:33] file modified: ~/repo/tests/test_onboard.py\n"
+            "1. [22:34] file modified: ~/repo/tests/test_os_focus.py\n"
+            "> **For THIS project, be especially sure to capture: the signal stack and the gate**\n"
+        )
+        self.assertTrue(syn.is_echoed_prompt(reply, self.PROMPT))
+
+    def test_normalizing_does_not_reach_inside_the_line(self):
+        """_echo_norm strips decoration only. A sentence that merely *mentions* a file is
+        still original writing, and bulleting a real observation must not make it an echo."""
+        self.assertEqual(syn._echo_norm("  - **hello world**  "), "hello world")
+        self.assertEqual(syn._echo_norm("2) *nested `code` here*"), "nested `code` here")
+        self.assertEqual(syn._echo_norm("plain line"), "plain line")
+        self.assertEqual(syn._echo_norm("a * b and c * d"), "a * b and c * d")   # not emphasis
+        prose = (
+            "- Reworked the nightly scheduler so a missed window retries at next launch.\n"
+            "- Onboarding now merges rather than clobbers an existing project entry.\n"
+            "- Focus probes moved behind the platform dispatch, tests updated to match.\n"
+        )
+        self.assertFalse(syn.is_echoed_prompt(prose, self.PROMPT))
+
+    def test_the_real_failure_shape_is_caught(self):
+        """The live failure was not a *pure* echo: the model added a heading of its own and
+        stopped mid-line, so an equality check would have missed it. Verified against the
+        captured reply from a real qwen2.5-1.5b run before being pinned here."""
+        reply = (
+            "**2026-08-06 (part 1/3)**\n"                     # model-authored, not echoed
+            "\n"
+            "[22:33] file modified: ~/repo/tests/test_nightly.py\n"
+            "[22:33] file modified: ~/repo/tests/test_onboard.py\n"
+            "[22:34] file modified: ~/repo/tests/test_os_focus.py\n"
+            "[22:34] file modified: ~/repo/thro\n"            # truncated mid-path
+        )
+        self.assertTrue(syn.is_echoed_prompt(reply, self.PROMPT))
+
+    def test_echo_degrades_to_the_deterministic_archive(self):
+        evs = [focus("editing gate.py - Visual Studio Code", pid="logger",
+                     active_file="C:/repo/gate.py")]
+        by_date = {"20260621": evs}
+
+        class Echoer:
+            def chat(self, system, user, **kw):
+                return user                                  # hand the prompt straight back
+
+        sections, _feeds, calls, errs = syn._entry_for_unit(
+            PROJECTS[0], ["20260621"], by_date, Echoer(),
+            SynthesisOptions(write_entries=True, entry_batch="adaptive"))
+        self.assertEqual(calls, 0)
+        self.assertTrue(any("echoed" in e for e in errs), errs)
+        self.assertNotIn("ACTIVITY ON", sections["20260621"])
+        self.assertIn("gate.py", sections["20260621"])        # archive fallback, not scaffolding
 
 
 class PeriodKey(unittest.TestCase):
