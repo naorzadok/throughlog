@@ -4,9 +4,14 @@ Two deterministic cores, both clock-injected and simulator-testable (no watchdog
 no git binary, no clock in the core):
 
   * ``FileChurnFilter`` (case O4) — turns the raw firehose of a save (lock files,
-    hex temp scratch, .bak backups, plus several write notifications for the real
+    hex temp scratch, .bak backups, atomic write-then-rename scratch such as
+    ``client.py.tmp.<pid>.<nonce>``, plus several write notifications for the real
     file) into exactly ONE FILE_CHANGE per real save: noise paths are dropped and
-    rapid repeats of the same real file are coalesced.
+    rapid repeats of the same real file are coalesced. A rename is attributed to
+    where it LANDS, so dropping the scratch name never drops the save itself, and a
+    ``deleted`` whose file is still on disk is corrected to ``modified`` (Windows
+    reports an atomic replace as delete-then-rename, so a save would otherwise be
+    journaled as a deletion).
 
   * actor attribution (case A1) — splits FILE_CHANGE / GIT_COMMIT events by who
     did the work: git author is the strongest signal; otherwise recent human
@@ -42,6 +47,56 @@ _NOISE_DIR_PARTS = {
 _HEX_TEMP_RE = re.compile(r"^[0-9A-Fa-f]{8,}$")   # extensionless hex scratch (CAD/Excel)
 _NUMBERED_BAK_RE = re.compile(r"\.\d+\.bak$|~\d+$|\.bak\d+$")
 
+# --- transient scratch from an atomic write-then-rename save ---------------- #
+# A safe save is: write `<name>.tmp.<pid>.<nonce>` -> fsync -> rename over the real
+# file. The scratch name is NEVER a real edit — it exists for milliseconds and is
+# unlinked — but it *does* reach the watcher, and left unfiltered it dominates both
+# the deterministic archive and the LLM entry prompt (an editor writing 40 files
+# yields 40 phantom "Files changed" rows). The real edit is the rename TARGET, which
+# `FileChurnFilter.feed` keeps by judging the destination path.
+#
+# Matched by shape, not by tool: any `.tmp`/`.temp` segment mid-name followed by a
+# machine-generated tail (pid, hex nonce, or both).
+_ATOMIC_TMP_RE = re.compile(
+    r"\.(?:tmp|temp)\.[0-9A-Za-z]+(?:[.\-_][0-9A-Za-z]+)*$", re.IGNORECASE)
+
+# A bare nonce tail with no `.tmp` marker: `client.py.99be50a2c890`. Eight-plus
+# characters drawn only from [0-9A-Fa-f] is not a real extension.
+_HEX_SUFFIX_RE = re.compile(r"^\.[0-9A-Fa-f]{8,}$")
+
+# Well-known editor / installer scratch shapes that carry no `.tmp` marker at all.
+_TRANSIENT_NAME_RE = re.compile(
+    r"""
+      ~$                                  # editor backup:        app.py~
+    | ^\.\#                               # Emacs lock:           .#app.py
+    | ^\#.*\#$                            # Emacs auto-save:      #app.py#
+    | ^\.goutputstream-                   # GTK atomic save
+    | \.sb-[0-9A-Za-z]+-[0-9A-Za-z]+$     # npm/macOS safe write: package.json.sb-1a2b-Xy9
+    | ___jb_(?:tmp|old)___$               # JetBrains safe write
+    | \.vsctmp$                           # VS Code safe write
+    | \.tmp[0-9A-Za-z]{3,}$               # glued nonce:          app.py.tmp3f2a
+    """,
+    re.VERBOSE | re.IGNORECASE,
+)
+
+
+def is_transient_write(path: str) -> bool:
+    """True when the BASENAME is scratch produced by a save (atomic write-then-rename,
+    editor backup/lock), rather than a file anyone edits.
+
+    Deliberately pattern-shaped rather than a per-tool denylist: the next editor will
+    invent its own suffix, but they all reduce to "real name + machine-generated tail".
+    Judged from the name alone, so it is pure and works on paths that no longer exist
+    by the time the watcher reports them."""
+    name = PureWindowsPath(path).name
+    if not name:
+        return False
+    if _ATOMIC_TMP_RE.search(name):
+        return True
+    if _TRANSIENT_NAME_RE.search(name):
+        return True
+    return bool(_HEX_SUFFIX_RE.match(PureWindowsPath(name).suffix))
+
 
 def is_noise(path: str) -> bool:
     p = PureWindowsPath(path)
@@ -54,6 +109,8 @@ def is_noise(path: str) -> bool:
     if not ext and _HEX_TEMP_RE.match(name):
         return True
     if _NUMBERED_BAK_RE.search(name):
+        return True
+    if is_transient_write(name):
         return True
     lowered = {part.lower() for part in p.parts}
     return bool(lowered & _NOISE_DIR_PARTS)
@@ -105,6 +162,7 @@ class RawFsEvent:
     action: str = "modified"     # created | modified | moved | deleted
     author: str = ""             # git author, when resolvable
     human_active: bool = False   # human key/mouse input within the last few seconds
+    dest_path: str = ""          # rename target, for action="moved" (the real edit)
 
 
 def _elapsed(start: str, end: str) -> float:
@@ -129,7 +187,7 @@ def should_capture_diff(rel_path: str, policy) -> bool:
 class FileChurnFilter:
     def __init__(self, *, coalesce_sec: float = 2.0, burst_window_sec: float = 5.0,
                  burst_threshold: int = 5, actor_config: ActorConfig | None = None,
-                 diff_fn=None, policy=None) -> None:
+                 diff_fn=None, policy=None, exists_fn=None) -> None:
         self.coalesce_sec = float(coalesce_sec)
         self.burst_window = float(burst_window_sec)
         self.burst_threshold = int(burst_threshold)
@@ -139,16 +197,42 @@ class FileChurnFilter:
         # so the deterministic core and existing tests are unchanged.
         self.diff_fn = diff_fn
         self.policy = policy
+        # `exists_fn(path) -> bool` reports whether a path is still on disk (the live
+        # driver passes os.path.exists). Injected rather than imported so the core stays
+        # dependency-free; None -> actions are never corrected, byte-identical to before.
+        self.exists_fn = exists_fn
         self._last_emit: dict[str, str] = {}     # path -> ts of last emitted change
         self._recent: deque[str] = deque()       # ts of recent emitted changes (burst window)
 
+    def _resolve_action(self, action: str, path: str) -> str:
+        """Correct a reported action against real OS state.
+
+        Windows reports an atomic replace as delete-then-rename on the SAME target, and
+        the delete lands first — so the save is recorded as ``deleted`` and the rename is
+        coalesced away behind it. A ``deleted`` whose path is still on disk was an
+        overwrite, not a removal; journaling it as a deletion is worse than useless.
+        A genuine deletion (path really gone) is left alone, so real removals still read
+        as deletions."""
+        if action != "deleted" or self.exists_fn is None:
+            return action
+        try:
+            return "modified" if self.exists_fn(path) else action
+        except Exception:
+            return action              # a stat failure must never rewrite the record
+
     def feed(self, ev: RawFsEvent) -> list[NormalizedEvent]:
-        if is_noise(ev.path):
+        # A rename is an edit of where it LANDS, so a move is judged and reported by
+        # its destination. This is what keeps the transient-write filter from
+        # swallowing the save it belongs to: `client.py.tmp.<pid>.<nonce>` is dropped
+        # on sight, but the rename that puts it at `client.py` still emits one
+        # FILE_CHANGE for `client.py` (and the scratch name never reaches the bus).
+        path = ev.dest_path or ev.path
+        if is_noise(path):
             return []                              # drop lock / temp / backup churn
-        last = self._last_emit.get(ev.path)
+        last = self._last_emit.get(path)
         if last is not None and _elapsed(last, ev.ts) < self.coalesce_sec:
             return []                              # coalesce repeats of the same real file
-        self._last_emit[ev.path] = ev.ts
+        self._last_emit[path] = ev.ts
 
         self._recent.append(ev.ts)
         while self._recent and _elapsed(self._recent[0], ev.ts) > self.burst_window:
@@ -158,14 +242,16 @@ class FileChurnFilter:
         actor, method, conf = attribute_actor(
             ev.author, ev.human_active, burst_size, self.actor_cfg, self.burst_threshold)
         e = make_event(FILE_CHANGE, kind="fs", adapter="fs_git",
-                       payload={"path": ev.path, "action": ev.action, "actor": actor},
+                       payload={"path": path,
+                                "action": self._resolve_action(ev.action, path),
+                                "actor": actor},
                        ts_wall=ev.ts)
         e.attribution.method = method
         e.attribution.confidence = conf
 
-        if self.diff_fn is not None and should_capture_diff(ev.path, self.policy):
+        if self.diff_fn is not None and should_capture_diff(path, self.policy):
             try:
-                diff = self.diff_fn(ev.path)
+                diff = self.diff_fn(path)
             except Exception:
                 diff = None                        # never let a diff failure drop the event
             if diff:
@@ -306,7 +392,8 @@ def watch_live(emitter, roots, *, stop=None, human_active_fn=lambda: False,
     from throughlog.schema import now_iso
 
     stop = stop or threading.Event()
-    churn = FileChurnFilter(diff_fn=_make_diff_fn(policy), policy=policy, **cfg)
+    churn = FileChurnFilter(diff_fn=_make_diff_fn(policy), policy=policy,
+                            exists_fn=os.path.exists, **cfg)
     excl = [os.path.normcase(os.path.abspath(str(e))) for e in (exclude or [])]
 
     def _excluded(path: str) -> bool:
@@ -315,9 +402,13 @@ def watch_live(emitter, roots, *, stop=None, human_active_fn=lambda: False,
 
     class _Handler(FileSystemEventHandler):
         def on_any_event(self, event):
-            if event.is_directory or _excluded(event.src_path):
+            # watchdog reports a rename as one moved event: src_path is the (usually
+            # transient) source, dest_path is where it landed. Hand both to the core
+            # and let it decide — including which one the exclude list applies to.
+            dest = getattr(event, "dest_path", "") or ""
+            if event.is_directory or _excluded(dest or event.src_path):
                 return
-            raw = RawFsEvent(ts=now_iso(), path=event.src_path,
+            raw = RawFsEvent(ts=now_iso(), path=event.src_path, dest_path=dest,
                              action=event.event_type, human_active=human_active_fn())
             for ev in churn.feed(raw):
                 emitter.emit(ev)

@@ -1,0 +1,25 @@
+{
+  "name": "o4_replace_delete_label",
+  "description": "O4 — Windows reports an atomic replace as delete-then-rename on the SAME target, and the delete lands FIRST, so a save used to be journaled as `action=deleted` (measured: ~11k of 12.7k deleted events in the real log were for files that still existed). The churn filter corrects a `deleted` whose path is still on disk to `modified`, while a genuine deletion — the file really is gone — is left as `deleted`. Net: one `modified` for the saved file, one honest `deleted` for the removed one.",
+  "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
+  "filesystem": {
+    "coalesce_sec": 2,
+    "existing_paths": [
+      "C:/Users/dev/Desktop/projects/throughlog/throughlog/llm/client.py"
+    ],
+    "events": [
+      {"ts": "2026-08-07T10:00:00+03:00", "action": "created",  "path": "C:/Users/dev/Desktop/projects/throughlog/throughlog/llm/client.py.tmp.4264.99be50a2c890"},
+      {"ts": "2026-08-07T10:00:01+03:00", "action": "deleted",  "path": "C:/Users/dev/Desktop/projects/throughlog/throughlog/llm/client.py", "human_active": true},
+      {"ts": "2026-08-07T10:00:01+03:00", "action": "moved",    "path": "C:/Users/dev/Desktop/projects/throughlog/throughlog/llm/client.py.tmp.4264.99be50a2c890", "dest_path": "C:/Users/dev/Desktop/projects/throughlog/throughlog/llm/client.py", "human_active": true},
+      {"ts": "2026-08-07T10:05:00+03:00", "action": "deleted",  "path": "C:/Users/dev/Desktop/projects/throughlog/throughlog/obsolete.py", "human_active": true}
+    ]
+  },
+  "expect": {
+    "written": 2,
+    "event_types": {"FILE_CHANGE": 2},
+    "action_counts": {"modified": 1, "deleted": 1},
+    "persisted_present": ["client.py", "obsolete.py"],
+    "persisted_absent": ["Users", ".tmp.", "99be50a2c890"],
+    "redactions_any": ["path"]
+  }
+}

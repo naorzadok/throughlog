@@ -99,7 +99,14 @@ def _run_filesystem(spec: dict, bus: EventBus) -> None:
     — no git binary needed."""
     cfg = {k: spec[k] for k in _FS_CFG_KEYS if k in spec}
     actor_cfg = ActorConfig(**{k: tuple(v) for k, v in spec.get("actor", {}).items()})
-    churn = FileChurnFilter(actor_config=actor_cfg, **cfg)
+    # Declarative stand-in for the live `os.path.exists`: a scenario lists the paths
+    # that are still on disk, so delete-vs-overwrite is exercised without a real FS.
+    # Absent -> None, i.e. actions are reported exactly as the scenario states them.
+    exists_fn = None
+    if "existing_paths" in spec:
+        existing = set(spec["existing_paths"])
+        exists_fn = lambda p: p in existing            # noqa: E731
+    churn = FileChurnFilter(actor_config=actor_cfg, exists_fn=exists_fn, **cfg)
     for ev in spec.get("events", []):
         if ev.get("kind") == "git_commit":
             commit = make_git_commit(
@@ -114,7 +121,8 @@ def _run_filesystem(spec: dict, bus: EventBus) -> None:
             raw = RawFsEvent(ts=ev["ts"], path=ev["path"],
                              action=ev.get("action", "modified"),
                              author=ev.get("author", ""),
-                             human_active=ev.get("human_active", False))
+                             human_active=ev.get("human_active", False),
+                             dest_path=ev.get("dest_path", ""))
             for out in churn.feed(raw):
                 if "diff" in ev:
                     out.payload["diff"] = ev["diff"]
@@ -277,6 +285,17 @@ def _check(expect: dict, bus: EventBus, persisted: list[dict], text: str,
             if actors.get(a, 0) != n:
                 ok = False
                 msgs.append(f"actor_counts[{a}]={actors.get(a, 0)}, expected {n} (saw {actors})")
+
+    if "action_counts" in expect:
+        actions: dict[str, int] = {}
+        for ev in persisted:
+            a = (ev.get("payload") or {}).get("action")
+            if a is not None:
+                actions[a] = actions.get(a, 0) + 1
+        for a, n in expect["action_counts"].items():
+            if actions.get(a, 0) != n:
+                ok = False
+                msgs.append(f"action_counts[{a}]={actions.get(a, 0)}, expected {n} (saw {actions})")
 
     if "trust_counts" in expect:
         trust: dict[str, int] = {}

@@ -1,0 +1,33 @@
+{
+  "name": "o4_atomic_write_temp",
+  "description": "O4 — an editor/tool saves two files with an atomic write-then-rename: it writes `<name>.tmp.<pid>.<nonce>` scratch, then renames it over the real file. The scratch names are transient and must never reach the bus, but the rename that lands on the real name IS the edit — so the churn filter drops every `.tmp.<pid>.<nonce>` path and emits exactly ONE FILE_CHANGE per final filename. A `*~` editor backup and an Emacs `.#` lock fired in the same window are dropped too.",
+  "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
+  "filesystem": {
+    "coalesce_sec": 2,
+    "events": [
+      {"ts": "2026-08-06T21:52:00+03:00", "action": "created",  "path": "C:/Users/dev/Desktop/projects/throughlog/throughlog/llm/client.py.tmp.4264.99be50a2c890"},
+      {"ts": "2026-08-06T21:52:00+03:00", "action": "modified", "path": "C:/Users/dev/Desktop/projects/throughlog/throughlog/llm/client.py.tmp.4264.99be50a2c890"},
+      {"ts": "2026-08-06T21:52:01+03:00", "action": "moved",    "path": "C:/Users/dev/Desktop/projects/throughlog/throughlog/llm/client.py.tmp.4264.99be50a2c890", "dest_path": "C:/Users/dev/Desktop/projects/throughlog/throughlog/llm/client.py", "human_active": true},
+      {"ts": "2026-08-06T21:52:01+03:00", "action": "modified", "path": "C:/Users/dev/Desktop/projects/throughlog/throughlog/llm/client.py", "human_active": true},
+      {"ts": "2026-08-06T21:52:02+03:00", "action": "deleted",  "path": "C:/Users/dev/Desktop/projects/throughlog/throughlog/llm/client.py.tmp.4264.99be50a2c890"},
+      {"ts": "2026-08-06T21:52:03+03:00", "action": "created",  "path": "C:/Users/dev/Desktop/projects/throughlog/config.example.json.tmp.4264.aaaf3032a5d4"},
+      {"ts": "2026-08-06T21:52:04+03:00", "action": "moved",    "path": "C:/Users/dev/Desktop/projects/throughlog/config.example.json.tmp.4264.aaaf3032a5d4", "dest_path": "C:/Users/dev/Desktop/projects/throughlog/config.example.json", "human_active": true},
+      {"ts": "2026-08-06T21:52:05+03:00", "action": "created",  "path": "C:/Users/dev/Desktop/projects/throughlog/throughlog/llm/client.py~"},
+      {"ts": "2026-08-06T21:52:05+03:00", "action": "created",  "path": "C:/Users/dev/Desktop/projects/throughlog/throughlog/llm/.#client.py"}
+    ]
+  },
+  "expect": {
+    "written": 2,
+    "event_types": {"FILE_CHANGE": 2},
+    "persisted_present": ["client.py", "config.example.json"],
+    "persisted_absent": [
+      "Users",
+      ".tmp.",
+      "99be50a2c890",
+      "aaaf3032a5d4",
+      "client.py~",
+      ".#client.py"
+    ],
+    "redactions_any": ["path"]
+  }
+}
