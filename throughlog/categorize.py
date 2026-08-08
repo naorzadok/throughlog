@@ -33,6 +33,7 @@ from throughlog.schema import (
     FOCUS_SESSION, DEEP_WORK, FILE_CHANGE, GIT_COMMIT, NARRATION, CLIPBOARD,
     IDLE_START, IDLE_END, LONG_RUN, AGENT_REPORT, SHELL_COMMAND,
 )
+from throughlog import activity
 from throughlog.privacy.redactors import normalize_home_paths
 from throughlog.llm.client import LLMError, strip_reasoning
 from throughlog.llm.prompts import build_categorize_prompt
@@ -57,6 +58,14 @@ def _event_signals(ev: NormalizedEvent) -> dict[str, Any]:
     # Focus-style payloads (FOCUS_SESSION, DEEP_WORK, LONG_RUN share the shape).
     if p.get("anchor"):
         titles.append(str(p["anchor"]))
+        # The site the window was on — derived from that same anchor at read time,
+        # never captured (throughlog/activity.py). It adds exactly one token: the
+        # resolved host, so a project that lists `github.com` in `signals.domains`
+        # matches a tab titled only "... · GitHub". A host is all it can ever add —
+        # never a URL, never a query string.
+        site = activity.extract_domain(str(p["anchor"]))
+        if site:
+            titles.append(site)
     if p.get("process"):
         procs.append(str(p["process"]).lower())
     if p.get("active_file"):

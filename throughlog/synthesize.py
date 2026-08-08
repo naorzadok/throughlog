@@ -27,6 +27,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+from throughlog import activity
 from throughlog.schema import (
     NormalizedEvent,
     FOCUS_SESSION, DEEP_WORK, LONG_RUN, FILE_CHANGE, GIT_COMMIT,
@@ -147,6 +148,14 @@ def _basename(path: str) -> str:
     return path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
 
 
+def _span(seconds: float) -> str:
+    """Seconds as the coarsest unit that still says something ("1h 20m", "6m")."""
+    secs = int(max(0.0, float(seconds or 0)))
+    if secs >= 3600:
+        return f"{secs // 3600}h {(secs % 3600) // 60}m"
+    return f"{secs // 60}m" if secs >= 60 else f"{secs}s"
+
+
 def _as_event(ev: Any) -> NormalizedEvent:
     return ev if isinstance(ev, NormalizedEvent) else NormalizedEvent.from_dict(ev)
 
@@ -229,6 +238,14 @@ def summarize_event(ev: NormalizedEvent) -> str:
         intent = p.get("intent")
         if isinstance(intent, dict) and intent.get("label"):
             parts.append(f'  intent: "{intent["label"]}"')
+        # What kind of work this was, and where. Derived from the anchor at read
+        # time (throughlog/activity.py) rather than stored, so an hour on a call
+        # stops arriving as an unnamed block — including on days already captured.
+        act = activity.classify(anchor, str(p.get("process", "")))
+        if act.kind:
+            parts.append(f"  kind: {act.kind}")
+        if act.domain:
+            parts.append(f"  site: {act.domain}")
         sats = [s.get("title", "") for s in p.get("satellites", []) or []
                 if isinstance(s, dict) and s.get("title")]
         if sats:
@@ -307,6 +324,23 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent]) -> str
             meta = f"{dur}s, {mode}" if mode else f"{dur}s"
             lines.append(f"- {_hhmm(e.ts_wall)} — {anchor} ({meta}){intent_str}{sat_str}")
         lines.append("")
+
+        # The number the day could never produce. Half of most days is not code, and
+        # an hour on a call arrived here as a session on an app with no file and no
+        # intent — captured, and unnameable. Derived from the anchor titles already
+        # in these events (throughlog/activity.py), which is why it applies to every
+        # day already on disk rather than only to days captured from here on.
+        # A denylisted session has no anchor and no process, so it contributes to
+        # nothing — private time stays private and stays uncounted.
+        kinds = activity.rollup([(str((e.payload or {}).get("anchor", "")),
+                                  str((e.payload or {}).get("process", "")),
+                                  _as_int((e.payload or {}).get("duration_sec")))
+                                 for e in sessions])
+        if kinds:
+            lines.append("### Time by activity")
+            for kind, secs in sorted(kinds.items(), key=lambda kv: -kv[1]):
+                lines.append(f"- {kind}: {_span(secs)}")
+            lines.append("")
 
     commits = [e for e in events if e.type == GIT_COMMIT]
     if commits:

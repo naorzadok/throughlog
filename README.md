@@ -140,6 +140,10 @@ The line is drawn where a sender cannot reach it. Nothing in the report decides 
 
 Where you were is worked out from the focused window — a path in its title, or the folder name of a project you track — and if that cannot be answered confidently, the answer is *no preview*, never *any preview*. Nothing about the guess grants anything either: the window is only ever asked where you were, and the same allowlist that gates your files decides whether that counts. Turn it off entirely with `privacy.clipboard_preview: false`, and `privacy.clipboard_preview_chars` caps how much is ever kept.
 
+**Half your day is not code, and the journal now says so.** An hour on a call used to arrive as an unnamed block — a window belonging to `zoom.exe` with no file in it and nothing to say about it — and an afternoon of reviewing someone else's pull requests looked exactly like an afternoon of idle browsing. Both were captured the whole time; neither could be named. Meetings, code review and document work are now recognized for what they are, and the archive can finally answer *"how much of Tuesday was actually meetings?"* with a number: `meeting: 3h 10m, review: 25m`.
+
+None of that is new collection — it is read out of the window titles already on disk, at the moment the journal is written. Which means it costs nothing at capture, it applies to **every day you have already recorded** rather than only to days from here on, and when the rules get better your old days get better with them. It also means it can see only what the gate already allowed: a stretch you spent in a denylisted app has no title left to read, so it stays anonymous *and* stays out of every total. Where you were is recorded as a **site, never an address** — `github.com`, not the page you had open — because the host says which tool you were in and the rest of the URL says which invoice, which ticket, which search.
+
 A typical day is then: `capture` runs all day → `synthesize` (e.g. nightly) turns the captured thin-log into journals.
 
 ### Worked somewhere you never set up? Adopt it later
