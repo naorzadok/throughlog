@@ -326,6 +326,104 @@ class AutomationSettings(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+# Untracked-work card — pure render over adopt.Suggestion
+# --------------------------------------------------------------------------- #
+class UntrackedCard(unittest.TestCase):
+    def _sug(self, root, secs=4000.0, sessions=3, days=("20260805",), resolved=True):
+        from throughlog.adopt import Suggestion
+        return Suggestion(root=root, seconds=secs, sessions=sessions,
+                          days=days, resolved=resolved)
+
+    def test_absent_when_nothing_untracked(self):
+        self.assertEqual(server.untracked_card_html([], "t"), "")
+        out = server.settings_html({}, [], token="t")     # default -> no card at all
+        self.assertNotIn("Worked on, but not tracked", out)
+
+    def test_resolved_folder_gets_an_adopt_button(self):
+        out = server.untracked_card_html([self._sug(r"~\dev\newapp")], "tok")
+        self.assertIn("Worked on, but not tracked", out)
+        self.assertIn('action="/settings/project"', out)  # same guarded endpoint
+        self.assertIn('name="folder" value="~\\dev\\newapp"', out)
+        self.assertIn("tok", out)                         # CSRF token carried
+        self.assertIn("1h 06m over 1 day(s), 3 session(s)", out)
+
+    def test_named_workspace_is_reported_not_offered(self):
+        """A workspace name is not a path — offering a button would post a folder that
+        does not exist. It is told, not offered."""
+        out = server.untracked_card_html([self._sug("CellML", resolved=False)], "tok")
+        self.assertIn("CellML", out)
+        self.assertIn("location unknown", out)
+        self.assertNotIn('name="folder"', out)
+
+    def test_card_renders_inside_the_projects_section(self):
+        out = server.settings_html({}, [], token="t",
+                                   untracked=[self._sug(r"~\dev\newapp")])
+        self.assertIn("Worked on, but not tracked", out)
+        self.assertIn("Add a project folder", out)        # still the manual adder too
+
+    def test_root_is_escaped(self):
+        out = server.untracked_card_html([self._sug('~/x"><script>')], "t")
+        self.assertNotIn("<script>", out)
+
+    def test_recovered_count_is_reported_on_the_added_banner(self):
+        out = server.settings_html({}, [], token="t", added="newapp", recovered=12)
+        self.assertIn("Replayed 12 past commit(s)", out)
+        plain = server.settings_html({}, [], token="t", added="newapp")
+        self.assertNotIn("Replayed", plain)               # 0 -> no misleading claim
+
+
+class UntrackedWorkReader(unittest.TestCase):
+    """The bounded disk reader behind the card."""
+
+    def test_missing_events_dir_yields_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(server.untracked_work(Path(td), {}, []), [])
+
+    def test_finds_a_folder_no_project_covers(self):
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            ev = Path(td) / "events"
+            ev.mkdir()
+            now = datetime.now(timezone.utc)
+            rows = [make_event(FOCUS_SESSION, kind="human", adapter="os_focus",
+                               ts_wall=(now - timedelta(minutes=i)).isoformat(),
+                               payload={"anchor": "Code", "duration_sec": 1200.0,
+                                        "active_file": r"~\dev\newapp\main.py"}).to_dict()
+                    for i in range(3)]
+            (ev / "20260805.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+            out = server.untracked_work(Path(td), {}, [], min_seconds=60.0)
+            self.assertTrue(any("newapp" in s.root for s in out))
+
+    def test_bad_json_degrades_to_empty_not_a_broken_settings_page(self):
+        with tempfile.TemporaryDirectory() as td:
+            ev = Path(td) / "events"
+            ev.mkdir()
+            (ev / "20260805.jsonl").write_text("{not json\n", encoding="utf-8")
+            self.assertEqual(server.untracked_work(Path(td), {}, []), [])
+
+
+class BackfillOnAdd(unittest.TestCase):
+    def test_non_git_project_recovers_nothing_and_does_not_raise(self):
+        with tempfile.TemporaryDirectory() as td:
+            entry = {"id": "x", "signals": {"paths": [td]}}
+            self.assertEqual(
+                server.backfill_project(entry, {}, [entry], Path(td) / "data"), 0)
+
+    def test_empty_entry_is_safe(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(server.backfill_project({}, {}, [], Path(td)), 0)
+
+    def test_project_for_folder_matches_through_the_allowlist(self):
+        with tempfile.TemporaryDirectory() as td:
+            sub = Path(td) / "pkg"
+            sub.mkdir()
+            entry = {"id": "x", "signals": {"paths": [str(sub)]}}
+            self.assertEqual(server._project_for_folder(str(sub), [entry]), entry)
+            self.assertEqual(server._project_for_folder(td, [entry]), {})
+
+
+# --------------------------------------------------------------------------- #
 # POST routes — CSRF, ask, actions, settings (in-process, offline)
 # These never write real config.json/projects.json: config-mutating routes are
 # covered by test_appconfig with temp paths; here we exercise routing + guards
