@@ -281,6 +281,93 @@ class RunDriver(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+class PersistedDayShape(unittest.TestCase):
+    """`journal/shapes/` keeps the ribbon after retention purges `data/events/`."""
+
+    def setUp(self):
+        self.out = Path(tempfile.mkdtemp(prefix="tl_shape_test_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.out, ignore_errors=True)
+
+    def _shape_file(self, day="2026-06-21"):
+        return self.out / syn.SHAPES_DIR / f"{day}.json"
+
+    def test_a_run_writes_one_shape_per_day_it_saw(self):
+        res = syn.run([focus("a", pid="logger", ts="2026-06-21T10:00:00+03:00"),
+                       focus("b", pid="logger", ts="2026-06-22T10:00:00+03:00")],
+                      PROJECTS, journal_dir=self.out, client=None, today="2026-06-22")
+        self.assertEqual(res.shapes, ["2026-06-21", "2026-06-22"])
+        self.assertTrue(self._shape_file("2026-06-21").exists())
+        self.assertTrue(self._shape_file("2026-06-22").exists())
+
+    def test_the_shape_reads_back_as_the_day_it_described(self):
+        syn.run([focus("a", pid="logger", duration=1800)], PROJECTS,
+                journal_dir=self.out, client=None, today="2026-06-21")
+        shape = syn.load_day_shape(self.out, "2026-06-21")
+        self.assertEqual(shape.date, "2026-06-21")
+        self.assertEqual([b.project_id for b in shape.blocks], ["logger"])
+        self.assertEqual(shape.active_sec, 1800)
+
+    def test_either_spelling_of_the_date_finds_it(self):
+        # The store names days 20260621 and the journal 2026-06-21.
+        syn.run([focus("a", pid="logger")], PROJECTS, journal_dir=self.out,
+                client=None, today="2026-06-21")
+        self.assertIsNotNone(syn.load_day_shape(self.out, "20260621"))
+        self.assertIsNotNone(syn.load_day_shape(self.out, "2026-06-21"))
+
+    def test_a_missing_or_corrupt_shape_reads_as_none_not_a_crash(self):
+        self.assertIsNone(syn.load_day_shape(self.out, "2026-01-01"))
+        (self.out / syn.SHAPES_DIR).mkdir(parents=True, exist_ok=True)
+        self._shape_file().write_text("{not json", encoding="utf-8")
+        self.assertIsNone(syn.load_day_shape(self.out, "2026-06-21"))
+
+    def test_it_carries_no_title_no_path_and_no_anchor(self):
+        # The reason it is safe to keep in the tier retention never ages out.
+        syn.run([focus("secret client portal", pid="logger",
+                       active_file="~/dev/acme/billing.py")],
+                PROJECTS, journal_dir=self.out, client=None, today="2026-06-21")
+        text = self._shape_file().read_text(encoding="utf-8")
+        for leak in ("secret", "acme", "billing.py", "anchor", "process", "path"):
+            self.assertNotIn(leak, text, leak)
+
+    def test_it_is_written_without_an_llm_and_before_one_could_fail(self):
+        res = syn.run([focus("a", pid="logger")], PROJECTS, journal_dir=self.out,
+                      client=FakeClient(LLMError("down")), today="2026-06-21")
+        self.assertEqual(res.shapes, ["2026-06-21"])
+        self.assertTrue(self._shape_file().exists())
+
+    def test_re_running_a_day_replaces_its_shape_rather_than_appending(self):
+        # What makes `tl forget` + re-synthesize actually shrink the day.
+        two = [focus("a", pid="logger", ts="2026-06-21T10:00:00+03:00"),
+               focus("b", pid="logger", ts="2026-06-21T18:00:00+03:00")]
+        syn.run(two, PROJECTS, journal_dir=self.out, client=None, today="2026-06-21")
+        self.assertEqual(len(syn.load_day_shape(self.out, "2026-06-21").blocks), 2)
+        syn.run(two[:1], PROJECTS, journal_dir=self.out, client=None,
+                today="2026-06-21")
+        self.assertEqual(len(syn.load_day_shape(self.out, "2026-06-21").blocks), 1)
+
+    def test_a_reused_run_still_refreshes_the_shape(self):
+        # skip_unchanged short-circuits the LLM tiers; the shape is deterministic
+        # and must not be skipped with them.
+        opts = replace(syn.DEFAULT_SYNTHESIS, skip_unchanged=True)
+        evs = [focus("a", pid="logger")]
+        syn.run(evs, PROJECTS, journal_dir=self.out, client=FakeClient(
+            _overview_reply()), today="2026-06-21", options=opts)
+        self._shape_file().unlink()
+        res = syn.run(evs, PROJECTS, journal_dir=self.out, client=FakeClient(
+            _overview_reply()), today="2026-06-21", options=opts)
+        self.assertEqual(res.shapes, ["2026-06-21"])
+        self.assertTrue(self._shape_file().exists())
+
+    def test_an_unparseable_date_is_not_written_as_a_day(self):
+        ev = focus("a", pid="logger", ts="not a timestamp")
+        res = syn.run([ev], PROJECTS, journal_dir=self.out, client=None,
+                      today="2026-06-21")
+        self.assertEqual(res.shapes, [])
+
+
+# --------------------------------------------------------------------------- #
 class SkipUnchanged(unittest.TestCase):
     """The opt-in re-run economy: an unchanged project reuses its LLM output instead of
     re-billing; any change re-synthesizes it; default OFF is byte-identical to before."""

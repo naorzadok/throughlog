@@ -48,7 +48,7 @@ DEFAULT_PORT = 8799   # not 8787 — that is the agent-ingest endpoint
 # pure, I/O-free core — leaving this module the thin HTTP driver it should be.
 # It is re-exported here because it is part of this module's public surface.
 # --------------------------------------------------------------------------- #
-from throughlog import journal_view             # noqa: E402  (after the constants)
+from throughlog import journal_view, synthesize  # noqa: E402  (after the constants)
 from throughlog.journal_view import (          # noqa: E402
     md_to_html, render_day_page, render_overview, render_summary_page,
 )
@@ -570,6 +570,32 @@ def day_files(data_dir_path: Path) -> dict[str, Path]:
     return {f.stem: f for f in files if f.stem.isdigit() and len(f.stem) == 8}
 
 
+def shape_days(journal_dir_path: Path) -> list[str]:
+    """``["20260808", …]`` for every day with a saved shape in ``journal/shapes/``.
+
+    Named in the store's ``YYYYMMDD`` form even though the files are ISO, so the
+    two sources compose into one list of days without the caller translating.
+    """
+    sdir = Path(journal_dir_path) / synthesize.SHAPES_DIR
+    if not sdir.exists():
+        return []
+    keys = (f.stem.replace("-", "") for f in sdir.glob("*.json"))
+    return sorted(k for k in keys if k.isdigit() and len(k) == 8)
+
+
+def all_days(data_dir_path: Path, journal_dir_path: Path | None = None) -> list[str]:
+    """Every day the Timeline can draw: raw days, plus days only a shape survives.
+
+    The union is what keeps *previous day* working across the retention boundary.
+    Without it the arrows stop at the oldest raw file and the saved shapes are
+    unreachable, which is the same as not having kept them.
+    """
+    days = set(day_files(data_dir_path))
+    if journal_dir_path is not None:
+        days |= set(shape_days(journal_dir_path))
+    return sorted(days)
+
+
 def resolve_day(days: dict[str, Path], requested: str) -> str:
     """The requested day if it was captured, else the most recent one.
 
@@ -844,15 +870,27 @@ def _day_nav(date_key: str, days: list[str], *, expand: bool) -> str:
 
 def day_shape_html(data_dir_path: Path, date_key: str, days: list[str], *,
                    projects: list[dict[str, Any]] | None = None,
-                   expand: bool = False) -> str:
-    """The Timeline page: the day folded into blocks, with the raw rows inside them."""
+                   expand: bool = False,
+                   journal_dir_path: Path | None = None) -> str:
+    """The Timeline page: the day folded into blocks, with the raw rows inside them.
+
+    Two sources, in that order. While the raw day is on disk it is folded live,
+    which is what lets attribution follow ``projects.json`` on every read. Once
+    retention has aged it out, the shape saved into ``journal/shapes/`` at
+    synthesis time still draws the ribbon — the blocks without the rows inside
+    them, which is the honest remainder.
+    """
     from throughlog import blocks as blocksmod
     plist = projects if projects is not None else _safe_load_projects()
     events = day_events(data_dir_path, date_key, plist)
     nav = _day_nav(date_key, days, expand=expand)
     if not events:
-        return (f'{nav}<section class="card"><p class="empty">No captured events '
-                "yet.</p></section>")
+        saved = (synthesize.load_day_shape(journal_dir_path, date_key)
+                 if journal_dir_path is not None else None)
+        if saved is None or not saved.blocks:
+            return (f'{nav}<section class="card"><p class="empty">No captured events '
+                    "yet.</p></section>")
+        return _saved_shape_html(saved, date_key, plist, nav, expand=expand)
     names = {str(p.get("id")): str(p.get("name") or p.get("id"))
              for p in plist or [] if p.get("id")}
     fold = blocksmod.day_fold(date_key, events)
@@ -874,6 +912,37 @@ def day_shape_html(data_dir_path: Path, date_key: str, days: list[str], *,
         base_day=f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:]}",
         names=names, expand=expand, nav_html=nav, head_html=head,
         raw_href=f"/timeline?date={date_key}&raw=1")
+
+
+class _SavedFold:
+    """A :class:`blocks.Fold` shape with no member events, for a purged day."""
+
+    def __init__(self, shape: Any) -> None:
+        from throughlog.blocks import Group
+        self.groups = tuple(Group(b, ()) for b in shape.blocks)
+        self.excluded: tuple[Any, ...] = ()
+
+
+def _saved_shape_html(shape: Any, date_key: str, plist: list[dict[str, Any]],
+                      nav: str, *, expand: bool = False) -> str:
+    """Draw a day whose raw events are gone, and say that is why it is thin.
+
+    The distinction matters more than it looks: a day with no rows because
+    nothing was captured and a day with no rows because the store aged out look
+    identical, and only one of them means the tool stopped working.
+    """
+    names = {str(p.get("id")): str(p.get("name") or p.get("id"))
+             for p in plist or [] if p.get("id")}
+    lead = (f'<b>{html.escape(journal_view.fmt_dur(shape.active_sec))}</b> recorded · '
+            if shape.active_sec else "")
+    head = ('<p class="dayhead">' + lead + f"{len(shape.blocks)} blocks"
+            + ' · <span class="mut">from the saved shape — the raw events for this '
+              "day have aged out of <code>data/</code></span></p>")
+    return journal_view.render_day_shape(
+        _SavedFold(shape), row_fn=lambda ev: "",
+        base_day=f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:]}",
+        names=names, expand=expand, nav_html=nav, head_html=head,
+        empty_note="Raw events aged out; the shape is kept.")
 
 
 # --------------------------------------------------------------------------- #
@@ -1937,7 +2006,7 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                     self._render_overview()
                 elif path == "/timeline":
                     qs = parse_qs(u.query)
-                    days = day_files(data_dir_path)
+                    days = all_days(data_dir_path, journal_dir)
                     date_key = resolve_day(days, qs.get("date", [""])[0]
                                            or datetime.now().strftime("%Y%m%d"))
                     plist = projects if projects is not None else _safe_load_projects()
@@ -1945,9 +2014,9 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                         body = timeline_html(
                             day_events(data_dir_path, date_key, plist), data_dir_path)
                     else:
-                        body = day_shape_html(data_dir_path, date_key,
-                                              sorted(days), projects=plist,
-                                              expand=_expand(u))
+                        body = day_shape_html(data_dir_path, date_key, days,
+                                              projects=plist, expand=_expand(u),
+                                              journal_dir_path=journal_dir)
                     self._page("Timeline", body, active="timeline")
                 elif path == "/settings":
                     qs = parse_qs(u.query)

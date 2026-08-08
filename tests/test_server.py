@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from throughlog import server
+from throughlog import blocks, server
 from throughlog.schema import make_event, FOCUS_SESSION, DEEP_WORK, GIT_COMMIT, FILE_CHANGE
 
 
@@ -161,6 +161,76 @@ class TimelineDayPage(unittest.TestCase):
             evs = server.day_events(d, "20260809", [])
             self.assertEqual(len(evs), 1)
             self.assertNotIn('class="ribbon"', server.timeline_html(evs, d))
+
+
+class PurgedDayStillDraws(unittest.TestCase):
+    """Once retention ages `data/events/` out, `journal/shapes/` still has a day."""
+
+    def _journal(self, root, *days):
+        sdir = Path(root) / "shapes"
+        sdir.mkdir(parents=True, exist_ok=True)
+        for day in days:
+            blk = blocks.Block(start="2026-08-08T09:00:00+00:00",
+                               end="2026-08-08T10:00:00+00:00", duration_sec=3600,
+                               active_sec=3600, kind="work", project_id="logger",
+                               events=4)
+            shape = blocks.DayShape(date=day, blocks=(blk,), machine_sec=3600)
+            (sdir / f"{day}.json").write_text(json.dumps(shape.to_dict()),
+                                              encoding="utf-8")
+        return Path(root)
+
+    def test_shape_days_are_named_the_way_the_store_names_days(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = self._journal(t, "2026-08-08")
+            self.assertEqual(server.shape_days(j), ["20260808"])
+
+    def test_a_stray_file_in_the_shapes_folder_is_not_a_day(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = self._journal(t, "2026-08-08")
+            (j / "shapes" / "notes.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(server.shape_days(j), ["20260808"])
+
+    def test_the_day_list_is_the_union_so_the_arrows_cross_the_boundary(self):
+        # Without the union, "previous day" stops at the oldest raw file and the
+        # saved shapes are unreachable — the same as not having kept them.
+        with tempfile.TemporaryDirectory() as t:
+            d, j = Path(t) / "data", Path(t) / "journal"
+            TimelineDayPage()._store(d, "20260809")
+            self._journal(j, "2026-08-08")
+            self.assertEqual(server.all_days(d, j), ["20260808", "20260809"])
+
+    def test_with_no_journal_the_day_list_is_just_the_raw_days(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = TimelineDayPage()._store(Path(t), "20260809")
+            self.assertEqual(server.all_days(d), ["20260809"])
+
+    def test_a_purged_day_draws_its_ribbon_from_the_saved_shape(self):
+        with tempfile.TemporaryDirectory() as t:
+            d, j = Path(t) / "data", Path(t) / "journal"
+            TimelineDayPage()._store(d, "20260809")
+            self._journal(j, "2026-08-08")
+            out = server.day_shape_html(d, "20260808", ["20260808", "20260809"],
+                                        projects=[], journal_dir_path=j)
+            self.assertIn('class="ribbon"', out)
+            self.assertIn('class="bar k-work"', out)
+            self.assertNotIn("No captured events", out)
+
+    def test_it_says_the_rows_aged_out_rather_than_looking_broken(self):
+        # A day thin because nothing was captured and a day thin because the
+        # store aged out look identical; only one means the tool stopped working.
+        with tempfile.TemporaryDirectory() as t:
+            j = self._journal(Path(t) / "journal", "2026-08-08")
+            out = server.day_shape_html(Path(t) / "data", "20260808", ["20260808"],
+                                        projects=[], journal_dir_path=j)
+            self.assertIn("from the saved shape", out)
+            self.assertIn("Raw events aged out; the shape is kept.", out)
+
+    def test_a_day_with_neither_rows_nor_a_shape_still_reads_as_empty(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = self._journal(Path(t) / "journal", "2026-08-08")
+            out = server.day_shape_html(Path(t) / "data", "20260101", ["20260808"],
+                                        projects=[], journal_dir_path=j)
+            self.assertIn("No captured events", out)
 
 
 class StatusBadge(unittest.TestCase):

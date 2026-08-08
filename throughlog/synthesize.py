@@ -125,6 +125,8 @@ class SynthesisRun:
     # Period keys (e.g. "2026-W26" / "2026-06") whose summaries/<key>.md this run wrote.
     summaries: list[str] = field(default_factory=list)
     summary_error: str | None = None
+    # ISO dates (e.g. "2026-08-08") whose shapes/<date>.json this run wrote.
+    shapes: list[str] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- #
@@ -1222,6 +1224,74 @@ def _write_period_summary(journal_dir: Path, period_key: str, period: str, body:
 # --------------------------------------------------------------------------- #
 SYNTH_STATE_FILE = ".synth_state.json"
 
+# The day's shape, kept in the tier that never ages out.
+SHAPES_DIR = "shapes"
+
+
+def _write_day_shapes(journal_dir: Path, evs: Sequence[Any]) -> list[str]:
+    """Fold each day in the batch and park its shape in ``journal/shapes/``.
+
+    ``data/events/`` is purged at ninety days (:mod:`throughlog.retention`) and
+    ``journal/`` never is, so without this the Timeline goes blank exactly as far
+    back as the raw store reaches and a year-old day has prose about it but no
+    shape at all. A :class:`~throughlog.blocks.DayShape` is a few dozen numbers —
+    start, end, duration, project, kind, counts — so keeping every day of it
+    costs about a kilobyte a day against the megabytes it is derived from.
+
+    Safe to write here for the reason it is safe to persist at all: a shape
+    carries no title, no path and no anchor by construction (``blocks.DayShape``,
+    and ``test_blocks.py::Persistence`` asserts it), so this adds nothing to
+    ``journal/`` that has not already been through the gate.
+
+    Deterministic and written *before* any LLM, the same posture as
+    ``archive.md``: an LLM failure must never cost the shape. A day is rewritten
+    whole rather than merged, so re-synthesizing after ``tl forget`` shrinks it
+    instead of leaving the removed hours behind.
+    """
+    from throughlog import blocks
+
+    by_date: dict[str, list[Any]] = {}
+    for e in evs:
+        by_date.setdefault(_date_key(getattr(e, "ts_wall", "")), []).append(e)
+
+    written: list[str] = []
+    sdir = journal_dir / SHAPES_DIR
+    for key in sorted(by_date):
+        label = _date_label(key)
+        if label == key:                  # an unparseable date is not a day
+            continue
+        try:
+            shape = blocks.day_shape(label, by_date[key])
+            sdir.mkdir(parents=True, exist_ok=True)
+            _write_json_atomic(sdir / f"{label}.json", shape.to_dict())
+        except OSError:                   # a full disk must not lose the journal
+            continue
+        written.append(label)
+    return written
+
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_day_shape(journal_dir: str | Path, date_key: str) -> Any | None:
+    """Read back one persisted shape, or ``None`` when there is not one.
+
+    ``date_key`` is either ``20260808`` or ``2026-08-08``; the store names days
+    the first way and the journal the second, and a reader should not have to
+    care which side it came from.
+    """
+    from throughlog import blocks
+
+    label = _date_label(str(date_key or "").replace("-", ""))
+    path = Path(journal_dir) / SHAPES_DIR / f"{label}.json"
+    try:
+        return blocks.DayShape.from_dict(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        return None
+
 
 def _project_fingerprint(events: list[NormalizedEvent]) -> str:
     """A stable, order-independent content hash of a project's event batch. Two runs
@@ -1420,6 +1490,12 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
                 entry["synth_days"] = prior["synth_days"]
             new_state[pid] = entry
         result.projects.append(pd)
+
+    # The day's shape, before anything that can fail. Deliberately outside the
+    # per-project loop and above the reuse short-circuit below: a shape is
+    # cross-project by nature (its blocks carry the attribution), it is cheap and
+    # deterministic, and it must land on a run that re-bills nothing.
+    result.shapes = _write_day_shapes(journal_dir, evs)
 
     if use_state:
         _save_synth_state(journal_dir, new_state)

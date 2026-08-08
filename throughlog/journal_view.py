@@ -1015,12 +1015,18 @@ def block_stats(b: object) -> list[tuple[str, str]]:
 
 
 def render_blocks(groups, *, row_fn, names: dict[str, str] | None = None,
-                  expand: bool = False) -> str:
+                  expand: bool = False,
+                  empty_note: str = "Nothing recorded.") -> str:
     """One collapsed ``<details>`` per block; ``row_fn(event) -> html`` fills it.
 
     The rows are the driver's business — they need ``summarize_event`` and the
     diff sidecars, which are I/O — so they arrive as a callable and this stays a
     pure function of its arguments.
+
+    ``empty_note`` is what a block with no rows says. It is a parameter because a
+    day replayed from its saved shape has *every* block empty for a reason worth
+    naming — the raw events aged out — and "Nothing recorded" would read as the
+    capture having failed.
     """
     out: list[str] = []
     for g in groups or ():
@@ -1035,7 +1041,7 @@ def render_blocks(groups, *, row_fn, names: dict[str, str] | None = None,
             + _chips(block_stats(b))
         )
         rows = "".join(row_fn(ev) for ev in getattr(g, "events", ()) or ())
-        body = rows or '<p class="empty">Nothing recorded.</p>'
+        body = rows or f'<p class="empty">{html.escape(empty_note)}</p>'
         out.append(_details(summary, f'<div class="timeline">{body}</div>',
                             open_=expand, cls="grp lvl1 blk"))
     return "".join(out)
@@ -1051,7 +1057,8 @@ EXCLUDED_ROW_CAP = 200
 def render_day_shape(fold, *, row_fn, base_day: str,
                      names: dict[str, str] | None = None,
                      expand: bool = False, nav_html: str = "",
-                     head_html: str = "", raw_href: str = "") -> str:
+                     head_html: str = "", raw_href: str = "",
+                     empty_note: str = "Nothing recorded.") -> str:
     """The whole Timeline page body: ribbon, blocks, and the events left out.
 
     ``fold.excluded`` is rendered too — muted, collapsed and labelled. The
@@ -1068,7 +1075,8 @@ def render_day_shape(fold, *, row_fn, base_day: str,
     ribbon = build_ribbon([g.block for g in groups], base_day=base_day)
     parts = [nav_html, '<section class="card jv">', head_html,
              render_ribbon(ribbon, names=names),
-             render_blocks(groups, row_fn=row_fn, names=names, expand=expand)]
+             render_blocks(groups, row_fn=row_fn, names=names, expand=expand,
+                           empty_note=empty_note)]
     if excluded:
         shown = excluded[:EXCLUDED_ROW_CAP]
         rows = "".join(row_fn(ev) for ev in shown)
