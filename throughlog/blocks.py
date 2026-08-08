@@ -53,7 +53,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, NamedTuple, Sequence
 
 from throughlog import activity, generated, sysproc
 from throughlog.schema import (
@@ -284,7 +284,7 @@ class _Open:
     """A block still being built. Mutable; frozen on close."""
 
     __slots__ = ("start", "end", "project_id", "kind", "active", "files",
-                 "commits", "commands", "events")
+                 "commits", "commands", "events", "members")
 
     def __init__(self, start: datetime, end: datetime,
                  project_id: str | None, kind: str) -> None:
@@ -292,12 +292,14 @@ class _Open:
         self.project_id, self.kind = project_id, kind
         self.active = 0.0
         self.files = self.commits = self.commands = self.events = 0
+        self.members: list[Any] = []
 
     def add(self, ev: Any, start: datetime, end: datetime) -> None:
         if start < self.start:
             self.start = start
         if end > self.end:
             self.end = end
+        self.members.append(ev)
         etype = getattr(ev, "type", "")
         p = _payload(ev)
         if etype in _TIMED_TYPES:
@@ -324,8 +326,32 @@ class _Open:
 # --------------------------------------------------------------------------- #
 # The fold
 # --------------------------------------------------------------------------- #
-def build_blocks(events: Iterable[Any], *, gap_sec: float = GAP_SEC,
-                 window: tuple[datetime, datetime] | None = None) -> list[Block]:
+class Group(NamedTuple):
+    """A block and the events that made it, in the order they happened."""
+    block: Block
+    events: tuple[Any, ...]
+
+
+@dataclass(frozen=True)
+class Fold:
+    """The whole result of folding a stream: the shape, and what it left out.
+
+    ``excluded`` is the point of the second field. A page that draws only the
+    blocks is a page that silently stopped showing the antivirus, the build
+    output and any event whose timestamp would not parse — and the timeline is
+    the surface people open precisely when they want to check. It is never a
+    reason to *drop* an event; it is a reason to render it somewhere labelled.
+    """
+    groups: tuple[Group, ...] = ()
+    excluded: tuple[Any, ...] = ()
+
+    @property
+    def blocks(self) -> list[Block]:
+        return [g.block for g in self.groups]
+
+
+def fold(events: Iterable[Any], *, gap_sec: float = GAP_SEC,
+         window: tuple[datetime, datetime] | None = None) -> Fold:
     """Fold an event stream into blocks, ordered by when each one started.
 
     Input order does not matter: the events are sorted by their own real start
@@ -337,24 +363,25 @@ def build_blocks(events: Iterable[Any], *, gap_sec: float = GAP_SEC,
     unclipped — it describes the stream it was handed and nothing else.
     """
     prepared: list[tuple[datetime, datetime, str, str | None, Any]] = []
+    excluded: list[Any] = []
     for ev in events or ():
         kind = event_kind(ev)
-        if kind is None:
+        span = _span(ev) if kind is not None else None
+        if kind is None or span is None:  # not work, or no usable time
+            excluded.append(ev)
             continue
-        span = _span(ev)
-        if span is None:
-            continue                      # no usable time; never invent one
         start, end = span
         if window is not None:
             start, end = max(start, window[0]), min(end, window[1])
-            if end < start:
-                continue                  # wholly outside the day it is filed under
+            if end < start:               # wholly outside the day it is filed under
+                excluded.append(ev)
+                continue
         prepared.append((start, end, kind, _project(ev), ev))
     # Ties broken on the end time so a session sorts before the saves inside it
     # and opens the block they will join, rather than the other way round.
     prepared.sort(key=lambda r: (r[0], r[1]))
 
-    out: list[Block] = []
+    out: list[Group] = []
     open_: _Open | None = None
     for start, end, kind, pid, ev in prepared:
         if open_ is not None and _joins(open_, ev, start, kind, pid, gap_sec):
@@ -363,12 +390,18 @@ def build_blocks(events: Iterable[Any], *, gap_sec: float = GAP_SEC,
             open_.add(ev, start, end)
             continue
         if open_ is not None:
-            out.append(open_.freeze())
+            out.append(Group(open_.freeze(), tuple(open_.members)))
         open_ = _Open(start, end, pid, kind)
         open_.add(ev, start, end)
     if open_ is not None:
-        out.append(open_.freeze())
-    return out
+        out.append(Group(open_.freeze(), tuple(open_.members)))
+    return Fold(groups=tuple(out), excluded=tuple(excluded))
+
+
+def build_blocks(events: Iterable[Any], *, gap_sec: float = GAP_SEC,
+                 window: tuple[datetime, datetime] | None = None) -> list[Block]:
+    """Just the shape — :func:`fold` when the member events are not needed."""
+    return fold(events, gap_sec=gap_sec, window=window).blocks
 
 
 def _joins(open_: _Open, ev: Any, start: datetime, kind: str,
@@ -411,12 +444,12 @@ def _day_bounds(date: str, ref: datetime | None) -> tuple[datetime, datetime] | 
     return start, start + timedelta(days=1)
 
 
-def day_shape(date: str, events: Sequence[Any], *,
-              gap_sec: float = GAP_SEC) -> DayShape:
-    """One day's events -> the persistable, title-free shape of that day.
+def day_fold(date: str, events: Sequence[Any], *,
+             gap_sec: float = GAP_SEC) -> Fold:
+    """One day's events, folded and clipped to that day.
 
-    Clipped to the day, unlike :func:`build_blocks`. A machine that was switched
-    off for a week comes back and reports the whole week as ``away_sec`` on one
+    Clipped, unlike :func:`fold` on its own. A machine that was switched off for
+    a week comes back and reports the whole week as ``away_sec`` on one
     ``IDLE_END``; unclipped, that one event back-dates an idle band across the
     previous days and, in the real store, made "away" 723 hours against 56 hours
     of work. The same cap ``gitlog.since_arg`` puts on a catch-up ``git log``, for
@@ -427,6 +460,13 @@ def day_shape(date: str, events: Sequence[Any], *,
     starts = [dt for dt in (_parse(getattr(e, "ts_wall", "")) for e in evs)
               if dt is not None]
     window = _day_bounds(date, min(starts) if starts else None)
+    return fold(evs, gap_sec=gap_sec, window=window)
+
+
+def day_shape(date: str, events: Sequence[Any], *,
+              gap_sec: float = GAP_SEC) -> DayShape:
+    """One day's events -> the persistable, title-free shape of that day."""
+    evs = list(events or ())
     return DayShape(date=str(date),
-                    blocks=tuple(build_blocks(evs, gap_sec=gap_sec, window=window)),
+                    blocks=tuple(day_fold(date, evs, gap_sec=gap_sec).blocks),
                     machine_sec=machine_seconds(evs))

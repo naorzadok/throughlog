@@ -48,7 +48,8 @@ DEFAULT_PORT = 8799   # not 8787 — that is the agent-ingest endpoint
 # pure, I/O-free core — leaving this module the thin HTTP driver it should be.
 # It is re-exported here because it is part of this module's public surface.
 # --------------------------------------------------------------------------- #
-from throughlog.journal_view import (          # noqa: E402  (after the constants)
+from throughlog import journal_view             # noqa: E402  (after the constants)
+from throughlog.journal_view import (          # noqa: E402
     md_to_html, render_day_page, render_overview, render_summary_page,
 )
 
@@ -337,6 +338,36 @@ ul.files .dg{color:var(--mut);font-size:11px}
 @media (max-width:760px){ul.files{columns:1}}
 .jv .statusbar{color:var(--mut);font-size:13px;border-bottom:1px solid var(--bd);
 padding-bottom:10px;margin-bottom:4px}
+/* --- the day's shape: ribbon + one row per block --------------------------- */
+.daynav{display:flex;gap:10px;align-items:center;flex-wrap:wrap;color:var(--mut)}
+.dayhead{color:var(--mut);font-size:13px;margin:0 0 14px}
+.dayhead b{color:var(--fg);font-size:15px}
+.ribbon{position:relative;margin:6px 0 4px}
+.ribbon .axis{position:relative;height:16px}
+.ribbon .tick{position:absolute;top:0;transform:translateX(-50%)}
+.ribbon .tick i{display:block;width:1px;height:5px;margin:0 auto;background:var(--bd)}
+.ribbon .tick em{display:block;font:10px ui-monospace,Consolas,monospace;
+color:var(--mut);font-style:normal}
+.ribbon .lane{position:relative;height:18px;margin-bottom:3px;border-radius:4px;
+background:linear-gradient(90deg,var(--panel2),var(--panel2))}
+.ribbon .bar{position:absolute;top:0;height:18px;border-radius:4px;
+background:var(--grey);min-width:2px}
+.legend{display:flex;gap:14px;flex-wrap:wrap;color:var(--mut);font-size:11px;
+margin:8px 0 16px}
+.legend .lg{display:inline-flex;align-items:center;gap:5px}
+.legend i{width:10px;height:10px;border-radius:3px;background:var(--grey);
+display:inline-block}
+.k-work{background:var(--acc)!important}.k-meeting{background:#bb86fc!important}
+.k-review{background:#4dd0c4!important}.k-docs{background:var(--amber)!important}
+.k-agent{background:#f778ba!important}.k-run{background:#c98a3a!important}
+.k-idle{background:#39404e!important}.k-private{background:#4a5162!important}
+details.grp.blk>summary .btime{font:12px ui-monospace,Consolas,monospace;
+color:var(--mut);flex:none}
+details.grp.blk>summary .bkind{font-size:11px;color:#0b0e14;font-weight:600;
+border-radius:999px;padding:1px 8px;flex:none}
+details.grp.blk>summary .bkind.k-idle,details.grp.blk>summary .bkind.k-private{
+color:var(--fg)}
+details.grp.blk .timeline{margin:6px 0}
 .jv .statusbar p{margin:0}
 .jv .panel{border-top:1px solid var(--bd);padding-top:2px;margin-top:16px}
 .jv .panel:first-of-type{border-top:0}
@@ -524,6 +555,60 @@ def timeline_events(data_dir_path: Path, date_key: str) -> list[Any]:
     return events
 
 
+def day_files(data_dir_path: Path) -> dict[str, Path]:
+    """``"20260808" -> path`` for every captured day, oldest key first.
+
+    Falls back to the bundled replay corpus so the dashboard demos out of the box.
+    Unlike :func:`timeline_events`, this never concatenates days: the Timeline is
+    a view *of a day*, and a shape built from a month of files pretending to be
+    one is not a shape.
+    """
+    ev = Path(data_dir_path) / "events"
+    files = sorted(ev.glob("*.jsonl")) if ev.exists() else []
+    if not files:
+        files = sorted((BASE_DIR / "data" / "events_replay").glob("*.jsonl"))
+    return {f.stem: f for f in files if f.stem.isdigit() and len(f.stem) == 8}
+
+
+def resolve_day(days: dict[str, Path], requested: str) -> str:
+    """The requested day if it was captured, else the most recent one.
+
+    Landing on an empty "today" is the common case — the dashboard is usually
+    opened to look at what already happened — so a day with no file resolves to
+    the newest one that has content rather than to an empty page.
+
+    With *nothing* captured there is no better day to offer, so the request is
+    kept rather than resolved to the empty string: a first run before capture has
+    written anything should read "no captured events for 2026-08-09", which is
+    true and reassuring, not render a dateless page that looks broken.
+    """
+    if requested in days or not days:
+        return requested
+    return max(days)
+
+
+def day_events(data_dir_path: Path, date_key: str,
+               projects: list[dict[str, Any]] | None = None) -> list[Any]:
+    """One day's events, attributed. Attribution is recomputed here, never read.
+
+    ``categorize_events`` with no client is the deterministic signal stack alone —
+    no LLM, no network — and it is the only way this page can know which project a
+    block belongs to, because attribution is never frozen to disk
+    (``run_pipeline`` recomputes it every run and writes nothing back)."""
+    from throughlog import synthesize
+    path = day_files(data_dir_path).get(date_key)
+    if path is None:
+        return []
+    events = synthesize.load_events(path)
+    try:
+        from throughlog.categorize import categorize_events
+        categorize_events(events, projects if projects is not None
+                          else _safe_load_projects(), client=None)
+    except Exception:
+        pass                          # unattributed blocks still have a shape
+    return events
+
+
 def untracked_work(data_dir_path: Path, cfg: dict[str, Any],
                    projects: list[dict[str, Any]], *, days: int = 30,
                    min_seconds: float = 900.0, limit: int = 5) -> list[Any]:
@@ -699,25 +784,96 @@ def _diff_details(data_dir_path: Path | None, ev: Any) -> str:
             f'<pre>{html.escape(body)}</pre></details>')
 
 
-def timeline_html(events: list[Any], data_dir_path: Path | None = None) -> str:
+def _event_row(ev: Any, data_dir_path: Path | None = None) -> str:
+    """One raw event, as a row. The unit both the flat list and a block body use."""
     from throughlog.synthesize import summarize_event
+    line = (summarize_event(ev) or "").split("\n", 1)[0]
+    text = _LEADING_TIME.sub("", line) or ev.type
+    tm = ev.ts_wall[11:16] if len(ev.ts_wall) >= 16 else ev.ts_wall
+    cls = _TYPE_CLASS.get(ev.type, "other")
+    return (f'<div class="ev {cls}"><span class="evt">{html.escape(tm)}</span>'
+            f'<span class="evk">{html.escape(ev.type)}</span>'
+            f'<span class="evb">{html.escape(text)}'
+            f'{_diff_details(data_dir_path, ev)}</span></div>')
+
+
+def timeline_html(events: list[Any], data_dir_path: Path | None = None) -> str:
+    """The raw flat list — every event, in order, nothing folded.
+
+    Still reachable at ``?raw=1``, because this *is* the right view for the one
+    job it was ever right for: auditing what was captured. It is simply not the
+    right default, which is what :func:`day_shape_html` is for.
+    """
     if not events:
         return ('<h1>Timeline</h1><section class="card"><p class="empty">No captured '
                 'events yet.</p></section>')
-    rows = []
-    for ev in events:
-        line = (summarize_event(ev) or "").split("\n", 1)[0]
-        text = _LEADING_TIME.sub("", line) or ev.type
-        tm = ev.ts_wall[11:16] if len(ev.ts_wall) >= 16 else ev.ts_wall
-        cls = _TYPE_CLASS.get(ev.type, "other")
-        rows.append(
-            f'<div class="ev {cls}"><span class="evt">{html.escape(tm)}</span>'
-            f'<span class="evk">{html.escape(ev.type)}</span>'
-            f'<span class="evb">{html.escape(text)}{_diff_details(data_dir_path, ev)}</span></div>'
-        )
+    rows = [_event_row(ev, data_dir_path) for ev in events]
     return (f'<h1>Timeline <span class="empty" style="font-size:14px">· {len(events)} '
             f'events</span></h1><section class="card"><div class="timeline">'
             f'{"".join(rows)}</div></section>')
+
+
+def _day_nav(date_key: str, days: list[str], *, expand: bool) -> str:
+    """Prev/next/raw links. Server-rendered, so the page still needs no JavaScript."""
+    if not date_key:
+        return "<h1>Timeline</h1>"
+    idx = days.index(date_key) if date_key in days else -1
+    prev_ = days[idx - 1] if idx > 0 else ""
+    next_ = days[idx + 1] if 0 <= idx < len(days) - 1 else ""
+    suffix = "&expand=1" if expand else ""
+    label = f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:]}"
+    try:
+        label += " · " + journal_view.day_label(
+            datetime.strptime(date_key, "%Y%m%d").date())
+    except ValueError:
+        pass
+
+    def link(key: str, text: str) -> str:
+        if not key:
+            return f'<span class="mut">{html.escape(text)}</span>'
+        return (f'<a href="/timeline?date={html.escape(key, quote=True)}{suffix}">'
+                f"{html.escape(text)}</a>")
+
+    toggle = (f'<a href="/timeline?date={date_key}">↕ Collapse</a>' if expand
+              else f'<a href="/timeline?date={date_key}&expand=1">↔ Expand all</a>')
+    return (f'<h1>{html.escape(label)}</h1>'
+            f'<p class="tools daynav">{link(prev_, "‹ Previous day")} '
+            f'{link(next_, "Next day ›")} · {toggle} · '
+            f'<a href="/timeline?date={date_key}&raw=1">raw event list</a></p>')
+
+
+def day_shape_html(data_dir_path: Path, date_key: str, days: list[str], *,
+                   projects: list[dict[str, Any]] | None = None,
+                   expand: bool = False) -> str:
+    """The Timeline page: the day folded into blocks, with the raw rows inside them."""
+    from throughlog import blocks as blocksmod
+    plist = projects if projects is not None else _safe_load_projects()
+    events = day_events(data_dir_path, date_key, plist)
+    nav = _day_nav(date_key, days, expand=expand)
+    if not events:
+        return (f'{nav}<section class="card"><p class="empty">No captured events '
+                "yet.</p></section>")
+    names = {str(p.get("id")): str(p.get("name") or p.get("id"))
+             for p in plist or [] if p.get("id")}
+    fold = blocksmod.day_fold(date_key, events)
+    shape = blocksmod.DayShape(date=date_key, blocks=tuple(fold.blocks),
+                               machine_sec=blocksmod.machine_seconds(events))
+    # A day of commits and file saves has real work in it and no *measured*
+    # session time, so leading with "0s recorded" states the opposite of the
+    # truth. The block count is the honest headline in that case.
+    lead = (f'<b>{html.escape(journal_view.fmt_dur(shape.active_sec))}</b> recorded · '
+            if shape.active_sec else "")
+    head = ('<p class="dayhead">' + lead
+            + f'{len(fold.blocks)} blocks'
+            + f' · {len(events)} events'
+            + (f' · <span class="mut">{html.escape(journal_view.fmt_dur(shape.machine_sec))}'
+               " machine activity</span>" if shape.machine_sec else "")
+            + "</p>")
+    return journal_view.render_day_shape(
+        fold, row_fn=lambda ev: _event_row(ev, data_dir_path),
+        base_day=f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:]}",
+        names=names, expand=expand, nav_html=nav, head_html=head,
+        raw_href=f"/timeline?date={date_key}&raw=1")
 
 
 # --------------------------------------------------------------------------- #
@@ -1781,12 +1937,18 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                     self._render_overview()
                 elif path == "/timeline":
                     qs = parse_qs(u.query)
-                    date_key = (qs.get("date", [""])[0]
-                                or datetime.now().strftime("%Y%m%d"))
-                    self._page("Timeline",
-                               timeline_html(timeline_events(data_dir_path, date_key),
-                                             data_dir_path),
-                               active="timeline")
+                    days = day_files(data_dir_path)
+                    date_key = resolve_day(days, qs.get("date", [""])[0]
+                                           or datetime.now().strftime("%Y%m%d"))
+                    plist = projects if projects is not None else _safe_load_projects()
+                    if qs.get("raw", [""])[0] in ("1", "true", "yes"):
+                        body = timeline_html(
+                            day_events(data_dir_path, date_key, plist), data_dir_path)
+                    else:
+                        body = day_shape_html(data_dir_path, date_key,
+                                              sorted(days), projects=plist,
+                                              expand=_expand(u))
+                    self._page("Timeline", body, active="timeline")
                 elif path == "/settings":
                     qs = parse_qs(u.query)
                     try:                       # query strings are user-editable

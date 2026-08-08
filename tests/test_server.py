@@ -100,6 +100,69 @@ class DiffRendering(unittest.TestCase):
         self.assertNotIn("<details", server.timeline_html([ev]))
 
 
+# --------------------------------------------------------------------------- #
+# The Timeline day page � the driver half: which day, whose events.
+# --------------------------------------------------------------------------- #
+class TimelineDayPage(unittest.TestCase):
+    def _store(self, d, *keys):
+        ev = make_event(FOCUS_SESSION, kind="os", adapter="os_focus",
+                        payload={"anchor": "gate.py", "process": "code.exe",
+                                 "duration_sec": 1800},
+                        ts_wall="2026-08-09T09:00:00+03:00")
+        (d / "events").mkdir(parents=True, exist_ok=True)
+        for k in keys:
+            (d / "events" / f"{k}.jsonl").write_text(ev.to_json() + "\n",
+                                                     encoding="utf-8")
+        return d
+
+    def test_only_eight_digit_day_files_are_days(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = self._store(Path(t), "20260808", "20260809")
+            (d / "events" / "notes.jsonl").write_text("{}\n", encoding="utf-8")
+            (d / "events" / "2026080.jsonl").write_text("{}\n", encoding="utf-8")
+            self.assertEqual(sorted(server.day_files(d)), ["20260808", "20260809"])
+
+    def test_a_requested_day_that_was_captured_wins(self):
+        self.assertEqual(
+            server.resolve_day(["20260808", "20260809"], "20260808"), "20260808")
+
+    def test_a_day_with_nothing_captured_falls_back_to_the_latest(self):
+        # Opening the dashboard on a quiet Sunday should show the last real day,
+        # not an empty page that reads as "the tool stopped working".
+        self.assertEqual(
+            server.resolve_day(["20260808", "20260809"], "20260810"), "20260809")
+
+    def test_no_days_at_all_resolves_to_what_was_asked_for(self):
+        self.assertEqual(server.resolve_day([], "20260810"), "20260810")
+
+    def test_the_page_draws_a_ribbon_and_a_block(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = self._store(Path(t), "20260809")
+            out = server.day_shape_html(d, "20260809", ["20260809"], projects=[])
+            self.assertIn('class="ribbon"', out)
+            self.assertIn('class="bar k-work"', out)
+            self.assertIn("30m", out)
+
+    def test_it_links_to_the_raw_list_rather_than_replacing_it(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = self._store(Path(t), "20260809")
+            out = server.day_shape_html(d, "20260809", ["20260809"], projects=[])
+            self.assertIn("raw=1", out)
+
+    def test_a_day_with_no_file_renders_empty_instead_of_raising(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = self._store(Path(t), "20260809")
+            out = server.day_shape_html(d, "20260101", ["20260809"], projects=[])
+            self.assertIn("No captured events", out)
+
+    def test_the_raw_list_still_renders_every_row_flat(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = self._store(Path(t), "20260809")
+            evs = server.day_events(d, "20260809", [])
+            self.assertEqual(len(evs), 1)
+            self.assertNotIn('class="ribbon"', server.timeline_html(evs, d))
+
+
 class StatusBadge(unittest.TestCase):
     def _now(self):
         return datetime(2026, 6, 24, 12, 0, 0, tzinfo=timezone.utc)

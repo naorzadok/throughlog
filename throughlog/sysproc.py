@@ -56,6 +56,15 @@ _WINDOWS: tuple[str, ...] = (
     "tiworker", "trustedinstaller", "wuauclt", "usoclient", "mousocoreworker",
     "compattelrunner", "backgroundtaskhost", "backgroundtransferhost",
     "defrag", "wsappx", "waasmedicagent",
+    # The two screens Windows shows when there is provably nobody in the session:
+    # the lock screen and the sign-in/credential UI. They are foreground windows,
+    # so the focus sessionizer times them like any app, and they are not idle
+    # either — locking the machine *is* input, so the idle threshold restarts at
+    # the moment you walk away. Measured on the store this was written against:
+    # 7.5 hours of `LockApp.exe` against 33 of real work, 15% of every focus hour
+    # the journal had. `explorer` stays absent for the opposite reason — you can
+    # genuinely spend a morning in it.
+    "lockapp", "logonui",
 )
 
 # Third-party endpoint security. These are here for the same reason MsMpEng is:

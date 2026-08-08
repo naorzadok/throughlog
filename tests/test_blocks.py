@@ -328,6 +328,79 @@ class DayWindow(unittest.TestCase):
         self.assertEqual(b.duration_sec, 90_000)
 
 
+class Members(unittest.TestCase):
+    """`fold` also hands back the events, because a page has to draw them."""
+
+    def test_every_event_lands_in_a_block_or_in_excluded(self):
+        # The invariant the Timeline rests on: folding summarizes, it never loses.
+        evs = [
+            focus("09:00", 30, project="tl"),
+            ev(FILE_CHANGE, "09:05", project="tl", path="~/dev/tl/gate.py"),
+            ev(FILE_CHANGE, "09:06", path="~/dev/tl/build/out.min.js"),
+            focus("10:00", 20, process="MsMpEng.exe", anchor=""),
+            ev(GIT_COMMIT, "nope"),
+        ]
+        f = blocks.fold(evs)
+        seen = [e for g in f.groups for e in g.events] + list(f.excluded)
+        self.assertEqual(len(seen), len(evs))
+        self.assertEqual({id(e) for e in seen}, {id(e) for e in evs})
+
+    def test_members_are_the_events_that_made_the_block(self):
+        a = focus("09:00", 30, project="tl")
+        b = ev(FILE_CHANGE, "09:05", project="tl", path="~/dev/tl/gate.py")
+        [g] = blocks.fold([a, b]).groups
+        self.assertEqual(list(g.events), [a, b])
+        self.assertEqual(g.block.events, 2)
+
+    def test_members_are_in_the_order_they_happened(self):
+        late, early = focus("11:00", 5, project="tl"), focus("09:00", 5, project="tl")
+        groups = blocks.fold([late, early]).groups
+        self.assertEqual([g.events[0] for g in groups], [early, late])
+
+    def test_excluded_holds_the_machine_and_the_build_output(self):
+        av = focus("10:00", 20, process="MsMpEng.exe", anchor="")
+        noise = ev(FILE_CHANGE, "09:06", path="~/dev/tl/node_modules/x/a.js")
+        f = blocks.fold([focus("09:00", 5, project="tl"), av, noise])
+        self.assertEqual({id(e) for e in f.excluded}, {id(av), id(noise)})
+
+    def test_an_unparseable_timestamp_is_excluded_not_placed(self):
+        bad = ev(GIT_COMMIT, "nope")
+        f = blocks.fold([focus("09:00", 5, project="tl"), bad])
+        self.assertIn(id(bad), {id(e) for e in f.excluded})
+
+    def test_an_event_outside_the_day_is_excluded_not_clipped_to_its_edge(self):
+        # Yesterday's commit filed into today would otherwise pile up at 00:00.
+        stray = make_event(GIT_COMMIT, kind="git", adapter="test", payload={},
+                           ts_wall="2026-08-07T23:00:00+03:00")
+        f = blocks.day_fold(DAY, [focus("09:00", 5, project="tl"), stray])
+        self.assertIn(id(stray), {id(e) for e in f.excluded})
+
+    def test_blocks_is_the_same_shape_fold_and_build_blocks_agree(self):
+        evs = [focus("09:00", 30, project="tl"), ev(IDLE_START, "12:00")]
+        self.assertEqual(blocks.fold(evs).blocks, blocks.build_blocks(evs))
+
+    def test_an_empty_stream_folds_to_nothing_rather_than_raising(self):
+        f = blocks.fold([])
+        self.assertEqual((f.groups, f.excluded, f.blocks), ((), (), []))
+
+
+class LockScreen(unittest.TestCase):
+    """The lock screen is absence wearing a foreground window (`sysproc.py`)."""
+
+    def test_the_windows_lock_screen_is_not_work(self):
+        lock = focus("09:00", 45, anchor="", process="LockApp.exe")
+        self.assertIsNone(blocks.event_kind(lock))
+        self.assertEqual(blocks.build_blocks([lock]), [])
+
+    def test_its_hours_are_counted_as_the_machine_not_as_the_day(self):
+        shape = blocks.day_shape(DAY, [
+            focus("09:00", 30, project="tl"),
+            focus("10:00", 45, anchor="", process="LockApp.exe"),
+        ])
+        self.assertEqual(shape.active_sec, 1800)
+        self.assertEqual(shape.machine_sec, 45 * 60)
+
+
 class Persistence(unittest.TestCase):
     def _shape(self):
         return blocks.day_shape(DAY, [

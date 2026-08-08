@@ -37,9 +37,10 @@ injection-safety contract :func:`md_to_html` has always carried.
 from __future__ import annotations
 
 import html
+import math
 import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 
 from throughlog import generated, sysproc
 
@@ -809,4 +810,278 @@ def render_overview(md: str, *, extra_html: str = "") -> str:
                      f"{inner}{subs}</section>")
     parts.append(extra_html)
     parts.append("</article>")
+    return "".join(parts)
+
+
+# --------------------------------------------------------------------------- #
+# The day's shape — a ribbon over `blocks.py`, then one row per block
+#
+# The Timeline used to be the day's raw event list: 2,686 rows on a real day, in
+# arrival order, every one of them true and none of them showing what the day was.
+# This renders the same events as the shape they make (`throughlog/blocks.py`),
+# with the raw list one click away for the case it was actually right for — an
+# audit, where you want to see every row and none of them summarized.
+# --------------------------------------------------------------------------- #
+# The words on the page. Colour is a `.k-<kind>` class in the stylesheet and lives
+# only there — a colour map here as well would be a second place to change and a
+# second place to forget. `run`/`idle` are relabelled because "run" and "idle" are
+# implementation words: what the user sees is "machine run" and "away".
+KIND_LABEL = {
+    "work": "work", "meeting": "meeting", "review": "review", "docs": "docs",
+    "agent": "agent", "run": "machine run", "idle": "away", "private": "private",
+}
+# A commit is an instant. Without a floor it renders as nothing at all, and the
+# one row on the ribbon that says "you shipped something" is the one that
+# disappears. 0.35% of a 16-hour axis is about three pixels.
+MIN_BAR_PCT = 0.35
+
+# Above this span, a block with no measured session time is described as such
+# rather than left to read as time someone spent. Five minutes: long enough that
+# "nobody was here" is the interesting reading, short enough to still catch a
+# burst of generated work.
+NO_SESSION_SEC = 300
+
+
+def fmt_dur(secs: int) -> str:
+    """``95m`` -> ``1h35m``; under a minute keeps its seconds rather than reading 0m."""
+    s = max(0, int(secs))
+    if s < 60:
+        return f"{s}s"
+    h, m = divmod(s // 60, 60)
+    return f"{h}h{m:02d}m" if h else f"{m}m"
+
+
+def _hhmm(iso: str) -> str:
+    return iso[11:16] if len(iso) >= 16 else str(iso)
+
+
+@dataclass(frozen=True)
+class Bar:
+    """One block, placed on the ribbon: percentages, so the CSS needs no units."""
+    block: object
+    lane: int
+    left: float
+    width: float
+
+
+@dataclass(frozen=True)
+class Ribbon:
+    bars: tuple[Bar, ...] = ()
+    start_hour: int = 0
+    end_hour: int = 24
+
+    @property
+    def lanes(self) -> int:
+        return 1 + max((b.lane for b in self.bars), default=0)
+
+    def ticks(self) -> list[tuple[float, str]]:
+        """``(left%, "14:00")`` marks. Thinned so the labels never collide."""
+        span = max(1, self.end_hour - self.start_hour)
+        step = 1 if span <= 8 else (2 if span <= 16 else 3)
+        return [((h - self.start_hour) * 100.0 / span, f"{h:02d}:00")
+                for h in range(self.start_hour, self.end_hour + 1, step)]
+
+
+def _hour_of(iso: str, base_day: str) -> float | None:
+    """Hours since local midnight of ``base_day``, read in the block's own offset.
+
+    The offset is the one the events carried, not this machine's — a day file is
+    named for the local date it was lived in, and rendering it in the viewer's
+    zone would slide every bar sideways on a laptop that has since travelled.
+    """
+    try:
+        dt = datetime.fromisoformat(str(iso))
+        base = datetime.fromisoformat(f"{base_day}T00:00:00").replace(tzinfo=dt.tzinfo)
+    except (ValueError, TypeError):
+        return None
+    return (dt - base).total_seconds() / 3600.0
+
+
+def build_ribbon(blocks: list, *, base_day: str) -> Ribbon:
+    """Lay blocks out on an hour axis, in as many lanes as their overlaps need.
+
+    Overlap is the interesting case, not the edge case: an agent report inside an
+    idle stretch is the whole point of the product, so bars are *packed* into
+    lanes rather than merged. Greedy first-fit by start time, which for a day's
+    handful of blocks is both optimal and obvious.
+    """
+    placed: list[tuple[float, float, object]] = []
+    for b in blocks or ():
+        lo = _hour_of(getattr(b, "start", ""), base_day)
+        hi = _hour_of(getattr(b, "end", ""), base_day)
+        if lo is None or hi is None:
+            continue                          # unplaceable; the row below still shows it
+        placed.append((max(0.0, lo), max(lo, min(24.0, hi)), b))
+    if not placed:
+        return Ribbon()
+    placed.sort(key=lambda r: (r[0], r[1]))
+
+    start_hour = max(0, math.floor(min(p[0] for p in placed)))
+    end_hour = min(24, math.ceil(max(p[1] for p in placed)))
+    end_hour = max(start_hour + 1, end_hour)
+    span = float(end_hour - start_hour)
+
+    lane_end: list[float] = []
+    bars: list[Bar] = []
+    for lo, hi, b in placed:
+        lane = next((i for i, e in enumerate(lane_end) if e <= lo), len(lane_end))
+        if lane == len(lane_end):
+            lane_end.append(hi)
+        else:
+            lane_end[lane] = hi
+        left = (lo - start_hour) * 100.0 / span
+        width = max(MIN_BAR_PCT, (hi - lo) * 100.0 / span)
+        bars.append(Bar(block=b, lane=lane, left=round(left, 3),
+                        width=round(min(width, 100.0 - left), 3)))
+    return Ribbon(bars=tuple(bars), start_hour=start_hour, end_hour=end_hour)
+
+
+def _block_title(b: object, names: dict[str, str] | None) -> str:
+    """The project, or nothing.
+
+    An away block has no project *by nature*, so labelling it "unattributed"
+    states a failure that did not happen — and the word then appears on most of
+    the rows of a normal day, which is how a real one stops being noticed.
+    """
+    pid = getattr(b, "project_id", None)
+    if pid:
+        return (names or {}).get(str(pid), str(pid))
+    kind = str(getattr(b, "kind", ""))
+    return "" if kind in ("idle", "private") else "unattributed"
+
+
+def render_ribbon(ribbon: Ribbon, *, names: dict[str, str] | None = None) -> str:
+    """The bar itself: hour ticks, then one absolutely-positioned div per block."""
+    if not ribbon.bars:
+        return ""
+    ticks = "".join(
+        f'<span class="tick" style="left:{left:.3f}%"><i></i>'
+        f"<em>{html.escape(lbl)}</em></span>"
+        for left, lbl in ribbon.ticks()
+    )
+    rows: list[str] = []
+    for lane in range(ribbon.lanes):
+        cells = "".join(
+            f'<span class="bar k-{html.escape(str(getattr(bar.block, "kind", "work")))}"'
+            f' style="left:{bar.left:.3f}%;width:{bar.width:.3f}%"'
+            f' title="{html.escape(_hhmm(getattr(bar.block, "start", "")))}'
+            f'–{html.escape(_hhmm(getattr(bar.block, "end", "")))}'
+            f' · {html.escape(KIND_LABEL.get(str(getattr(bar.block, "kind", "")), "work"))}'
+            f' · {html.escape(_block_title(bar.block, names))}"></span>'
+            for bar in ribbon.bars if bar.lane == lane
+        )
+        rows.append(f'<div class="lane">{cells}</div>')
+    legend = "".join(
+        f'<span class="lg"><i class="k-{html.escape(k)}"></i>'
+        f"{html.escape(KIND_LABEL.get(k, k))}</span>"
+        for k in dict.fromkeys(str(getattr(b.block, "kind", "work")) for b in ribbon.bars)
+    )
+    return (f'<div class="ribbon"><div class="axis">{ticks}</div>'
+            f'{"".join(rows)}</div><div class="legend">{legend}</div>')
+
+
+def block_stats(b: object) -> list[tuple[str, str]]:
+    """The chips on a block row — only the counts that are non-zero.
+
+    ``duration`` is the span the bar draws; ``active`` is time actually recorded
+    inside it, and it is shown only when the two disagree, because "2h05m, 1h10m
+    active" is worth saying and "2h05m, 2h05m active" is noise.
+
+    Zero active seconds over a long span is the case worth naming out loud. It
+    means no session joined the block at all — the files appeared, and nothing
+    was measuring anybody sitting there. On a real day that is an agent writing
+    381 files across an hour the user was away, and without the chip it renders
+    identically to an hour they spent. ``no session`` states the measurement and
+    stops short of concluding who did it, which is not knowable from here.
+    Only over :data:`NO_SESSION_SEC`, because a commit and two saves is a point
+    in time and captioning it "no session" would put the words on most rows.
+    """
+    out: list[tuple[str, str]] = []
+    dur = int(getattr(b, "duration_sec", 0) or 0)
+    act = int(getattr(b, "active_sec", 0) or 0)
+    out.append((fmt_dur(dur), ""))
+    if act and abs(act - dur) > 60:
+        out.append((fmt_dur(act), "active"))
+    elif not act and dur >= NO_SESSION_SEC and \
+            str(getattr(b, "kind", "")) not in ("idle", "private"):
+        out.append(("no session", ""))
+    for attr, one, many in (("files", "file", "files"),
+                            ("commits", "commit", "commits"),
+                            ("commands", "command", "commands")):
+        n = int(getattr(b, attr, 0) or 0)
+        if n:
+            out.append((str(n), one if n == 1 else many))
+    return out
+
+
+def render_blocks(groups, *, row_fn, names: dict[str, str] | None = None,
+                  expand: bool = False) -> str:
+    """One collapsed ``<details>`` per block; ``row_fn(event) -> html`` fills it.
+
+    The rows are the driver's business — they need ``summarize_event`` and the
+    diff sidecars, which are I/O — so they arrive as a callable and this stays a
+    pure function of its arguments.
+    """
+    out: list[str] = []
+    for g in groups or ():
+        b = getattr(g, "block", g)
+        kind = str(getattr(b, "kind", "work"))
+        summary = (
+            f'<span class="btime">{html.escape(_hhmm(getattr(b, "start", "")))}'
+            f'–{html.escape(_hhmm(getattr(b, "end", "")))}</span>'
+            f'<span class="bkind k-{html.escape(kind)}">'
+            f'{html.escape(KIND_LABEL.get(kind, kind))}</span>'
+            f'<span class="gtitle">{html.escape(_block_title(b, names))}</span>'
+            + _chips(block_stats(b))
+        )
+        rows = "".join(row_fn(ev) for ev in getattr(g, "events", ()) or ())
+        body = rows or '<p class="empty">Nothing recorded.</p>'
+        out.append(_details(summary, f'<div class="timeline">{body}</div>',
+                            open_=expand, cls="grp lvl1 blk"))
+    return "".join(out)
+
+
+# One Gradle day excludes 23,109 events. Rendered in full that is a 3 MB page the
+# browser has to lay out before it can show the eight blocks the page is *for* —
+# so the bucket is capped and says how many it is not showing, with the raw list
+# (which is allowed to be enormous, because that is what it is) one link away.
+EXCLUDED_ROW_CAP = 200
+
+
+def render_day_shape(fold, *, row_fn, base_day: str,
+                     names: dict[str, str] | None = None,
+                     expand: bool = False, nav_html: str = "",
+                     head_html: str = "", raw_href: str = "") -> str:
+    """The whole Timeline page body: ribbon, blocks, and the events left out.
+
+    ``fold.excluded`` is rendered too — muted, collapsed and labelled. The
+    antivirus, the build output and any event whose timestamp would not parse are
+    exactly what someone opens this page to check on, and a view that quietly
+    dropped them would be worse than the wall of rows it replaced.
+    """
+    groups = list(getattr(fold, "groups", ()) or ())
+    excluded = list(getattr(fold, "excluded", ()) or ())
+    if not groups and not excluded:
+        return (f'{nav_html}<section class="card"><p class="empty">No captured '
+                "events for this day.</p></section>")
+
+    ribbon = build_ribbon([g.block for g in groups], base_day=base_day)
+    parts = [nav_html, '<section class="card jv">', head_html,
+             render_ribbon(ribbon, names=names),
+             render_blocks(groups, row_fn=row_fn, names=names, expand=expand)]
+    if excluded:
+        shown = excluded[:EXCLUDED_ROW_CAP]
+        rows = "".join(row_fn(ev) for ev in shown)
+        if len(excluded) > len(shown):
+            more = len(excluded) - len(shown)
+            link = (f' — <a href="{html.escape(raw_href, quote=True)}">see them all</a>'
+                    if raw_href else "")
+            rows += (f'<p class="empty">…and {more} more{link}</p>')
+        summary = ('<span class="gtitle mut">not part of the day&#39;s shape</span>'
+                   f'<span class="chip mut"><b>{len(excluded)}</b></span>'
+                   '<span class="chip mut">machine activity, build output, '
+                   'no usable time</span>')
+        parts.append(_details(summary, f'<div class="timeline">{rows}</div>',
+                              open_=expand, cls="grp lvl1 mutgrp"))
+    parts.append("</section>")
     return "".join(parts)

@@ -511,6 +511,187 @@ class RenderOverview(unittest.TestCase):
 EVIL = "<img src=x onerror=alert(1)><script>alert(2)</script>"
 
 
+# --------------------------------------------------------------------------- #
+# The day's shape: a ribbon, then one row per block.
+# --------------------------------------------------------------------------- #
+DAY = "2026-08-09"
+
+
+class _B:
+    """A block seen the way the renderer sees one — by attribute, duck-typed."""
+
+    def __init__(self, start, end, kind="work", project_id=None, **kw):
+        self.start, self.end, self.kind = f"{DAY}T{start}:00+03:00", \
+            f"{DAY}T{end}:00+03:00", kind
+        self.project_id = project_id
+        h1, m1 = (int(x) for x in start.split(":"))
+        h2, m2 = (int(x) for x in end.split(":"))
+        self.duration_sec = (h2 * 60 + m2 - h1 * 60 - m1) * 60
+        self.active_sec = kw.get("active_sec", self.duration_sec)
+        for a in ("files", "commits", "commands", "events"):
+            setattr(self, a, kw.get(a, 0))
+
+
+class _G:
+    def __init__(self, block, events=()):
+        self.block, self.events = block, tuple(events)
+
+
+class _F:
+    def __init__(self, groups=(), excluded=()):
+        self.groups, self.excluded = tuple(groups), tuple(excluded)
+
+
+def _row(ev):
+    return f"<div class='row'>{ev}</div>"
+
+
+class FormatDuration(unittest.TestCase):
+    def test_under_a_minute_keeps_its_seconds(self):
+        # Rounding a commit to "0m" reads as "this took no time", not "instant".
+        self.assertEqual(jv.fmt_dur(45), "45s")
+
+    def test_minutes_and_hours(self):
+        self.assertEqual((jv.fmt_dur(40 * 60), jv.fmt_dur(95 * 60)), ("40m", "1h35m"))
+
+    def test_a_negative_or_junk_duration_does_not_raise(self):
+        self.assertEqual(jv.fmt_dur(-5), "0s")
+
+
+class RibbonLayout(unittest.TestCase):
+    def test_the_axis_spans_only_the_hours_that_were_lived(self):
+        # A day that started at nine should not draw nine empty hours first.
+        r = jv.build_ribbon([_B("09:15", "11:45")], base_day=DAY)
+        self.assertEqual((r.start_hour, r.end_hour), (9, 12))
+
+    def test_a_block_is_placed_proportionally_on_that_axis(self):
+        [bar] = jv.build_ribbon([_B("09:00", "12:00")], base_day=DAY).bars
+        self.assertEqual((bar.left, bar.width), (0.0, 100.0))
+
+    def test_sequential_blocks_share_one_lane(self):
+        r = jv.build_ribbon([_B("09:00", "10:00"), _B("10:00", "11:00")],
+                            base_day=DAY)
+        self.assertEqual([b.lane for b in r.bars], [0, 0])
+        self.assertEqual(r.lanes, 1)
+
+    def test_overlapping_blocks_are_stacked_never_merged(self):
+        # An agent working inside an idle stretch is the product's whole wedge.
+        r = jv.build_ribbon([_B("09:00", "15:00", kind="idle"),
+                             _B("10:00", "11:00", kind="agent")], base_day=DAY)
+        self.assertEqual([b.lane for b in r.bars], [0, 1])
+        self.assertEqual(r.lanes, 2)
+
+    def test_an_instant_still_gets_a_visible_bar(self):
+        [bar] = jv.build_ribbon([_B("09:00", "09:00", kind="work")],
+                                base_day=DAY).bars
+        self.assertGreaterEqual(bar.width, jv.MIN_BAR_PCT)
+
+    def test_a_bar_never_runs_off_the_end_of_the_ribbon(self):
+        for bar in jv.build_ribbon([_B("09:00", "10:00"), _B("23:00", "23:59")],
+                                   base_day=DAY).bars:
+            self.assertLessEqual(bar.left + bar.width, 100.0001)
+
+    def test_an_unparseable_block_is_skipped_not_placed_at_zero(self):
+        b = _B("09:00", "10:00")
+        b.start = "not a time"
+        self.assertEqual(jv.build_ribbon([b], base_day=DAY).bars, ())
+
+    def test_no_blocks_is_an_empty_ribbon_not_a_crash(self):
+        r = jv.build_ribbon([], base_day=DAY)
+        self.assertEqual((r.bars, r.lanes), ((), 1))
+        self.assertEqual(jv.render_ribbon(r), "")
+
+    def test_ticks_thin_out_as_the_day_gets_longer(self):
+        short = jv.build_ribbon([_B("09:00", "13:00")], base_day=DAY).ticks()
+        full = jv.build_ribbon([_B("00:00", "23:59")], base_day=DAY).ticks()
+        self.assertEqual([t[1] for t in short],
+                         ["09:00", "10:00", "11:00", "12:00", "13:00"])
+        self.assertLess(len(full), 13)
+
+
+class BlockRows(unittest.TestCase):
+    def test_a_block_names_its_project_by_display_name(self):
+        h = jv.render_blocks([_G(_B("09:00", "10:00", project_id="tl"))],
+                             row_fn=_row, names={"tl": "ThroughLog"})
+        self.assertIn("ThroughLog", h)
+
+    def test_an_away_block_is_not_labelled_unattributed(self):
+        # It has no project by nature; saying so on every away row is noise.
+        h = jv.render_blocks([_G(_B("09:00", "10:00", kind="idle"))], row_fn=_row)
+        self.assertNotIn("unattributed", h)
+        self.assertIn("away", h)
+
+    def test_a_work_block_with_no_project_is(self):
+        h = jv.render_blocks([_G(_B("09:00", "10:00"))], row_fn=_row)
+        self.assertIn("unattributed", h)
+
+    def test_the_rows_come_from_the_injected_row_fn(self):
+        h = jv.render_blocks([_G(_B("09:00", "10:00"), ["alpha", "beta"])],
+                             row_fn=_row)
+        self.assertIn("alpha", h)
+        self.assertIn("beta", h)
+
+    def test_blocks_start_collapsed_and_expand_opens_them(self):
+        g = [_G(_B("09:00", "10:00"), ["x"])]
+        self.assertNotIn(" open>", jv.render_blocks(g, row_fn=_row))
+        self.assertIn(" open>", jv.render_blocks(g, row_fn=_row, expand=True))
+
+    def test_active_time_is_shown_only_when_it_disagrees_with_the_span(self):
+        same = jv.block_stats(_B("09:00", "10:00"))
+        differs = jv.block_stats(_B("09:00", "10:00", active_sec=600))
+        self.assertNotIn("active", [label for _, label in same])
+        self.assertIn("active", [label for _, label in differs])
+
+    def test_a_long_span_with_no_measured_session_says_so(self):
+        # 381 files across an hour nobody was recorded for is an agent, and it
+        # must not render identically to an hour someone spent.
+        stats = jv.block_stats(_B("09:00", "10:00", active_sec=0, files=381))
+        self.assertIn("no session", [text for text, _ in stats])
+
+    def test_a_commit_sized_block_is_not_captioned(self):
+        stats = jv.block_stats(_B("09:00", "09:02", active_sec=0, commits=1))
+        self.assertNotIn("no session", [text for text, _ in stats])
+
+    def test_an_away_block_is_not_captioned_either(self):
+        # Away has no session by definition; saying so is not information.
+        stats = jv.block_stats(_B("09:00", "15:00", kind="idle", active_sec=0))
+        self.assertNotIn("no session", [text for text, _ in stats])
+
+    def test_zero_counts_are_left_off_and_ones_are_singular(self):
+        stats = jv.block_stats(_B("09:00", "10:00", files=1, commits=2))
+        self.assertEqual(stats[1:], [("1", "file"), ("2", "commits")])
+
+
+class ExcludedBucket(unittest.TestCase):
+    def _page(self, n, **kw):
+        return jv.render_day_shape(
+            _F([_G(_B("09:00", "10:00"), ["real"])], [f"e{i}" for i in range(n)]),
+            row_fn=_row, base_day=DAY, **kw)
+
+    def test_what_is_left_out_is_shown_and_labelled(self):
+        h = self._page(3)
+        self.assertIn("not part of the day", h)
+        self.assertIn("e0", h)
+
+    def test_a_gradle_day_is_capped_rather_than_rendering_three_megabytes(self):
+        h = self._page(jv.EXCLUDED_ROW_CAP + 500)
+        self.assertLess(h.count("class='row'"), jv.EXCLUDED_ROW_CAP + 100)
+        self.assertIn(f"and 500 more", h)
+
+    def test_the_cap_links_out_to_the_raw_list_that_holds_them_all(self):
+        h = self._page(jv.EXCLUDED_ROW_CAP + 1, raw_href="/timeline?raw=1")
+        self.assertIn("/timeline?raw=1", h)
+        self.assertIn("see them all", h)
+
+    def test_the_headline_count_is_everything_not_just_what_is_drawn(self):
+        self.assertIn(f"<b>{jv.EXCLUDED_ROW_CAP + 500}</b>",
+                      self._page(jv.EXCLUDED_ROW_CAP + 500))
+
+    def test_a_day_with_nothing_at_all_says_so(self):
+        h = jv.render_day_shape(_F(), row_fn=_row, base_day=DAY)
+        self.assertIn("No captured events", h)
+
+
 class InjectionSafety(unittest.TestCase):
     def _assert_clean(self, html_out):
         self.assertNotIn("<script", html_out)
@@ -539,6 +720,26 @@ class InjectionSafety(unittest.TestCase):
 
     def test_a_hostile_overview_heading_is_escaped(self):
         self._assert_clean(jv.render_overview(f"# {EVIL}\n\n## {EVIL}\n\ntext\n"))
+
+    def test_a_hostile_project_name_is_escaped_on_a_block_row(self):
+        self._assert_clean(jv.render_blocks(
+            [_G(_B("09:00", "10:00", project_id="p"), ["x"])],
+            row_fn=_row, names={"p": EVIL}))
+
+    def test_a_hostile_project_name_is_escaped_inside_the_bar_tooltip(self):
+        # The bar's title= attribute is the one place text lands in an attribute.
+        r = jv.build_ribbon([_B("09:00", "10:00", project_id="p")], base_day=DAY)
+        h = jv.render_ribbon(r, names={"p": '" onmouseover=alert(1) x="'})
+        # The payload survives as *text*; what it must not do is close the quote.
+        self.assertIn("&quot; onmouseover=alert(1) x=&quot;", h)
+        self.assertNotIn('" onmouseover=', h)
+
+    def test_a_hostile_raw_href_cannot_break_out_of_the_link(self):
+        h = jv.render_day_shape(_F([], ["a"] * (jv.EXCLUDED_ROW_CAP + 1)),
+                                row_fn=_row, base_day=DAY,
+                                raw_href='/x"><script>alert(1)</script>')
+        self.assertNotIn("<script", h)
+        self.assertIn("&quot;", h)
 
     def test_a_hostile_base_url_cannot_break_out_of_the_href(self):
         h = jv.render_day_page(ARCHIVE_MD, base='/a"><script>alert(1)</script>')
