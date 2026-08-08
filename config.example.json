@@ -28,6 +28,11 @@
     "deny_sensitive_apps": true,
     "app_denylist": []
   },
+  "retention": {
+    "enabled": true,
+    "raw_days": 90,
+    "sidecar_days": 90
+  },
   "synthesis": {
     "write_entries": true,
     "entry_max_tokens": 1500,

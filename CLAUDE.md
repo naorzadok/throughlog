@@ -57,6 +57,10 @@ python -m throughlog.cli adopt --project checkout --no-resynth   # backfill only
 python -m throughlog.cli forget --last 1h                 # also --since 14:00 / --until / --date 20260807
 python -m throughlog.cli forget --app whatsapp --yes      # --title TEXT / --project ID; repeatable
 
+# Retention — report-first; the raw store ages out, journal/ never does
+python -m throughlog.cli retention --status                # what would go; deletes nothing
+python -m throughlog.cli retention --purge --yes           # both flags required
+
 # Drop-in AI-agent hooks — safe, idempotent install into the host tool's own settings file
 python -m throughlog.cli hook enable|disable|status claude-code|cursor [--scope user|project]
 
@@ -131,6 +135,15 @@ The gate is *prospective*; `tl forget` is the only way to change your mind after
 - **Criteria are re-evaluated at apply time, not replayed as ids** — ids aren't unique in the log (de-dup happens at `reconcile()`, not at write time), so matching by id could delete the wrong copy.
 - **`_referenced_diffs` returns `None`, not `set()`, when a day file is unreadable.** An empty set reads as "nothing is referenced" and would delete every sidecar — the exact inverse of failing toward keeping data. The caller skips the sweep and records it.
 - **`journal/` is not rewritten**, and `format_outcome` says so out loud with the exact `synthesize --date` follow-up. A forget that silently left the text in `archive.md` would be a false assurance, which is worse than a partial one.
+
+### Retention: `data/` ages out, `journal/` never does — `throughlog/retention.py`
+
+The thin log and the diff sidecars are simultaneously the most sensitive artifacts the product holds (raw window titles, per-file paths, scrubbed code) and the least valuable to keep, because everything durable has already been distilled into `journal/`. `retention` (config block: `enabled`/`raw_days` 90/`sidecar_days` 90) ages the first out and never touches the second. Invariants:
+- **Report first, always.** `plan_retention` reads and returns; `apply_retention` deletes *the plan it is handed* and never re-derives it (the user confirmed a specific printed list — a purge that widened between preview and delete would break the only safety property the command has). `tl retention` reports by default, `--purge` alone refuses, and `--status` wins if both are passed. The automatic path prints, never deletes.
+- **Never purge a day the journal has not absorbed.** `archived_days` looks for each candidate's `## YYYY-MM-DD` section in `journal/project_*/archive.md`; a day with no section is **held back and named**. The archive is the correct oracle and `.synth_state.json` is not — the archive is written deterministically on every run before any LLM, whereas the state file only exists when `skip_unchanged` or per-project scheduling happens to be on, so a missing state file proves nothing.
+- **Every ambiguity resolves toward keeping data.** `raw_days: 0` / negative / junk disables ageing rather than meaning "purge everything"; a filename that isn't `YYYYMMDD` is never a candidate; an unreadable day file isn't one either; `_referenced_diffs` returns `None` (not `set()`) when it can't read a day, which suppresses orphan collection.
+- **Sidecars go on age OR orphanhood**, whichever comes first — the same orphan rule as `forget.py`.
+- **The nightly report lives in `cli.cmd_synthesize`, not `nightly.py`** — every scheduled route (in-process timer, admin schtasks, tray "Synthesize now") reaches the world through that one command, and it is the right moment because the archive sections that make ageing safe were written seconds earlier. `retention_notice` returns `None` on a quiet day on purpose: a line printed every night is a line nobody reads on the night it matters.
 
 ### Opt-in file diffs (default OFF) — `throughlog/privacy/diff_policy.py`
 

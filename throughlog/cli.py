@@ -236,6 +236,25 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
               f"{m['total_tokens']} tokens "
               f"({m['prompt_tokens']} in / {m['completion_tokens']} out), "
               f"{m['latency_sec']}s")
+
+    # Report-only retention. This is the *automatic* path the plan calls for, and it
+    # lives here rather than in nightly.py because every scheduled route — the
+    # in-process timer, the admin schtasks job, the tray's "Synthesize now" — reaches
+    # the world through this one command. It is also the right moment: the archive
+    # sections that make ageing safe were written seconds ago.
+    try:
+        from datetime import date as _date
+        from throughlog import config as cfgmod
+        from throughlog import retention as retmod
+        rpolicy = retmod.policy_from(cfg)
+        rplan = retmod.plan_retention(cfgmod.data_dir(cfg), journal_dir, rpolicy,
+                                      today=_date.today())
+        notice = retmod.retention_notice(rplan, rpolicy)
+        if notice:
+            print(notice)
+    except Exception:
+        pass                                # a retention report must never fail a run
+
     print(f"[tl] done ({res.today}).")
     return 0
 
@@ -525,6 +544,43 @@ def cmd_forget(args: argparse.Namespace) -> int:
 
     outcome = forgetmod.apply_forget(events_dir, criteria, diffs_dir=ddir / "diffs")
     print(forgetmod.format_outcome(outcome, plan))
+    return 0 if not outcome.errors else 1
+
+
+def cmd_retention(args: argparse.Namespace) -> int:
+    """Report — and only on an explicit, doubly-flagged run, purge — the aged-out
+    raw store. `journal/` is never touched: the deterministic archive is the
+    permanent record, which is what makes ageing `data/` a compaction and not a loss.
+    """
+    from datetime import date as _date
+    from throughlog import config as cfgmod
+    from throughlog import retention as retmod
+
+    cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
+    policy = retmod.policy_from(cfg)
+    if args.days is not None:
+        policy = retmod.RetentionPolicy(enabled=True, raw_days=max(0, args.days),
+                                        sidecar_days=max(0, args.days))
+
+    ddir = cfgmod.data_dir(cfg)
+    journal_dir = BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
+    plan = retmod.plan_retention(ddir, journal_dir, policy, today=_date.today())
+
+    print(retmod.format_plan(plan, policy))
+    # `--status` wins over `--purge` if somebody passes both: between two readings of
+    # an ambiguous command, take the one that cannot delete anything.
+    if args.status or not args.purge:
+        return 0
+    if plan.is_empty:
+        return 0
+    if not args.yes:
+        # --purge alone is not enough. Two flags for an irreversible bulk delete is
+        # the point, not friction: this removes months of history in one call.
+        print("[tl] --purge also needs --yes. Nothing was deleted.")
+        return 1
+
+    outcome = retmod.apply_retention(plan)
+    print(retmod.format_outcome(outcome))
     return 0 if not outcome.errors else 1
 
 
@@ -1353,6 +1409,19 @@ def build_parser() -> argparse.ArgumentParser:
     fg.add_argument("--yes", action="store_true",
                     help="skip the confirmation prompt (for scripts)")
     fg.set_defaults(func=cmd_forget)
+
+    rt = sub.add_parser("retention",
+                        help="report (or purge) raw events + diff sidecars past the "
+                             "retention window; journal/ is never touched")
+    rt.add_argument("--status", action="store_true",
+                    help="report only — the default, and what the nightly path runs")
+    rt.add_argument("--purge", action="store_true",
+                    help="actually delete the reported files (also needs --yes)")
+    rt.add_argument("--yes", action="store_true",
+                    help="confirm the purge; without it --purge only reports")
+    rt.add_argument("--days", type=int, default=None, metavar="N",
+                    help="override the configured window for this run")
+    rt.set_defaults(func=cmd_retention)
 
     sv = sub.add_parser("serve", help="serve the local dashboard over the journal")
     sv.add_argument("--host", default="127.0.0.1", help="bind host (default 127.0.0.1)")
