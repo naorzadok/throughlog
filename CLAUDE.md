@@ -53,6 +53,10 @@ python -m throughlog.cli suggest --min-minutes 1          # lower the floor when
 python -m throughlog.cli adopt --path ~/dev/newapp        # register + replay commits + re-synthesize
 python -m throughlog.cli adopt --project checkout --no-resynth   # backfill only
 
+# Retroactive redaction — previews and asks; a filterless run is refused, not treated as "all"
+python -m throughlog.cli forget --last 1h                 # also --since 14:00 / --until / --date 20260807
+python -m throughlog.cli forget --app whatsapp --yes      # --title TEXT / --project ID; repeatable
+
 # Drop-in AI-agent hooks — safe, idempotent install into the host tool's own settings file
 python -m throughlog.cli hook enable|disable|status claude-code|cursor [--scope user|project]
 
@@ -117,6 +121,16 @@ Window titles are the widest capture surface in the product: `_PATH_GATED` cover
 - **A denied *satellite* costs only itself.** A WhatsApp window glimpsed behind an hour of coding is removed from `satellites` (`app_denied_satellite`); anonymizing the whole session over it would destroy an hour of real detail.
 - **The default is ON, unlike `DiffPolicy`.** The dataclass default is `enabled=False` so `DEFAULT_APP_POLICY` is a no-op and library callers/tests stay byte-identical, but `config.py::app_policy_from` defaults `privacy.deny_sensitive_apps` to **true** — a diff toggle that defaults off is a guarantee, a denylist that defaults off is a hole.
 - **Precision over recall, and it fails open.** The shipped list rejects generic single words ("chase", "signal", "credit card") that collide with engineering prose, and deliberately omits Slack/Discord/Teams/email as usually-work. `privacy.app_denylist` is additive on both axes; a `-entry` removes a shipped term (a payments dev really does work in Coinbase all day). The docs must keep saying **a denylist cannot be complete** — `tl forget` is the stated mitigation, not a footnote.
+
+### Retroactive redaction — `throughlog/forget.py`
+
+The gate is *prospective*; `tl forget` is the only way to change your mind afterwards, and it is the stated mitigation for the denylist failing open. Pure selection (`matches`/`select_events` over persisted dicts — no filesystem) + a thin driver that plans (`plan_forget`, reads only), previews (`format_plan`), and only then rewrites (`apply_forget`, tmp+`replace`). Design points that are load-bearing rather than stylistic:
+- **Empty criteria select nothing, at three layers.** `matches` returns False, and both `plan_forget`/`apply_forget` return early. `cmd_forget` also exits 2. A bare `tl forget` must never be readable as "delete everything", and there is no undo tier behind this command.
+- **Never widen the match by accident.** An event whose timestamp won't parse is *not* matched by a time window (refuse to guess when it happened); an unparseable JSON line is kept, never dropped. `--title` deliberately searches **every** string in the payload — someone erasing a client name wants it gone from titles, paths, commit messages and narration alike, and over-matching costs detail while under-matching leaves the thing on disk. `--app` walks process-ish keys at any depth so a denied *satellite* is reachable.
+- **`--date` is a file filter, not an event predicate** (`Criteria.has_event_predicate`): a date-only run means "this whole day", a date plus anything else means "these events within it".
+- **Criteria are re-evaluated at apply time, not replayed as ids** — ids aren't unique in the log (de-dup happens at `reconcile()`, not at write time), so matching by id could delete the wrong copy.
+- **`_referenced_diffs` returns `None`, not `set()`, when a day file is unreadable.** An empty set reads as "nothing is referenced" and would delete every sidecar — the exact inverse of failing toward keeping data. The caller skips the sweep and records it.
+- **`journal/` is not rewritten**, and `format_outcome` says so out loud with the exact `synthesize --date` follow-up. A forget that silently left the text in `archive.md` would be a false assurance, which is worse than a partial one.
 
 ### Opt-in file diffs (default OFF) — `throughlog/privacy/diff_policy.py`
 

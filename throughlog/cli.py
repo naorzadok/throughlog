@@ -470,6 +470,64 @@ def cmd_suggest(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_forget(args: argparse.Namespace) -> int:
+    """Remove already-captured events from the thin log.
+
+    The gate is prospective; this is the only way to change your mind afterwards, and
+    it is the stated mitigation for the fact that a sensitive-app denylist fails open.
+    Preview first, confirm, then rewrite — deletion here has nothing behind it."""
+    from datetime import datetime
+    from throughlog import config as cfgmod
+    from throughlog import forget as forgetmod
+
+    cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
+    now = datetime.now().astimezone()
+
+    try:
+        since = None
+        if args.last:
+            since = now - forgetmod.parse_duration(args.last)
+        elif args.since:
+            since = forgetmod.parse_when(args.since, now=now)
+        until = forgetmod.parse_when(args.until, now=now) if args.until else None
+        dates = tuple(forgetmod.parse_date_key(d) for d in (args.date or []))
+    except ValueError as exc:
+        print(f"[tl] {exc}")
+        return 2
+
+    criteria = forgetmod.Criteria(
+        since=since, until=until, dates=dates,
+        apps=tuple(a.lower() for a in (args.app or [])),
+        texts=tuple(t.lower() for t in (args.title or [])),
+        projects=tuple(args.project or []))
+    if criteria.is_empty:
+        # Refusing here is the point: a bare `tl forget` must not be readable as
+        # "forget everything". There is no undo tier behind this command.
+        print("[tl] forget needs at least one filter (--last/--since/--until/--date/"
+              "--app/--title/--project). Refusing to match every event.")
+        return 2
+
+    ddir = cfgmod.data_dir(cfg)
+    events_dir = ddir / "events"
+    plan = forgetmod.plan_forget(events_dir, criteria)
+    print(forgetmod.format_plan(plan, criteria))
+    if not plan.matched:
+        return 0
+
+    if not args.yes:
+        try:
+            answer = input("[tl] permanently remove these events? [y/N] ").strip().lower()
+        except EOFError:
+            answer = ""                     # non-interactive without --yes = decline
+        if answer not in ("y", "yes"):
+            print("[tl] cancelled — nothing was removed.")
+            return 1
+
+    outcome = forgetmod.apply_forget(events_dir, criteria, diffs_dir=ddir / "diffs")
+    print(forgetmod.format_outcome(outcome, plan))
+    return 0 if not outcome.errors else 1
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     """Serve the local dashboard over the already-synthesized journal."""
     from throughlog.server import serve, DEFAULT_PORT
@@ -1275,6 +1333,26 @@ def build_parser() -> argparse.ArgumentParser:
     sg.add_argument("--limit", type=int, default=20, metavar="N",
                     help="max folders to list (default 20)")
     sg.set_defaults(func=cmd_suggest)
+
+    fg = sub.add_parser("forget",
+                        help="permanently remove already-captured events from the log")
+    fg_when = fg.add_mutually_exclusive_group()
+    fg_when.add_argument("--last", metavar="DUR",
+                         help="events from the last DUR (e.g. 30m, 2h, 3d)")
+    fg_when.add_argument("--since", metavar="WHEN",
+                         help="events at or after WHEN (14:00, 2026-08-07, full ISO)")
+    fg.add_argument("--until", metavar="WHEN", help="events at or before WHEN")
+    fg.add_argument("--date", action="append", metavar="YYYYMMDD",
+                    help="restrict to this day file (repeatable)")
+    fg.add_argument("--app", action="append", metavar="NAME",
+                    help="events whose process (or a background window's) matches NAME")
+    fg.add_argument("--title", action="append", metavar="TEXT",
+                    help="events with TEXT anywhere in their payload (repeatable)")
+    fg.add_argument("--project", action="append", metavar="ID",
+                    help="events attributed to this project id (repeatable)")
+    fg.add_argument("--yes", action="store_true",
+                    help="skip the confirmation prompt (for scripts)")
+    fg.set_defaults(func=cmd_forget)
 
     sv = sub.add_parser("serve", help="serve the local dashboard over the journal")
     sv.add_argument("--host", default="127.0.0.1", help="bind host (default 127.0.0.1)")
