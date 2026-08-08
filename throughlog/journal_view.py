@@ -1,0 +1,744 @@
+"""Presentation layer for the journal markdown — grouping, collapsing, counting.
+
+The dashboard used to pipe a whole journal file through one flat, line-by-line
+converter into a single ``<article>``. On a real corpus that is unreadable: a
+project ``archive.md`` reaches ~1,800 lines, a single day's "Files changed" runs
+to 250 bullets, and days render in *append* order rather than date order because
+the archive is append-only. This module turns that same markdown into a
+navigable document — weeks -> days -> sections — without touching the file.
+
+**Why this is derived at render time and never written to disk.** The same
+argument that puts :mod:`throughlog.activity` at synthesis time rather than in
+the event:
+
+* ``retention.archived_days`` greps archive files for a ``## YYYY-MM-DD`` section
+  to decide which raw days are safe to purge. That heading shape is a *safety
+  oracle*, not a display detail — restructuring it is how a purge starts holding
+  back, or releasing, the wrong days.
+* The archive is the fallback for every LLM failure and, once retention has aged
+  the raw store out, the permanent record. Presentation logic does not belong in
+  a permanent record.
+* Derived here, the grouping applies to every day already on disk instead of only
+  to days synthesized from now on, and the rules can be improved later with all
+  of history improving with them.
+
+**No JavaScript.** Collapsing is native ``<details>``, which is already the
+established idiom in this dashboard (the diff blocks in ``server._diff_details``).
+The escape hatch for find-in-page is a server-rendered ``?expand=1`` that emits
+``open`` throughout, because browsers cannot be relied on to auto-expand a
+``<details>`` when Ctrl+F matches inside it.
+
+Pure and stdlib-only: every function here is a total function of its arguments,
+with no I/O, so ``server.py`` stays a thin driver and all of this is unit-testable
+without a socket. Everything is HTML-escaped before a tag is emitted — the same
+injection-safety contract :func:`md_to_html` has always carried.
+"""
+
+from __future__ import annotations
+
+import html
+import re
+from dataclasses import dataclass, field
+from datetime import date
+
+# --------------------------------------------------------------------------- #
+# Markdown — a tiny, safe converter for the journal subset (NO third-party dep).
+# Everything is HTML-escaped first; only a known set of constructs is re-marked.
+# Moved here from server.py so the view layer owns its own rendering primitive;
+# server.py re-imports the name, so its public surface is unchanged.
+# --------------------------------------------------------------------------- #
+_BOLD = re.compile(r"\*\*([^*]+)\*\*")
+_CODE = re.compile(r"`([^`]+)`")
+_HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
+
+
+def _inline(escaped: str) -> str:
+    """Apply inline **bold** and `code` to already-HTML-escaped text."""
+    escaped = _BOLD.sub(r"<strong>\1</strong>", escaped)
+    escaped = _CODE.sub(r"<code>\1</code>", escaped)
+    return escaped
+
+
+def md_to_html(md: str) -> str:
+    """Render the markdown subset our journal uses: # / ## / ### headings, bullet
+    lists (``-`` ``*`` ``•``), ``---`` rules, **bold**, `code`, and paragraphs.
+    Input is fully escaped before any tag is emitted, so it is injection-safe."""
+    out: list[str] = []
+    para: list[str] = []
+    in_list = False
+
+    def flush_para() -> None:
+        nonlocal para
+        if para:
+            out.append("<p>" + "<br>".join(para) + "</p>")
+            para = []
+
+    def close_list() -> None:
+        nonlocal in_list
+        if in_list:
+            out.append("</ul>")
+            in_list = False
+
+    for raw in (md or "").splitlines():
+        s = raw.strip()
+        if not s:
+            flush_para()
+            close_list()
+            continue
+        if len(s) >= 3 and set(s) == {"-"}:                 # --- horizontal rule
+            flush_para()
+            close_list()
+            out.append("<hr>")
+            continue
+        m = _HEADING.match(s)
+        if m:
+            flush_para()
+            close_list()
+            level = len(m.group(1))
+            out.append(f"<h{level}>{_inline(html.escape(m.group(2)))}</h{level}>")
+            continue
+        if s[0] in "-*•" and (len(s) == 1 or s[1] == " "):  # bullet list item
+            flush_para()
+            if not in_list:
+                out.append("<ul>")
+                in_list = True
+            out.append(f"<li>{_inline(html.escape(s[1:].strip()))}</li>")
+            continue
+        close_list()
+        para.append(_inline(html.escape(s)))
+    flush_para()
+    close_list()
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------- #
+# Document model
+# --------------------------------------------------------------------------- #
+@dataclass
+class Section:
+    """One ``#``/``##``/``###`` heading with its body lines and nested children."""
+    level: int
+    title: str
+    lines: list[str] = field(default_factory=list)
+    children: list["Section"] = field(default_factory=list)
+
+    def child(self, title: str) -> "Section | None":
+        """First child whose title matches case-insensitively (exact, then prefix).
+
+        Prefix is needed because the archive writes a count into the heading
+        itself for one section ("### Clipboard captures: 4").
+        """
+        want = title.strip().lower()
+        for c in self.children:
+            if c.title.strip().lower() == want:
+                return c
+        for c in self.children:
+            if c.title.strip().lower().startswith(want):
+                return c
+        return None
+
+
+@dataclass
+class Document:
+    """A parsed journal file: lines before the first heading, then its sections."""
+    preamble: list[str] = field(default_factory=list)
+    sections: list[Section] = field(default_factory=list)
+
+
+def parse_document(md: str) -> Document:
+    """Parse journal markdown into a nested section tree.
+
+    ``---`` rules are dropped rather than kept as body: the archive uses them as
+    day *delimiters* (and ``summaries/`` ends up with doubled ones), so they carry
+    no meaning once the structure they were separating is explicit.
+    """
+    doc = Document()
+    stack: list[Section] = []
+
+    for raw in (md or "").splitlines():
+        s = raw.strip()
+        if len(s) >= 3 and set(s) == {"-"}:
+            continue
+        m = _HEADING.match(s) if s else None
+        if m:
+            sec = Section(level=len(m.group(1)), title=m.group(2).strip())
+            while stack and stack[-1].level >= sec.level:
+                stack.pop()
+            (stack[-1].children if stack else doc.sections).append(sec)
+            stack.append(sec)
+            continue
+        (stack[-1].lines if stack else doc.preamble).append(raw)
+    return doc
+
+
+def parse_sections(md: str) -> list[Section]:
+    """Top-level sections of ``md`` (convenience over :func:`parse_document`)."""
+    return parse_document(md).sections
+
+
+_DAY_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})\b")
+
+
+def parse_day_key(title: str) -> date | None:
+    """``"2026-07-12"`` -> that date; anything else -> ``None``.
+
+    Returning ``None`` for a non-date heading is what lets one parser serve all
+    three journal shapes: in ``summaries/`` a level-2 heading is a *project* name,
+    in ``archive.md`` it is a day, and ``overview.md`` has neither.
+    """
+    m = _DAY_RE.match((title or "").strip())
+    if not m:
+        return None
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# Dates — fixed English abbreviations rather than strftime.
+# strftime is locale-dependent, and this product runs on machines whose locale is
+# not English (the developer's own Windows install is Hebrew), which would make
+# the rendered labels — and the tests asserting them — machine-dependent.
+# --------------------------------------------------------------------------- #
+_MON = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_DOW = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def day_label(d: date) -> str:
+    return f"{_DOW[d.weekday()]} {_MON[d.month - 1]} {d.day:02d}"
+
+
+def week_span_label(year: int, week: int) -> str:
+    """``"Jun 29 – Jul 05"`` for an ISO week — the full Monday..Sunday span.
+
+    Derived from the ISO week itself rather than from the days that happen to have
+    data, so the label does not change as a week fills in.
+    """
+    try:
+        mon = date.fromisocalendar(year, week, 1)
+    except ValueError:
+        return f"{year}-W{week:02d}"
+    sun = date.fromordinal(mon.toordinal() + 6)
+    return (f"{_MON[mon.month - 1]} {mon.day:02d} – "
+            f"{_MON[sun.month - 1]} {sun.day:02d}")
+
+
+# --------------------------------------------------------------------------- #
+# "Files changed" — the list that made these pages unreadable
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class FileEntry:
+    name: str        # basename, as displayed
+    folder: str      # "throughlog/privacy", or "" when the line carried no path
+    ext: str         # ".py", ".gitignore", or "" when there is none
+    digest: str      # "+34/-8: _post, _targets; code", or ""
+    transient: bool  # editor/build churn rather than work
+
+
+# Atomic-save and build churn. These are real entries in the corpus — a single
+# archive holds 370 `.tmp` hits and numeric extensions like `.24836` — and mixing
+# them into the file count is what makes a day claim 253 files when it touched 40.
+# They are bucketed, never dropped: they are evidence of *something*, and this
+# module does not get to decide what the user is allowed to look at.
+_TRANSIENT_PATTERNS = (
+    re.compile(r"\.tmp\.\d+\.[0-9a-f]+$", re.I),   # foo.py.tmp.19992.27f0a4208a9d
+    re.compile(r"\.\d+$"),                          # foo.py.24836
+    re.compile(r"\.(tmp|temp|pyc|pyo|swp|swo|swx|orig|rej|bak|orig|"
+               r"crdownload|part|partial|lock)$", re.I),
+    re.compile(r"^~\$"),                            # ~$report.docx (Office lock)
+    re.compile(r"^\.#"),                            # .#file (Emacs lock)
+    re.compile(r"^(\.DS_Store|Thumbs\.db|desktop\.ini)$", re.I),
+)
+_TRANSIENT_DIRS = frozenset({
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
+    "node_modules", ".venv", "venv", "dist", "build", ".next", ".cache",
+})
+
+# Additive, never authoritative and never a filter: an unknown extension renders
+# bare. This only ever changes a label.
+EXT_LABEL = {
+    ".py": "Python", ".pyi": "Python", ".js": "JavaScript", ".mjs": "JavaScript",
+    ".cjs": "JavaScript", ".ts": "TypeScript", ".tsx": "TypeScript",
+    ".jsx": "JavaScript", ".json": "JSON", ".md": "Markdown", ".rst": "reST",
+    ".txt": "Text", ".yml": "YAML", ".yaml": "YAML", ".toml": "TOML",
+    ".ini": "Config", ".cfg": "Config", ".env": "Config", ".gitignore": "Config",
+    ".html": "HTML", ".htm": "HTML", ".css": "CSS", ".scss": "CSS",
+    ".sql": "SQL", ".sh": "Shell", ".ps1": "PowerShell", ".bat": "Batch",
+    ".go": "Go", ".rs": "Rust", ".java": "Java", ".kt": "Kotlin",
+    ".c": "C", ".h": "C", ".cpp": "C++", ".hpp": "C++", ".cs": "C#",
+    ".rb": "Ruby", ".php": "PHP", ".swift": "Swift", ".xml": "XML",
+    ".png": "Image", ".jpg": "Image", ".jpeg": "Image", ".gif": "Image",
+    ".svg": "Image", ".webp": "Image", ".ico": "Image", ".ttf": "Font",
+    ".woff": "Font", ".woff2": "Font", ".pdf": "PDF", ".csv": "CSV",
+    ".jsonl": "JSONL", ".lock": "Lockfile", ".spec": "Spec",
+}
+
+
+def _split_ext(base: str) -> str:
+    """Extension of a basename. A dotfile with no second dot *is* its own kind
+    (``.gitignore``), which groups the 49 of them in the corpus together instead
+    of scattering them into "no extension"."""
+    if base.startswith("."):
+        rest = base[1:]
+        if "." not in rest:
+            return base.lower()
+        base = rest
+    i = base.rfind(".")
+    return base[i:].lower() if i > 0 else ""
+
+
+def is_transient(name: str, folder: str = "") -> bool:
+    if any(p.search(name) for p in _TRANSIENT_PATTERNS):
+        return True
+    return any(seg in _TRANSIENT_DIRS
+               for seg in (folder or "").split("/") if seg)
+
+
+def ext_label(ext: str) -> str:
+    if not ext:
+        return "no extension"
+    return EXT_LABEL.get(ext, ext)
+
+
+_DIGEST_TAIL = re.compile(r"^(.*?)\s*\((.+)\)$")
+
+
+def parse_file_line(line: str) -> FileEntry | None:
+    """One ``- path/to/file.py (+34/-8: sym; code)`` bullet -> a :class:`FileEntry`.
+
+    Accepts both the historical shape (bare basename) and the path-carrying shape,
+    so an archive written before and after that change renders identically.
+    """
+    s = (line or "").strip()
+    if not s or s[0] not in "-*•":
+        return None
+    s = s[1:].strip()
+    if not s:
+        return None
+
+    digest = ""
+    m = _DIGEST_TAIL.match(s)
+    if m:
+        s, digest = m.group(1).strip(), m.group(2).strip()
+    if not s:
+        return None
+
+    norm = s.replace("\\", "/").rstrip("/")
+    folder, _, base = norm.rpartition("/")
+    if not base:
+        return None
+    return FileEntry(name=base, folder=folder, ext=_split_ext(base),
+                     digest=digest, transient=is_transient(base, folder))
+
+
+def parse_file_lines(lines: list[str]) -> list[FileEntry]:
+    out: list[FileEntry] = []
+    for line in lines or []:
+        e = parse_file_line(line)
+        if e is not None:
+            out.append(e)
+    return out
+
+
+def partition_transient(
+    entries: list[FileEntry],
+) -> tuple[list[FileEntry], list[FileEntry]]:
+    """``(real_work, churn)`` — the churn is shown, but never counted."""
+    real = [e for e in entries if not e.transient]
+    churn = [e for e in entries if e.transient]
+    return real, churn
+
+
+@dataclass(frozen=True)
+class FileGroup:
+    key: str
+    label: str
+    entries: tuple[FileEntry, ...]
+
+    @property
+    def count(self) -> int:
+        return len(self.entries)
+
+
+def ext_breakdown(entries: list[FileEntry] | tuple[FileEntry, ...]
+                  ) -> list[tuple[str, int]]:
+    """``[(".py", 84), (".json", 12)]`` — most-common first, then alphabetical."""
+    counts: dict[str, int] = {}
+    for e in entries:
+        counts[e.ext] = counts.get(e.ext, 0) + 1
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+def group_files(entries: list[FileEntry], by: str = "auto") -> list[FileGroup]:
+    """Bucket files for display, biggest bucket first.
+
+    ``auto`` groups by folder when any line carried one and falls back to
+    extension otherwise — which is exactly what a pre-existing archive of bare
+    basenames needs, and why the user's original "group by file ending" idea
+    remains the behaviour for every day already on disk.
+    """
+    if by == "auto":
+        by = "folder" if any(e.folder for e in entries) else "ext"
+
+    buckets: dict[str, list[FileEntry]] = {}
+    for e in entries:
+        key = (e.folder or "(project root)") if by == "folder" else e.ext
+        buckets.setdefault(key, []).append(e)
+
+    groups = [
+        FileGroup(key=k,
+                  label=(k if by == "folder" else ext_label(k)),
+                  entries=tuple(sorted(v, key=lambda e: e.name.lower())))
+        for k, v in buckets.items()
+    ]
+    groups.sort(key=lambda g: (-g.count, g.label.lower()))
+    return groups
+
+
+# --------------------------------------------------------------------------- #
+# Weeks and per-day stats
+# --------------------------------------------------------------------------- #
+@dataclass
+class WeekGroup:
+    year: int
+    week: int
+    days: list[tuple[date, Section]] = field(default_factory=list)
+
+    @property
+    def label(self) -> str:
+        return week_span_label(self.year, self.week)
+
+    @property
+    def tag(self) -> str:
+        return f"{self.year}-W{self.week:02d}"
+
+
+def group_days_by_week(sections: list[Section]
+                       ) -> tuple[list[WeekGroup], list[Section]]:
+    """``(weeks_newest_first, non_day_sections)``.
+
+    Sorting here is the fix for days rendering out of order: the archive is
+    append-only in *run* order, so a backfilled day lands wherever the run that
+    wrote it happened to fall (the real corpus has 2026-05-06 sitting between
+    06-22 and 06-25).
+    """
+    dated: list[tuple[date, Section]] = []
+    orphans: list[Section] = []
+    for s in sections:
+        d = parse_day_key(s.title)
+        (dated.append((d, s)) if d is not None else orphans.append(s))
+
+    dated.sort(key=lambda ds: ds[0], reverse=True)
+    weeks: list[WeekGroup] = []
+    for d, sec in dated:
+        iso = d.isocalendar()
+        if not weeks or (weeks[-1].year, weeks[-1].week) != (iso[0], iso[1]):
+            weeks.append(WeekGroup(year=iso[0], week=iso[1]))
+        weeks[-1].days.append((d, sec))
+    return weeks, orphans
+
+
+def _bullets(sec: Section | None) -> int:
+    if sec is None:
+        return 0
+    return sum(1 for line in sec.lines
+               if line.strip()[:1] in ("-", "*", "•"))
+
+
+def day_stats(day: Section) -> list[tuple[str, str]]:
+    """``[("3", "sessions"), ("217", "files")]`` — what a *collapsed* day still says.
+
+    Counted from the day's own already-parsed subsections. Without this,
+    collapsing would merely hide the day; the point is to summarize it.
+    """
+    out: list[tuple[str, str]] = []
+
+    n = _bullets(day.child("Sessions"))
+    if n:
+        out.append((str(n), "session" if n == 1 else "sessions"))
+
+    files = day.child("Files changed")
+    if files is not None:
+        real, churn = partition_transient(parse_file_lines(files.lines))
+        if real:
+            out.append((str(len(real)), "file" if len(real) == 1 else "files"))
+        if churn and not real:
+            out.append((str(len(churn)), "transient"))
+
+    for title, one, many in (("Commits", "commit", "commits"),
+                             ("Agent activity", "agent report", "agent reports"),
+                             ("Commands run", "command", "commands"),
+                             ("Narration", "note", "notes")):
+        n = _bullets(day.child(title))
+        if n:
+            out.append((str(n), one if n == 1 else many))
+
+    # The headline from "### Time by activity" — the one number that says what
+    # the non-code half of the day was.
+    act = day.child("Time by activity")
+    if act is not None:
+        for line in act.lines:
+            s = line.strip()
+            if s[:1] in ("-", "*", "•") and ":" in s:
+                kind, _, span = s[1:].partition(":")
+                out.append((span.strip(), kind.strip()))
+                break
+    return out
+
+
+def week_stats(week: WeekGroup) -> list[tuple[str, str]]:
+    n = len(week.days)
+    out = [(str(n), "day" if n == 1 else "days")]
+    files = 0
+    for _, sec in week.days:
+        sub = sec.child("Files changed")
+        if sub is not None:
+            files += len(partition_transient(parse_file_lines(sub.lines))[0])
+    if files:
+        out.append((str(files), "file" if files == 1 else "files"))
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Rendering — every string that reaches the page goes through html.escape here
+# or through md_to_html, which escapes before it emits a tag.
+# --------------------------------------------------------------------------- #
+def _chips(stats: list[tuple[str, str]]) -> str:
+    return "".join(
+        f'<span class="chip"><b>{html.escape(v)}</b> {html.escape(l)}</span>'
+        for v, l in stats
+    )
+
+
+def _details(summary: str, body: str, *, open_: bool, cls: str) -> str:
+    return (f'<details class="{cls}"{" open" if open_ else ""}>'
+            f"<summary>{summary}</summary>"
+            f'<div class="dbody">{body}</div></details>')
+
+
+def render_files_section(lines: list[str], *, open_: bool = False) -> str:
+    """The "Files changed" list, grouped and counted behind a summary line."""
+    entries = parse_file_lines(lines)
+    if not entries:
+        return ""
+    real, churn = partition_transient(entries)
+    groups = group_files(real)
+
+    head = [f'<span class="gtitle">Files changed</span>',
+            _chips([(str(len(real)), "file" if len(real) == 1 else "files")])]
+    for g in groups[:4]:
+        head.append(f'<span class="chip sub">{html.escape(g.label)} '
+                    f"<b>{g.count}</b></span>")
+    if len(groups) > 4:
+        head.append(f'<span class="chip sub">+{len(groups) - 4} more</span>')
+    if churn:
+        head.append(f'<span class="chip mut">{len(churn)} transient</span>')
+
+    body: list[str] = []
+    for g in groups:
+        exts = ", ".join(f"{ext_label(e)} {c}" for e, c in ext_breakdown(g.entries)[:5])
+        gsum = (f'<span class="gtitle">{html.escape(g.label)}</span>'
+                f'<span class="chip"><b>{g.count}</b></span>'
+                + (f'<span class="chip mut">{html.escape(exts)}</span>' if exts else ""))
+        items = "".join(
+            f"<li>{html.escape(e.name)}"
+            + (f' <span class="dg">{html.escape(e.digest)}</span>' if e.digest else "")
+            + "</li>"
+            for e in g.entries
+        )
+        body.append(_details(gsum, f'<ul class="files">{items}</ul>',
+                             open_=open_, cls="grp lvl3"))
+
+    if churn:
+        items = "".join(f"<li>{html.escape(e.name)}</li>"
+                        for e in sorted(churn, key=lambda e: e.name.lower()))
+        csum = ('<span class="gtitle mut">transient / build noise</span>'
+                f'<span class="chip mut"><b>{len(churn)}</b></span>')
+        # Follows `open_` like every other group: it is only ever set by the
+        # page-wide ?expand=1, which has to reach *everything* or Ctrl+F silently
+        # misses whatever it skipped.
+        body.append(_details(csum, f'<ul class="files">{items}</ul>',
+                             open_=open_, cls="grp lvl3 mutgrp"))
+
+    return _details("".join(head), "".join(body), open_=open_, cls="grp lvl2")
+
+
+_COLLAPSE_SECTIONS = ("files changed",)
+
+
+def render_day(day: Section, *, open_: bool = False, expand: bool = False) -> str:
+    """One day: a heading that summarizes itself, and its subsections."""
+    d = parse_day_key(day.title)
+    title = (f'<span class="gtitle">{html.escape(day.title)}</span>'
+             f'<span class="dow">{html.escape(day_label(d))}</span>'
+             if d else f'<span class="gtitle">{html.escape(day.title)}</span>')
+    summary = title + _chips(day_stats(day))
+
+    body: list[str] = []
+    if any(line.strip() for line in day.lines):
+        body.append(md_to_html("\n".join(day.lines)))
+    for sub in day.children:
+        if sub.title.strip().lower() in _COLLAPSE_SECTIONS:
+            body.append(render_files_section(sub.lines, open_=expand))
+            continue
+        inner = md_to_html("\n".join(sub.lines))
+        body.append(f'<h4 class="sub">{html.escape(sub.title)}</h4>{inner}')
+    if not body:
+        body.append('<p class="empty">Nothing recorded.</p>')
+    return _details(summary, "".join(body), open_=open_ or expand, cls="grp lvl1 day")
+
+
+def render_weeks(sections: list[Section], *, expand: bool = False) -> str:
+    """Day sections grouped into ISO weeks, newest first.
+
+    Open policy: the newest week and its newest day. Enough to land on real
+    content instead of a wall of closed boxes, without expanding the wall itself
+    — the "Files changed" block inside stays collapsed regardless.
+    """
+    weeks, orphans = group_days_by_week(sections)
+    parts: list[str] = []
+
+    for sec in orphans:
+        inner = md_to_html("\n".join(sec.lines))
+        subs = "".join(f'<h4 class="sub">{html.escape(c.title)}</h4>'
+                       + md_to_html("\n".join(c.lines)) for c in sec.children)
+        parts.append(f'<h3 class="sech">{html.escape(sec.title)}</h3>{inner}{subs}')
+
+    for wi, wk in enumerate(weeks):
+        summary = (f'<span class="gtitle">{html.escape(wk.label)}</span>'
+                   f'<span class="tag">{html.escape(wk.tag)}</span>'
+                   + _chips(week_stats(wk)))
+        days = "".join(
+            render_day(sec, open_=(wi == 0 and di == 0), expand=expand)
+            for di, (_, sec) in enumerate(wk.days)
+        )
+        parts.append(_details(summary, days, open_=(wi == 0 or expand),
+                              cls="grp lvl0 week"))
+    return "".join(parts)
+
+
+def _toolbar(expand: bool, *, base: str) -> str:
+    """The JS-free expand/collapse switch. ``base`` already carries any other query."""
+    sep = "&" if "?" in base else "?"
+    if expand:
+        return (f'<p class="tools"><a href="{html.escape(base, quote=True)}">'
+                "↕ Collapse to weeks</a></p>")
+    return (f'<p class="tools"><a href="{html.escape(base + sep, quote=True)}expand=1">'
+            "↔ Expand everything</a> "
+            '<span class="mut">— needed for Ctrl+F inside collapsed sections</span></p>')
+
+
+def render_day_page(md: str, *, expand: bool = False, base: str = "",
+                    empty: str = "Nothing here yet.") -> str:
+    """``archive.md`` / ``entries/<period>.md`` as weeks -> days -> sections."""
+    doc = parse_document(md)
+    if not doc.sections and not any(l.strip() for l in doc.preamble):
+        return f'<section class="card"><p class="empty">{html.escape(empty)}</p></section>'
+
+    parts: list[str] = []
+    if any(line.strip() for line in doc.preamble):
+        parts.append(md_to_html("\n".join(doc.preamble)))
+
+    # A level-1 title (entries files carry one) is the page heading, not a group.
+    sections = doc.sections
+    if len(sections) == 1 and sections[0].level == 1 and sections[0].children:
+        parts.append(f"<h2>{html.escape(sections[0].title)}</h2>")
+        sections = sections[0].children
+
+    if base:
+        parts.append(_toolbar(expand, base=base))
+    parts.append(render_weeks(sections, expand=expand))
+    return f'<article class="card jv">{"".join(parts)}</article>'
+
+
+def render_summary_page(md: str, *, expand: bool = False, base: str = "") -> str:
+    """``summaries/<period>.md``.
+
+    The file emits ``## foldio`` and ``## 2026-07-07`` at the *same* heading level,
+    so a project and a date read as siblings and the hierarchy is visually flat.
+    Days are re-parented onto the project heading that precedes them.
+    """
+    doc = parse_document(md)
+    parts: list[str] = []
+    if any(line.strip() for line in doc.preamble):
+        parts.append(md_to_html("\n".join(doc.preamble)))
+
+    sections = doc.sections
+    if sections and sections[0].level == 1:
+        head = sections[0]
+        parts.append(f"<h2>{html.escape(head.title)}</h2>")
+        if any(line.strip() for line in head.lines):
+            parts.append(md_to_html("\n".join(head.lines)))
+        sections = head.children + sections[1:]
+
+    if base:
+        parts.append(_toolbar(expand, base=base))
+
+    # (project name | None, its day sections, its own prose lines). A non-date
+    # heading opens a new group; every dated heading that follows belongs to it.
+    groups: list[tuple[str | None, list[Section], list[str]]] = []
+    for sec in sections:
+        if parse_day_key(sec.title) is None:
+            groups.append((sec.title, list(sec.children), list(sec.lines)))
+            continue
+        if not groups:
+            groups.append((None, [], []))
+        groups[-1][1].append(sec)
+
+    if not groups:
+        return (f'<article class="card jv">{"".join(parts)}'
+                f"{render_weeks(sections, expand=expand)}</article>")
+
+    for name, days, prose in groups:
+        if name:
+            parts.append(f'<h3 class="proj-head">{html.escape(name)}</h3>')
+        if any(line.strip() for line in prose):
+            parts.append(md_to_html("\n".join(prose)))
+        parts.append(render_weeks(days, expand=expand)
+                     or ('' if any(l.strip() for l in prose)
+                         else '<p class="empty">No days recorded.</p>'))
+    return f'<article class="card jv">{"".join(parts)}</article>'
+
+
+_STATUS_LINE = re.compile(r"^\s*\*\*")
+
+
+def render_overview(md: str, *, extra_html: str = "") -> str:
+    """``overview.md`` — short LLM prose, so this only shapes it, never collapses it.
+
+    A "**Status:** active | **Last Updated:** …" line becomes a header strip and
+    each ``##`` becomes its own panel, which is all 38 lines of prose needs.
+    """
+    doc = parse_document(md)
+    if not doc.sections and not any(l.strip() for l in doc.preamble):
+        return ('<section class="card"><p class="empty">No overview for this '
+                'project yet.</p></section>')
+
+    sections = doc.sections
+    head_title, head_lines = "", list(doc.preamble)
+    if sections and sections[0].level == 1:
+        head_title = sections[0].title
+        head_lines += sections[0].lines
+        sections = sections[0].children + sections[1:]
+
+    parts: list[str] = ['<article class="card overview jv">']
+    if head_title:
+        parts.append(f"<h1>{html.escape(head_title)}</h1>")
+    status = [l for l in head_lines if _STATUS_LINE.match(l)]
+    rest = [l for l in head_lines if not _STATUS_LINE.match(l)]
+    if status:
+        parts.append(f'<div class="statusbar">{md_to_html(chr(10).join(status))}</div>')
+    if any(l.strip() for l in rest):
+        parts.append(md_to_html("\n".join(rest)))
+
+    for sec in sections:
+        inner = md_to_html("\n".join(sec.lines))
+        subs = "".join(f'<h4 class="sub">{html.escape(c.title)}</h4>'
+                       + md_to_html("\n".join(c.lines)) for c in sec.children)
+        parts.append(f'<section class="panel"><h2>{html.escape(sec.title)}</h2>'
+                     f"{inner}{subs}</section>")
+    parts.append(extra_html)
+    parts.append("</article>")
+    return "".join(parts)

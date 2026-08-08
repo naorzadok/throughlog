@@ -40,72 +40,33 @@ DEFAULT_PORT = 8799   # not 8787 — that is the agent-ingest endpoint
 
 
 # --------------------------------------------------------------------------- #
-# Markdown — a tiny, safe converter for the journal subset (NO third-party dep).
-# Everything is HTML-escaped first; only a known set of constructs is re-marked.
+# Markdown + journal presentation.
+#
+# ``md_to_html`` is a tiny, safe converter for the journal subset (NO third-party
+# dep) that escapes everything before re-marking a known set of constructs. It
+# and the grouping/collapsing renderers live in ``throughlog.journal_view`` — a
+# pure, I/O-free core — leaving this module the thin HTTP driver it should be.
+# It is re-exported here because it is part of this module's public surface.
 # --------------------------------------------------------------------------- #
-_BOLD = re.compile(r"\*\*([^*]+)\*\*")
-_CODE = re.compile(r"`([^`]+)`")
-_HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
+from throughlog.journal_view import (          # noqa: E402  (after the constants)
+    md_to_html, render_day_page, render_overview, render_summary_page,
+)
+
 _LEADING_TIME = re.compile(r"^\[\d{1,2}:\d{2}\]\s*")
 
 
-def _inline(escaped: str) -> str:
-    """Apply inline **bold** and `code` to already-HTML-escaped text."""
-    escaped = _BOLD.sub(r"<strong>\1</strong>", escaped)
-    escaped = _CODE.sub(r"<code>\1</code>", escaped)
-    return escaped
+def _expand(u: Any) -> bool:
+    """``?expand=1`` — the JS-free "open everything" switch on the journal pages.
 
-
-def md_to_html(md: str) -> str:
-    """Render the markdown subset our journal uses: # / ## / ### headings, bullet
-    lists (``-`` ``*`` ``•``), ``---`` rules, **bold**, `code`, and paragraphs.
-    Input is fully escaped before any tag is emitted, so it is injection-safe."""
-    out: list[str] = []
-    para: list[str] = []
-    in_list = False
-
-    def flush_para() -> None:
-        nonlocal para
-        if para:
-            out.append("<p>" + "<br>".join(para) + "</p>")
-            para = []
-
-    def close_list() -> None:
-        nonlocal in_list
-        if in_list:
-            out.append("</ul>")
-            in_list = False
-
-    for raw in (md or "").splitlines():
-        s = raw.strip()
-        if not s:
-            flush_para()
-            close_list()
-            continue
-        if len(s) >= 3 and set(s) == {"-"}:                 # --- horizontal rule
-            flush_para()
-            close_list()
-            out.append("<hr>")
-            continue
-        m = _HEADING.match(s)
-        if m:
-            flush_para()
-            close_list()
-            level = len(m.group(1))
-            out.append(f"<h{level}>{_inline(html.escape(m.group(2)))}</h{level}>")
-            continue
-        if s[0] in "-*•" and (len(s) == 1 or s[1] == " "):  # bullet list item
-            flush_para()
-            if not in_list:
-                out.append("<ul>")
-                in_list = True
-            out.append(f"<li>{_inline(html.escape(s[1:].strip()))}</li>")
-            continue
-        close_list()
-        para.append(_inline(html.escape(s)))
-    flush_para()
-    close_list()
-    return "\n".join(out)
+    It exists for find-in-page: a browser cannot be relied on to open a
+    ``<details>`` when Ctrl+F matches text inside it, so there has to be a way to
+    render the whole document flat. Anything unparseable means "collapsed", which
+    is the cheap answer.
+    """
+    try:
+        return parse_qs(getattr(u, "query", "") or "").get("expand", [""])[0] == "1"
+    except (ValueError, TypeError):
+        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -329,6 +290,59 @@ padding:4px 10px 6px 0;border-bottom:1px solid var(--bd);white-space:nowrap}
 .tl-inv td{padding:4px 10px 4px 0;border-bottom:1px solid var(--bd);vertical-align:top}
 .tl-inv tr:last-child td{border-bottom:0}
 .tl-inv code{font-size:12px;color:var(--acc)}
+/* --- journal_view: weeks > days > sections, native <details>, no JS -------- */
+.jv h2{font-size:20px;margin:.2em 0 .7em}
+.jv .tools{margin:0 0 14px;font-size:13px}
+.jv .tools .mut{color:var(--mut)}
+.jv .proj-head{font-size:15px;color:var(--acc);text-transform:none;letter-spacing:0;
+margin:22px 0 8px;padding-bottom:6px;border-bottom:1px solid var(--bd)}
+.jv .proj-head:first-of-type{margin-top:4px}
+details.grp{border:1px solid var(--bd);border-radius:10px;margin:8px 0;
+background:var(--panel2)}
+details.grp>summary{display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+padding:10px 14px;cursor:pointer;list-style:none;border-radius:10px;
+transition:background .12s ease}
+details.grp>summary::-webkit-details-marker{display:none}
+details.grp>summary::before{content:"";flex:none;width:0;height:0;
+border-left:5px solid var(--mut);border-top:4px solid transparent;
+border-bottom:4px solid transparent;transition:transform .15s ease}
+details.grp[open]>summary::before{transform:rotate(90deg)}
+details.grp>summary:hover{background:#20242e}
+details.grp>summary:hover::before{border-left-color:var(--acc)}
+details.grp .gtitle{font-family:var(--display);font-size:14px}
+details.grp .gtitle.mut{color:var(--mut)}
+details.grp .dow,details.grp .tag{color:var(--mut);font-size:12px}
+details.grp .tag{font:11px ui-monospace,Consolas,monospace;opacity:.7}
+details.grp .dbody{padding:2px 14px 12px;border-top:1px solid var(--bd)}
+details.grp.lvl0{background:var(--panel2)}
+details.grp.lvl0>summary .gtitle{font-size:15px;font-weight:600}
+details.grp.lvl1{background:#191d26}
+details.grp.lvl2,details.grp.lvl3{background:#161a22}
+details.grp.lvl3{margin:6px 0}
+details.grp.lvl3>summary{padding:7px 12px}
+details.grp.mutgrp>summary .chip{opacity:.75}
+.chip{display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--mut);
+background:var(--panel);border:1px solid var(--bd);border-radius:999px;padding:1px 9px;
+white-space:nowrap}
+.chip b{color:var(--fg);font-weight:600}
+.chip.sub{background:transparent}
+.chip.mut{background:transparent;border-style:dashed;opacity:.8}
+.jv h4.sub{font-size:12px;color:var(--mut);text-transform:uppercase;
+letter-spacing:.05em;margin:14px 0 .2em;font-family:var(--display)}
+.jv .dbody>*:first-child{margin-top:6px}
+ul.files{margin:6px 0;padding-left:20px;columns:2;column-gap:26px}
+ul.files li{font:13px ui-monospace,SFMono-Regular,Consolas,monospace;
+break-inside:avoid;margin:1px 0}
+ul.files .dg{color:var(--mut);font-size:11px}
+@media (max-width:760px){ul.files{columns:1}}
+.jv .statusbar{color:var(--mut);font-size:13px;border-bottom:1px solid var(--bd);
+padding-bottom:10px;margin-bottom:4px}
+.jv .statusbar p{margin:0}
+.jv .panel{border-top:1px solid var(--bd);padding-top:2px;margin-top:16px}
+.jv .panel:first-of-type{border-top:0}
+.jv .panel h2{font-size:15px;color:var(--mut);text-transform:uppercase;
+letter-spacing:.04em;margin:10px 0 .3em}
+.jv .jump{margin-top:20px;padding-top:14px;border-top:1px solid var(--bd)}
 """
 
 
@@ -421,20 +435,24 @@ def project_html(journal_dir: Path, pid: str) -> str:
         links.append(f'<a href="/archive/{pid_q}">View full archive →</a>')
     if (pdir / "entries").is_dir() and any((pdir / "entries").glob("*.md")):
         links.append(f'<a href="/entries/{pid_q}">View detailed entries →</a>')
-    links_html = (f'<p style="margin-top:18px">{" &nbsp;·&nbsp; ".join(links)}</p>'
+    links_html = (f'<p class="jump">{" &nbsp;·&nbsp; ".join(links)}</p>'
                   if links else "")
-    return f'<article class="card overview">{md_to_html(overview)}{links_html}</article>'
+    return render_overview(overview, extra_html=links_html)
 
 
-def archive_html(journal_dir: Path, pid: str) -> str:
+def archive_html(journal_dir: Path, pid: str, *, expand: bool = False) -> str:
     archive = _read(journal_dir / f"project_{pid}" / "archive.md")
     if not archive.strip():
         return '<section class="card"><p class="empty">No archive yet.</p></section>'
-    back = (f'<p><a href="/project/{html.escape(pid, quote=True)}">← back to overview</a></p>')
-    return f'{back}<article class="card">{md_to_html(archive)}</article>'
+    pid_q = html.escape(pid, quote=True)
+    back = f'<p><a href="/project/{pid_q}">← back to overview</a></p>'
+    body = render_day_page(archive, expand=expand, base=f"/archive/{quote(pid)}",
+                           empty="No archive yet.")
+    return f"{back}{body}"
 
 
-def entries_html(journal_dir: Path, pid: str, month: str | None = None) -> str:
+def entries_html(journal_dir: Path, pid: str, month: str | None = None, *,
+                 expand: bool = False) -> str:
     """Render ONE month of the tier-2 detailed entries (newest by default), with links to
     the other months — never the whole year as a single page. ``month`` is honored only
     when it matches an existing month file, so a crafted value can never escape the dir."""
@@ -451,12 +469,14 @@ def entries_html(journal_dir: Path, pid: str, month: str | None = None) -> str:
         (f'<strong>{html.escape(m)}</strong>' if m == sel
          else f'<a href="/entries/{pid_q}/{html.escape(m, quote=True)}">{html.escape(m)}</a>')
         for m in months)
-    body = md_to_html(_read(entries_dir / f"{sel}.md"))
-    return (f'{back}<section class="card"><p>Entry periods: {nav}</p></section>'
-            f'<article class="card">{body}</article>')
+    body = render_day_page(_read(entries_dir / f"{sel}.md"), expand=expand,
+                           base=f"/entries/{quote(pid)}/{quote(sel)}",
+                           empty="No detailed entries yet.")
+    return (f'{back}<section class="card"><p>Entry periods: {nav}</p></section>{body}')
 
 
-def summary_html(journal_dir: Path, period: str | None = None) -> str:
+def summary_html(journal_dir: Path, period: str | None = None, *,
+                 expand: bool = False) -> str:
     """Render ONE period of the cross-project retrospective (newest by default), with links
     to the other periods. ``period`` is honored only when it matches an existing summary
     file stem, so a crafted value can never escape ``journal/summaries/``."""
@@ -472,9 +492,10 @@ def summary_html(journal_dir: Path, period: str | None = None) -> str:
         (f'<strong>{html.escape(p)}</strong>' if p == sel
          else f'<a href="/summary/{html.escape(p, quote=True)}">{html.escape(p)}</a>')
         for p in periods)
-    body = md_to_html(_read(sdir / f"{sel}.md"))
+    body = render_summary_page(_read(sdir / f"{sel}.md"), expand=expand,
+                               base=f"/summary/{quote(sel)}")
     return (f'<h1>Summaries</h1><section class="card"><p>Periods: {nav}</p></section>'
-            f'<article class="card">{body}</article>')
+            f"{body}")
 
 
 _TYPE_CLASS = {
@@ -1773,18 +1794,25 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                     self._page(name, project_html(journal_dir, pid), active=pid)
                 elif path.startswith("/archive/"):
                     pid = unquote(path[len("/archive/"):])
-                    self._page("Archive", archive_html(journal_dir, pid), active=pid)
+                    self._page("Archive",
+                               archive_html(journal_dir, pid, expand=_expand(u)),
+                               active=pid)
                 elif path.startswith("/entries/"):
                     parts = [unquote(p) for p in path[len("/entries/"):].split("/") if p]
                     pid = parts[0] if parts else ""
                     month = parts[1] if len(parts) > 1 else None
                     self._page(registry.get(pid, pid),
-                               entries_html(journal_dir, pid, month), active=pid)
+                               entries_html(journal_dir, pid, month,
+                                            expand=_expand(u)),
+                               active=pid)
                 elif path == "/summaries":
-                    self._page("Summaries", summary_html(journal_dir), active="summaries")
+                    self._page("Summaries",
+                               summary_html(journal_dir, expand=_expand(u)),
+                               active="summaries")
                 elif path.startswith("/summary/"):
                     period = unquote(path[len("/summary/"):].strip("/").split("/")[0])
-                    self._page("Summaries", summary_html(journal_dir, period),
+                    self._page("Summaries",
+                               summary_html(journal_dir, period, expand=_expand(u)),
                                active="summaries")
                 elif path == "/api/status":
                     self._send(json.dumps(read_status(data_dir_path) or {}),

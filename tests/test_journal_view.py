@@ -1,0 +1,569 @@
+"""The dashboard's journal presentation layer (``throughlog/journal_view.py``).
+
+Pure-function tests: no socket, no filesystem, inline fixtures shaped like the
+real corpus. The fixtures below are deliberately taken from what is actually on
+disk — the out-of-order ``2026-05-06`` day, the ``server.py.tmp.19992.…`` atomic
+save, the flat ``summaries/`` hierarchy — because each one is a symptom this
+module exists to fix.
+"""
+
+import os
+import sys
+import unittest
+from datetime import date
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from throughlog import journal_view as jv
+from throughlog.schema import FILE_CHANGE, NormalizedEvent
+from throughlog.synthesize import build_archive_section, project_roots
+
+
+# --------------------------------------------------------------------------- #
+# Fixtures — the three journal file shapes one parser has to serve
+# --------------------------------------------------------------------------- #
+ARCHIVE_MD = """\
+---
+## 2026-06-22
+
+### Sessions
+- [09:00] work (1800s, code) — refactor the gate
+
+### Files changed
+- throughlog/privacy/gate.py (+34/-8: _post, _targets; code)
+- tests/gate.py
+- throughlog/server.py.tmp.19992.27f0a4208a9d
+
+---
+---
+## 2026-05-06
+
+### Sessions
+- [10:00] work (600s, code)
+
+---
+---
+## 2026-06-25
+
+### Sessions
+- [08:00] work (300s, code)
+- [09:00] work (300s, code)
+
+### Commits
+- abc1234 fix the thing
+
+### Time by activity
+- meeting: 3h 10m
+- review: 40m
+
+---
+"""
+
+ENTRIES_MD = """\
+# smart-activity-logger — 2026-06
+
+## 2026-06-25
+
+Wrote the week's real prose here.
+
+---
+"""
+
+SUMMARY_MD = """\
+# Weekly summary — 2026-W27
+
+## foldio
+
+Cross-project prose about foldio.
+
+---
+
+## 2026-07-07
+
+The foldio day.
+
+---
+
+## 2026-07-08
+
+Another foldio day.
+
+---
+"""
+
+OVERVIEW_MD = """\
+# smart-activity-logger
+
+**Status:** active | **Last Updated:** 2026-07-12
+
+## Current State
+
+Shipping the dashboard.
+
+## Ongoing Threads
+
+- the journal view
+"""
+
+
+# --------------------------------------------------------------------------- #
+# Document model
+# --------------------------------------------------------------------------- #
+class ParseDocument(unittest.TestCase):
+    def test_archive_days_are_top_level_with_nested_subsections(self):
+        secs = jv.parse_sections(ARCHIVE_MD)
+        self.assertEqual([s.title for s in secs],
+                         ["2026-06-22", "2026-05-06", "2026-06-25"])
+        self.assertEqual([s.level for s in secs], [2, 2, 2])
+        self.assertEqual([c.title for c in secs[0].children],
+                         ["Sessions", "Files changed"])
+
+    def test_entries_file_has_one_level_one_title_holding_the_days(self):
+        secs = jv.parse_sections(ENTRIES_MD)
+        self.assertEqual(len(secs), 1)
+        self.assertEqual(secs[0].level, 1)
+        self.assertEqual([c.title for c in secs[0].children], ["2026-06-25"])
+
+    def test_summary_file_has_project_and_days_as_flat_siblings(self):
+        # This *is* the bug render_summary_page re-parents; the parser must
+        # report the file faithfully rather than quietly fixing it.
+        secs = jv.parse_sections(SUMMARY_MD)
+        self.assertEqual([c.title for c in secs[0].children],
+                         ["foldio", "2026-07-07", "2026-07-08"])
+
+    def test_horizontal_rules_are_dropped_not_kept_as_body(self):
+        secs = jv.parse_sections(ARCHIVE_MD)
+        for s in secs:
+            self.assertNotIn("---", "".join(s.lines))
+
+    def test_child_matches_exactly_then_by_prefix(self):
+        doc = jv.parse_document("## 2026-06-22\n### Clipboard captures: 4\n- x\n")
+        day = doc.sections[0]
+        self.assertIsNotNone(day.child("Clipboard captures"))   # prefix
+        self.assertIsNotNone(day.child("clipboard captures: 4"))  # exact, folded
+        self.assertIsNone(day.child("Commits"))
+
+    def test_empty_input_parses_to_an_empty_document(self):
+        doc = jv.parse_document("")
+        self.assertEqual(doc.sections, [])
+        self.assertEqual(doc.preamble, [])
+
+
+class ParseDayKey(unittest.TestCase):
+    def test_a_dated_heading_becomes_a_date(self):
+        self.assertEqual(jv.parse_day_key("2026-07-12"), date(2026, 7, 12))
+
+    def test_a_project_name_is_not_a_day(self):
+        # The whole reason one parser can serve summaries/ and archive.md.
+        self.assertIsNone(jv.parse_day_key("foldio"))
+        self.assertIsNone(jv.parse_day_key("Current State"))
+        self.assertIsNone(jv.parse_day_key(""))
+
+    def test_an_impossible_date_is_not_a_day(self):
+        self.assertIsNone(jv.parse_day_key("2026-13-40"))
+
+
+class DateLabels(unittest.TestCase):
+    def test_labels_are_locale_independent(self):
+        # Fixed English tuples, not strftime: this machine's locale is Hebrew.
+        self.assertEqual(jv.day_label(date(2026, 7, 12)), "Sun Jul 12")
+        self.assertEqual(jv.day_label(date(2026, 5, 6)), "Wed May 06")
+
+    def test_week_span_covers_the_full_monday_to_sunday(self):
+        self.assertEqual(jv.week_span_label(2026, 27), "Jun 29 – Jul 05")
+
+    def test_an_impossible_week_degrades_to_its_tag(self):
+        self.assertEqual(jv.week_span_label(2026, 99), "2026-W99")
+
+
+# --------------------------------------------------------------------------- #
+# "Files changed"
+# --------------------------------------------------------------------------- #
+class ParseFileLines(unittest.TestCase):
+    def test_legacy_bare_basename(self):
+        e = jv.parse_file_line("- server.py")
+        self.assertEqual((e.name, e.folder, e.ext, e.digest), ("server.py", "", ".py", ""))
+
+    def test_legacy_basename_with_digest(self):
+        e = jv.parse_file_line("- server.py (+34/-8: _post, _targets; code)")
+        self.assertEqual(e.name, "server.py")
+        self.assertEqual(e.folder, "")
+        self.assertEqual(e.digest, "+34/-8: _post, _targets; code")
+
+    def test_path_with_digest(self):
+        e = jv.parse_file_line("- throughlog/privacy/gate.py (+2/-0: scrub; code)")
+        self.assertEqual(e.name, "gate.py")
+        self.assertEqual(e.folder, "throughlog/privacy")
+        self.assertEqual(e.digest, "+2/-0: scrub; code")
+
+    def test_backslash_paths_are_normalized(self):
+        e = jv.parse_file_line(r"- throughlog\privacy\gate.py")
+        self.assertEqual(e.folder, "throughlog/privacy")
+
+    def test_a_dotfile_is_its_own_extension(self):
+        self.assertEqual(jv.parse_file_line("- .gitignore").ext, ".gitignore")
+        self.assertEqual(jv.parse_file_line("- .env.local").ext, ".local")
+
+    def test_non_bullets_are_skipped(self):
+        self.assertIsNone(jv.parse_file_line("### Files changed"))
+        self.assertIsNone(jv.parse_file_line(""))
+        self.assertIsNone(jv.parse_file_line("-"))
+
+    def test_unicode_and_star_bullets_are_accepted(self):
+        self.assertEqual(jv.parse_file_line("• a.py").name, "a.py")
+        self.assertEqual(jv.parse_file_line("* a.py").name, "a.py")
+
+
+class TransientDetection(unittest.TestCase):
+    def test_the_real_atomic_save_shapes_from_the_corpus(self):
+        for name in ("server.py.tmp.19992.27f0a4208a9d",
+                     "journal_view.py.24836",
+                     "gate.pyc", "notes.md.swp", "report.docx.bak",
+                     "~$report.docx", ".#server.py", "Thumbs.db"):
+            with self.subTest(name=name):
+                self.assertTrue(jv.is_transient(name), name)
+
+    def test_real_work_is_not_transient(self):
+        for name in ("server.py", "config.json", "README.md", ".gitignore",
+                     "temperature.py", "template.html"):
+            with self.subTest(name=name):
+                self.assertFalse(jv.is_transient(name), name)
+
+    def test_a_build_directory_makes_its_contents_transient(self):
+        self.assertTrue(jv.is_transient("gate.py", "throughlog/__pycache__"))
+        self.assertTrue(jv.is_transient("x.js", "node_modules/left-pad"))
+        self.assertFalse(jv.is_transient("gate.py", "throughlog/privacy"))
+
+    def test_churn_is_bucketed_never_dropped(self):
+        entries = jv.parse_file_lines(
+            ["- a.py", "- b.py", "- a.py.tmp.1.deadbeef", "- c.py.99"])
+        real, churn = jv.partition_transient(entries)
+        self.assertEqual([e.name for e in real], ["a.py", "b.py"])
+        self.assertEqual(len(churn), 2)
+        self.assertEqual(len(real) + len(churn), len(entries))
+
+
+class GroupFiles(unittest.TestCase):
+    def test_auto_groups_by_folder_when_paths_are_present(self):
+        entries = jv.parse_file_lines([
+            "- throughlog/gate.py", "- throughlog/server.py", "- tests/test_x.py"])
+        groups = jv.group_files(entries)
+        self.assertEqual([(g.label, g.count) for g in groups],
+                         [("throughlog", 2), ("tests", 1)])
+
+    def test_auto_falls_back_to_extension_for_a_legacy_archive(self):
+        # Every day already on disk is bare basenames, so this path is the
+        # user's original "group by file ending" idea, applied retroactively.
+        entries = jv.parse_file_lines(["- a.py", "- b.py", "- c.json"])
+        groups = jv.group_files(entries)
+        self.assertEqual([(g.label, g.count) for g in groups],
+                         [("Python", 2), ("JSON", 1)])
+
+    def test_groups_sort_by_count_then_label(self):
+        entries = jv.parse_file_lines(["- z/a.py", "- b/a.py", "- b/b.py"])
+        self.assertEqual([g.label for g in jv.group_files(entries)], ["b", "z"])
+
+    def test_a_rootless_file_gets_a_named_bucket_not_an_empty_one(self):
+        entries = jv.parse_file_lines(["- pkg/a.py", "- setup.py"])
+        self.assertIn("(project root)", [g.label for g in jv.group_files(entries)])
+
+    def test_an_unknown_extension_renders_bare_and_is_never_filtered(self):
+        entries = jv.parse_file_lines(["- a.zzz", "- b.zzz"])
+        groups = jv.group_files(entries, by="ext")
+        self.assertEqual([(g.label, g.count) for g in groups], [(".zzz", 2)])
+
+    def test_ext_breakdown_is_most_common_first(self):
+        entries = jv.parse_file_lines(["- a.py", "- b.json", "- c.py", "- d.md"])
+        self.assertEqual(jv.ext_breakdown(entries)[0], (".py", 2))
+
+
+# --------------------------------------------------------------------------- #
+# Weeks and stats
+# --------------------------------------------------------------------------- #
+class WeekGrouping(unittest.TestCase):
+    def setUp(self):
+        self.weeks, self.orphans = jv.group_days_by_week(jv.parse_sections(ARCHIVE_MD))
+
+    def test_days_are_newest_first_regardless_of_append_order(self):
+        flat = [d for w in self.weeks for d, _ in w.days]
+        self.assertEqual(flat, [date(2026, 6, 25), date(2026, 6, 22), date(2026, 5, 6)])
+
+    def test_the_out_of_order_day_sorts_into_its_own_week(self):
+        # 2026-05-06 sits between 06-22 and 06-25 in the file on disk; the two
+        # June days share a week and the May one gets its own, at the bottom.
+        self.assertEqual([w.tag for w in self.weeks], ["2026-W26", "2026-W19"])
+        self.assertEqual([d for d, _ in self.weeks[0].days],
+                         [date(2026, 6, 25), date(2026, 6, 22)])
+        self.assertEqual([d for d, _ in self.weeks[-1].days], [date(2026, 5, 6)])
+
+    def test_days_in_the_same_week_share_one_group(self):
+        secs = jv.parse_sections("## 2026-06-29\n## 2026-07-05\n## 2026-07-06\n")
+        weeks, _ = jv.group_days_by_week(secs)
+        self.assertEqual([w.tag for w in weeks], ["2026-W28", "2026-W27"])
+        # A week that spans the month boundary keeps both of its days.
+        self.assertEqual([d for d, _ in weeks[1].days],
+                         [date(2026, 7, 5), date(2026, 6, 29)])
+
+    def test_non_day_sections_come_back_as_orphans(self):
+        weeks, orphans = jv.group_days_by_week(jv.parse_sections(SUMMARY_MD)[0].children)
+        self.assertEqual([s.title for s in orphans], ["foldio"])
+        self.assertEqual(sum(len(w.days) for w in weeks), 2)
+
+
+class DayStats(unittest.TestCase):
+    def test_counts_come_from_the_days_own_subsections(self):
+        days = {s.title: s for s in jv.parse_sections(ARCHIVE_MD)}
+        stats = dict((label, value) for value, label in jv.day_stats(days["2026-06-25"]))
+        self.assertEqual(stats["sessions"], "2")
+        self.assertEqual(stats["commit"], "1")
+        self.assertEqual(stats["meeting"], "3h 10m")   # only the headline activity
+        self.assertNotIn("review", stats)
+
+    def test_transients_are_excluded_from_the_file_count(self):
+        days = {s.title: s for s in jv.parse_sections(ARCHIVE_MD)}
+        stats = dict((label, value) for value, label in jv.day_stats(days["2026-06-22"]))
+        self.assertEqual(stats["files"], "2")          # 3 bullets, one is a .tmp
+        self.assertEqual(stats["session"], "1")
+
+    def test_singular_and_plural_labels(self):
+        one = jv.parse_sections("## 2026-06-25\n### Sessions\n- a\n")[0]
+        self.assertIn(("1", "session"), jv.day_stats(one))
+
+    def test_a_day_with_nothing_recorded_has_no_chips(self):
+        empty = jv.parse_sections("## 2026-06-25\n")[0]
+        self.assertEqual(jv.day_stats(empty), [])
+
+    def test_week_stats_sum_real_files_only(self):
+        weeks, _ = jv.group_days_by_week(jv.parse_sections(ARCHIVE_MD))
+        stats = jv.week_stats(weeks[0])          # 06-25 + 06-22
+        self.assertIn(("2", "days"), stats)
+        self.assertIn(("2", "files"), stats)     # 3 bullets, one is a .tmp
+        self.assertEqual(jv.week_stats(weeks[1]), [("1", "day")])
+
+
+# --------------------------------------------------------------------------- #
+# Rendering
+# --------------------------------------------------------------------------- #
+class RenderDayPage(unittest.TestCase):
+    def test_weeks_and_days_are_collapsible_without_javascript(self):
+        h = jv.render_day_page(ARCHIVE_MD)
+        self.assertIn("<details", h)
+        self.assertNotIn("<script", h)
+        self.assertNotIn("onclick", h)
+
+    def test_only_the_newest_week_and_its_newest_day_start_open(self):
+        h = jv.render_day_page(ARCHIVE_MD)
+        self.assertEqual(h.count('class="grp lvl0 week" open'), 1)
+        self.assertEqual(h.count('class="grp lvl1 day" open'), 1)
+
+    def test_the_files_wall_stays_collapsed_even_in_the_open_day(self):
+        h = jv.render_day_page(ARCHIVE_MD)
+        self.assertIn('class="grp lvl2"><summary>', h)
+        self.assertNotIn('class="grp lvl2" open', h)
+
+    def test_expand_opens_everything_for_ctrl_f(self):
+        # Every single <details>, including the transient bucket — browsers cannot
+        # be relied on to auto-open one when find-in-page matches inside it.
+        h = jv.render_day_page(ARCHIVE_MD, expand=True)
+        self.assertGreater(h.count("<details"), 5)
+        self.assertEqual(h.count("<details"), h.count(" open>"))
+
+    def test_the_toolbar_links_toggle_the_query(self):
+        self.assertIn("expand=1", jv.render_day_page(ARCHIVE_MD, base="/archive/x"))
+        collapsed = jv.render_day_page(ARCHIVE_MD, base="/archive/x", expand=True)
+        self.assertIn('href="/archive/x"', collapsed)
+
+    def test_the_toolbar_preserves_an_existing_query(self):
+        h = jv.render_day_page(ARCHIVE_MD, base="/entries/x?period=2026-06")
+        self.assertIn("?period=2026-06&amp;expand=1", h)
+
+    def test_an_entries_level_one_title_becomes_the_page_heading(self):
+        h = jv.render_day_page(ENTRIES_MD)
+        self.assertIn("<h2>smart-activity-logger — 2026-06</h2>", h)
+        self.assertIn("2026-06-25", h)
+
+    def test_an_empty_file_says_so(self):
+        h = jv.render_day_page("", empty="Nothing here yet.")
+        self.assertIn("Nothing here yet.", h)
+
+    def test_the_transient_bucket_is_named_and_kept_out_of_the_headline(self):
+        h = jv.render_files_section(
+            ["- a.py", "- b.py", "- a.py.tmp.19992.27f0a4208a9d"])
+        self.assertIn("transient", h)
+        self.assertIn("<b>2</b> files", h)
+        self.assertIn("a.py.tmp.19992.27f0a4208a9d", h)   # bucketed, not dropped
+
+    def test_an_empty_files_section_renders_nothing(self):
+        self.assertEqual(jv.render_files_section([]), "")
+
+
+class RenderSummaryPage(unittest.TestCase):
+    def test_days_are_reparented_under_their_project(self):
+        h = jv.render_summary_page(SUMMARY_MD)
+        self.assertIn('<h3 class="proj-head">foldio</h3>', h)
+        self.assertLess(h.index("foldio"), h.index("2026-07-07"))
+
+    def test_the_projects_own_prose_survives_the_reparenting(self):
+        h = jv.render_summary_page(SUMMARY_MD)
+        self.assertIn("Cross-project prose about foldio.", h)
+        self.assertIn("The foldio day.", h)
+
+    def test_the_doubled_rules_are_gone(self):
+        self.assertNotIn("<hr>", jv.render_summary_page(SUMMARY_MD))
+
+    def test_a_summary_with_no_project_heading_still_renders_its_days(self):
+        h = jv.render_summary_page("## 2026-07-07\n\nA day.\n")
+        self.assertIn("2026-07-07", h)
+
+
+class RenderOverview(unittest.TestCase):
+    def test_the_status_line_becomes_a_header_strip(self):
+        h = jv.render_overview(OVERVIEW_MD)
+        self.assertIn('class="statusbar"', h)
+        self.assertIn("<strong>Status:</strong>", h)
+
+    def test_each_section_becomes_its_own_panel_and_nothing_collapses(self):
+        h = jv.render_overview(OVERVIEW_MD)
+        self.assertEqual(h.count('<section class="panel">'), 2)
+        self.assertNotIn("<details", h)
+
+    def test_extra_html_is_appended_inside_the_card(self):
+        h = jv.render_overview(OVERVIEW_MD, extra_html="<p>timeline</p>")
+        self.assertTrue(h.rstrip().endswith("</article>"))
+        self.assertIn("<p>timeline</p>", h)
+
+    def test_a_missing_overview_says_so(self):
+        self.assertIn("No overview", jv.render_overview(""))
+
+
+# --------------------------------------------------------------------------- #
+# Injection safety — mirrors tests/test_verification_findings.py::md_to_html.
+# The journal is written from captured window titles and commit messages, so a
+# renderer that trusts its input is a stored-XSS hole in a local web server.
+# --------------------------------------------------------------------------- #
+EVIL = "<img src=x onerror=alert(1)><script>alert(2)</script>"
+
+
+class InjectionSafety(unittest.TestCase):
+    def _assert_clean(self, html_out):
+        self.assertNotIn("<script", html_out)
+        self.assertNotIn("<img", html_out)
+        self.assertNotIn("onerror=alert(1)>", html_out)
+        self.assertIn("&lt;", html_out)
+
+    def test_a_hostile_day_heading_is_escaped(self):
+        self._assert_clean(jv.render_day_page(f"## 2026-06-25 {EVIL}\n- body\n"))
+
+    def test_a_hostile_file_name_is_escaped(self):
+        self._assert_clean(jv.render_files_section([f"- {EVIL}.py"]))
+
+    def test_a_hostile_file_digest_is_escaped(self):
+        self._assert_clean(jv.render_files_section([f"- a.py (+1/-0: {EVIL}; code)"]))
+
+    def test_a_hostile_folder_name_is_escaped(self):
+        self._assert_clean(jv.render_files_section([f"- {EVIL}/a.py"]))
+
+    def test_a_hostile_stat_value_is_escaped(self):
+        self._assert_clean(jv.render_day_page(
+            f"## 2026-06-25\n### Time by activity\n- {EVIL}: 3h\n"))
+
+    def test_a_hostile_project_name_is_escaped(self):
+        self._assert_clean(jv.render_summary_page(f"## {EVIL}\n\n## 2026-07-07\n- x\n"))
+
+    def test_a_hostile_overview_heading_is_escaped(self):
+        self._assert_clean(jv.render_overview(f"# {EVIL}\n\n## {EVIL}\n\ntext\n"))
+
+    def test_a_hostile_base_url_cannot_break_out_of_the_href(self):
+        h = jv.render_day_page(ARCHIVE_MD, base='/a"><script>alert(1)</script>')
+        self.assertNotIn("<script", h)
+        self.assertIn("&quot;", h)
+
+
+# --------------------------------------------------------------------------- #
+# The archive side: rel_to is opt-in and byte-identical when omitted.
+# --------------------------------------------------------------------------- #
+def _file_event(path, eid):
+    return NormalizedEvent.from_dict({
+        "event_id": eid, "type": FILE_CHANGE,
+        "ts_wall": "2026-07-12T10:00:00+00:00",
+        "source": {"kind": "local", "adapter": "fs_git"},
+        "payload": {"path": path, "action": "modified"},
+    })
+
+
+ROOT = "~\\Desktop\\naor_projects\\smart-activity-logger"
+
+
+class ArchiveRelativePaths(unittest.TestCase):
+    def setUp(self):
+        self.events = [
+            _file_event(ROOT + "\\throughlog\\privacy\\gate.py", "e1"),
+            _file_event(ROOT + "\\tests\\gate.py", "e2"),
+            _file_event(ROOT + "\\throughlog\\server.py", "e3"),
+        ]
+
+    def test_without_rel_to_the_output_is_byte_identical_to_basenames(self):
+        # The exact string every archive already on disk was written with.
+        self.assertEqual(
+            build_archive_section("2026-07-12", self.events),
+            "---\n## 2026-07-12\n\n### Files changed\n"
+            "- gate.py\n- server.py\n\n---\n",
+        )
+
+    def test_rel_to_emits_the_project_relative_path(self):
+        out = build_archive_section("2026-07-12", self.events, rel_to=(ROOT,))
+        self.assertIn("- throughlog/privacy/gate.py\n", out)
+        self.assertIn("- tests/gate.py\n", out)
+        self.assertIn("- throughlog/server.py\n", out)
+
+    def test_two_same_named_files_no_longer_collapse_into_one(self):
+        without = build_archive_section("2026-07-12", self.events)
+        with_ = build_archive_section("2026-07-12", self.events, rel_to=(ROOT,))
+        self.assertEqual(without.count("gate.py"), 1)     # the bug
+        self.assertEqual(with_.count("gate.py"), 2)       # the fix
+
+    def test_a_path_outside_every_root_falls_back_to_its_basename(self):
+        out = build_archive_section(
+            "2026-07-12", [_file_event("~\\elsewhere\\other.py", "e9")],
+            rel_to=(ROOT,))
+        self.assertIn("- other.py\n", out)
+
+    def test_empty_roots_behave_exactly_like_no_rel_to(self):
+        self.assertEqual(build_archive_section("2026-07-12", self.events, rel_to=()),
+                         build_archive_section("2026-07-12", self.events))
+
+    def test_the_rendered_archive_groups_by_folder(self):
+        md = build_archive_section("2026-07-12", self.events, rel_to=(ROOT,))
+        day = jv.parse_sections(md)[0]
+        groups = jv.group_files(jv.parse_file_lines(day.child("Files changed").lines))
+        # Equal counts fall back to alphabetical, so the order is stable.
+        self.assertEqual([(g.label, g.count) for g in groups],
+                         [("tests", 1), ("throughlog", 1), ("throughlog/privacy", 1)])
+
+
+class ProjectRoots(unittest.TestCase):
+    def test_both_the_raw_and_home_normalized_forms_are_returned(self):
+        # projects.json holds what the user typed; a gated event holds what
+        # normalize_home_paths wrote. A prefix match needs both.
+        home = os.path.expanduser("~")
+        roots = project_roots({"signals": {"paths": [os.path.join(home, "dev", "app")]}})
+        self.assertIn(os.path.join(home, "dev", "app"), roots)
+        self.assertTrue(any(r.startswith("~") for r in roots), roots)
+
+    def test_a_path_outside_home_yields_one_root(self):
+        self.assertEqual(project_roots({"signals": {"paths": ["/srv/app"]}}),
+                         ("/srv/app",))
+
+    def test_a_project_without_paths_yields_nothing(self):
+        self.assertEqual(project_roots(None), ())
+        self.assertEqual(project_roots({}), ())
+        self.assertEqual(project_roots({"signals": {"paths": ["", None]}}), ())
+
+    def test_the_longest_matching_root_wins(self):
+        roots = ("/srv", "/srv/app")
+        from throughlog.synthesize import _rel_display
+        self.assertEqual(_rel_display("/srv/app/pkg/x.py", roots), "pkg/x.py")
+
+
+if __name__ == "__main__":
+    unittest.main()

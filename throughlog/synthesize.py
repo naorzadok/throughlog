@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
@@ -146,6 +147,59 @@ def _date_label(key: str) -> str:
 
 def _basename(path: str) -> str:
     return path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+
+
+def project_roots(project: dict[str, Any] | None) -> tuple[str, ...]:
+    """A project's ``signals.paths`` in BOTH the raw and home-normalized forms.
+
+    Both are needed because the two sides were written by different code:
+    ``projects.json`` holds what the user configured (``C:\\Users\\me\\dev\\app``)
+    while a persisted event holds what the gate wrote after
+    ``normalize_home_paths`` (``~\\dev\\app``). Normalizing here with the gate's own
+    function — rather than a second, weaker copy of the rule — is what guarantees
+    the two agree. A failure to import it costs a prefix match, never a crash.
+    """
+    if not project:
+        return ()
+    paths = ((project.get("signals") or {}).get("paths")) or []
+    out: list[str] = []
+    for p in paths:
+        s = str(p or "").strip()
+        if not s:
+            continue
+        out.append(s)
+        try:
+            from throughlog.privacy.redactors import normalize_home_paths
+            norm = normalize_home_paths(s)
+            if norm and norm != s:
+                out.append(norm)
+        except Exception:
+            pass
+    return tuple(out)
+
+
+def _rel_display(path: str, roots: Sequence[str]) -> str:
+    """The project-relative portion of a captured path, else the bare basename.
+
+    Folder is the most useful way to group a day's files ("36 in throughlog/,
+    12 in tests/"), and it is the one thing the reader cannot recover once this
+    function has reduced the entry to a basename. Discloses strictly *less* than
+    the event it comes from: the path was already gated, allowlisted and
+    home-normalized, and this keeps only the part below the project root.
+    """
+    norm = (path or "").replace("\\", "/").rstrip("/")
+    if not norm:
+        return ""
+    best = ""
+    for r in roots or ():
+        rn = str(r).replace("\\", "/").rstrip("/")
+        # Case-insensitive: the roots come from a config file a person typed and
+        # the paths from the filesystem, and on Windows those routinely differ.
+        if rn and len(rn) > len(best) and norm.lower().startswith(rn.lower() + "/"):
+            best = rn
+    if best:
+        return norm[len(best) + 1:] or _basename(norm)
+    return _basename(norm)
 
 
 def _span(seconds: float) -> str:
@@ -301,9 +355,17 @@ def summarize_event(ev: NormalizedEvent) -> str:
 # --------------------------------------------------------------------------- #
 # Deterministic archive section (NO LLM)
 # --------------------------------------------------------------------------- #
-def build_archive_section(date_label: str, events: list[NormalizedEvent]) -> str:
+def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
+                          rel_to: Sequence[str] | None = None) -> str:
     """The permanent, append-only record for one date — derived purely from event
-    data, so it survives any LLM outage."""
+    data, so it survives any LLM outage.
+
+    ``rel_to`` (a project's :func:`project_roots`) makes "Files changed" carry the
+    project-relative path instead of the bare basename, which is what lets the
+    dashboard group a day's files by folder. Omitted, the output is byte-identical
+    to before that option existed — so every caller that does not care, and every
+    archive already on disk, is unaffected.
+    """
     lines: list[str] = ["---", f"## {date_label}", ""]
 
     sessions = [e for e in events if e.type in (FOCUS_SESSION, DEEP_WORK, LONG_RUN)]
@@ -364,15 +426,19 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent]) -> str
             lines.append(f"- {_hhmm(e.ts_wall)} — {who}: {summary}")
         lines.append("")
 
+    # Deduped on the DISPLAY path, not the basename: two files called ``gate.py``
+    # in different packages are two files, and collapsing them lost one outright.
+    # With no ``rel_to`` the display path *is* the basename, so this is the old
+    # behaviour exactly.
     files: list[str] = []
     for e in events:
         if e.type == FILE_CHANGE:
-            name = _basename((e.payload or {}).get("path", ""))
+            name = _rel_display((e.payload or {}).get("path", ""), rel_to or ())
             if name and name not in files:
                 files.append(name)
     for e in commits + agents:
         for f in (e.payload or {}).get("files", []) or []:
-            name = _basename(str(f))
+            name = _rel_display(str(f), rel_to or ())
             if name and name not in files:
                 files.append(name)
     if files:
@@ -381,10 +447,13 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent]) -> str
         # retention ages the raw store out, the permanent record. A bare list of
         # basenames is the least it could say; +N/-M and the symbols worked on is
         # the difference between "touched client.py" and a record of the work.
+        # Digests stay keyed by basename (see _digest_by_basename): they are folded
+        # from payloads that only ever knew the basename, so the lookup is keyed off
+        # the display path rather than the map being re-keyed.
         digests = _digest_by_basename(events)
         lines.append("### Files changed")
         for n in files:
-            frag = digests.get(n, "")
+            frag = digests.get(_basename(n), "")
             lines.append(f"- {n} ({frag})" if frag else f"- {n}")
         lines.append("")
 
@@ -556,7 +625,8 @@ def _entry_for_day(project: dict[str, Any], day_events: list[NormalizedEvent],
         return (_entry_section_wrap(date_label, entry),
                 f"## {date_label}\n{entry}", calls + 1, None)
     except LLMError as exc:
-        fallback = build_archive_section(date_label, day_events)   # already a framed section
+        fallback = build_archive_section(date_label, day_events,   # already a framed section
+                                         rel_to=project_roots(project))
         return (fallback, fallback, calls, f"entry LLM failed ({date_label}): {exc}")
 
 
@@ -799,7 +869,8 @@ def _entry_for_unit(project: dict[str, Any], unit: list[str],
             except LLMError as exc:
                 errs.append(f"entry LLM failed ({label}): {exc}")
         if not parts:                                      # every chunk failed -> archive (C5)
-            fb = build_archive_section(labels[d], by_date[d])
+            fb = build_archive_section(labels[d], by_date[d],
+                                       rel_to=project_roots(project))
             return ({d: fb}, [fb], calls, errs)
         entry = "\n\n".join(parts)
         return ({d: _entry_section_wrap(labels[d], entry)},
@@ -831,7 +902,8 @@ def _entry_for_unit(project: dict[str, Any], unit: list[str],
             sections[d] = _entry_section_wrap(labels[d], body)
             feeds.append(f"## {labels[d]}\n{body}")
         else:                                              # dropped/failed -> archive fallback
-            fb = build_archive_section(labels[d], by_date[d])
+            fb = build_archive_section(labels[d], by_date[d],
+                                       rel_to=project_roots(project))
             sections[d] = fb
             feeds.append(fb)
             if not prefix:
@@ -859,7 +931,9 @@ def synthesize_project(project: dict[str, Any], events: list[NormalizedEvent],
     for e in events:
         by_date.setdefault(_date_key(e.ts_wall), []).append(e)
     dates = sorted(by_date)
-    archive_section = "".join(build_archive_section(_date_label(d), by_date[d]) for d in dates)
+    roots = project_roots(project)
+    archive_section = "".join(
+        build_archive_section(_date_label(d), by_date[d], rel_to=roots) for d in dates)
     date_range = _date_label(dates[0]) if len(dates) == 1 else \
         f"{_date_label(dates[0])} to {_date_label(dates[-1])}"
 
@@ -1105,14 +1179,16 @@ def _save_synth_state(journal_dir: Path, state: dict[str, dict[str, Any]]) -> No
         pass
 
 
-def _project_archive(events: list[NormalizedEvent]) -> str:
+def _project_archive(events: list[NormalizedEvent],
+                     project: dict[str, Any] | None = None) -> str:
     """The deterministic archive markdown for a project's whole batch (all its dates).
     Extracted so the skip path can rebuild the archive with no LLM work."""
     ordered = sorted(events, key=lambda e: e.ts_wall)
     by_date: dict[str, list[NormalizedEvent]] = {}
     for e in ordered:
         by_date.setdefault(_date_key(e.ts_wall), []).append(e)
-    return "".join(build_archive_section(_date_label(d), by_date[d])
+    roots = project_roots(project)
+    return "".join(build_archive_section(_date_label(d), by_date[d], rel_to=roots)
                    for d in sorted(by_date))
 
 
@@ -1202,7 +1278,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         not_due = scheduled and not is_due(project, today_date) and overview_path.exists()
         unchanged = skip and prior.get("fingerprint") == fp and overview_path.exists()
         if not_due or unchanged:
-            archive_section = _project_archive(groups[pid])
+            archive_section = _project_archive(groups[pid], project)
             existing_archive = archive_path.read_text(encoding="utf-8") \
                 if archive_path.exists() else ""
             archive_path.write_text(
