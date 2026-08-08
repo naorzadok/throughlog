@@ -18,6 +18,11 @@ no git binary, no clock in the core):
     input vs a dense machine burst decides human vs agent. Never guesses an agent
     when a human was clearly typing.
 
+  * ``CommitTracker`` — which local commits have already become events. Watching a
+    repo is a poll, not a stream, so "new" is a memory question, and the memory has
+    to survive a restart without either re-emitting yesterday or silently importing
+    history the user never asked for.
+
 The live driver lazily imports watchdog + shells out to git, so the cores and the
 test path stay dependency-free.
 """
@@ -281,6 +286,253 @@ def make_git_commit(repo: str, author: str, message: str, ts: str,
     if event_id:
         e.event_id = event_id
     return e
+
+
+# --------------------------------------------------------------------------- #
+# Local commit capture — the pure core
+# --------------------------------------------------------------------------- #
+#: How many shas to remember per repo. The sha memory only exists to keep the
+#: append-only thin-log from growing with lines ``reconcile`` would discard anyway
+#: (``gitc-<sha>`` makes re-emission harmless, just wasteful), so it can be small.
+SEEN_PER_REPO = 200
+
+#: Look back this far on a poll, measured from the last poll rather than a fixed
+#: window — see ``gitlog.since_arg`` for why the window is both overlapped and capped.
+COMMIT_POLL_OVERLAP_SEC = 300.0
+COMMIT_BACKLOG_CAP_DAYS = 30
+
+
+class CommitTracker:
+    """Which commits a repo has already contributed, across restarts.
+
+    Pure and dict-shaped: ``state()`` round-trips through JSON, so the live driver
+    is the only thing that touches a file. Two rules make the behaviour predictable:
+
+    * **A repo seen for the first time starts at now.** ``bootstrap`` records the
+      timestamp and emits nothing. Turning capture on must not retroactively import
+      months of commits as if they happened today — that is ``tl adopt``'s job, and
+      it is an explicit, user-initiated act with its own ``--since``.
+    * **Re-emission is a waste, not a bug.** The sha memory is bounded, so a very
+      busy repo can forget. That is safe because the event id is ``gitc-<sha>``:
+      ``reconcile`` collapses the duplicate. The bound is there so the state file
+      cannot grow without limit, and nothing downstream depends on it.
+    """
+
+    def __init__(self, state: dict | None = None, *, remember: int = SEEN_PER_REPO) -> None:
+        self.remember = max(1, int(remember))
+        self._repos: dict[str, dict] = {}
+        for repo, entry in ((state or {}).get("repos") or {}).items():
+            if isinstance(entry, dict):
+                self._repos[str(repo)] = {
+                    "last_seen": str(entry.get("last_seen") or ""),
+                    "shas": [str(s) for s in (entry.get("shas") or [])][:self.remember],
+                }
+
+    def knows(self, repo: str) -> bool:
+        return str(repo) in self._repos
+
+    def last_seen(self, repo: str) -> str:
+        return self._repos.get(str(repo), {}).get("last_seen", "")
+
+    def bootstrap(self, repo: str, now: str) -> None:
+        """Start watching `repo` from `now`, with no history. Idempotent."""
+        self._repos.setdefault(str(repo), {"last_seen": str(now), "shas": []})
+
+    def new_commits(self, repo: str, commits, now: str) -> list:
+        """The commits in `commits` this repo has not contributed yet, newest first.
+
+        Advances the watermark as a side effect, because the two must move together:
+        a caller that recorded the commits but not the time would re-read the same
+        window forever, and one that recorded the time but not the commits would lose
+        anything that arrived mid-poll."""
+        entry = self._repos.setdefault(str(repo), {"last_seen": "", "shas": []})
+        seen = set(entry["shas"])
+        fresh = []
+        for c in commits:
+            sha = getattr(c, "sha", "") or ""
+            if not sha or sha in seen:
+                continue
+            seen.add(sha)
+            fresh.append(c)
+        if fresh:
+            entry["shas"] = ([c.sha for c in fresh] + entry["shas"])[:self.remember]
+        entry["last_seen"] = str(now)
+        return fresh
+
+    def state(self) -> dict:
+        return {"version": 1, "repos": {r: dict(e) for r, e in self._repos.items()}}
+
+
+def discover_repos(roots) -> list[str]:
+    """The git repos among `roots` (each root itself, or its nearest repo ancestor).
+
+    A project's signal path is usually the repo root, but it is legitimately
+    sometimes a subdirectory of one — and in that case the commits belong to the
+    enclosing repo. De-duplicated, because two tracked paths in one repo must not
+    make it poll twice."""
+    import os
+    out: list[str] = []
+    for root in roots or ():
+        r = str(root)
+        if not r:
+            continue
+        if os.path.isdir(os.path.join(r, ".git")):
+            out.append(os.path.abspath(r))
+            continue
+        # `_find_repo_root` takes a *file* path (it starts from the dirname), so
+        # give it one inside the folder rather than the folder itself.
+        found = _find_repo_root(os.path.join(r, "_"))
+        if found:
+            out.append(os.path.abspath(found))
+    return list(dict.fromkeys(out))
+
+
+def commit_wants(policy) -> tuple[bool, bool, bool]:
+    """``(body, diffstat, diff)`` — which extra reads this policy justifies.
+
+    The diff is fetched when *either* switch that consumes it is on: ``diff_digest``
+    (which keeps only the derived structure) or ``capture_diffs`` (which keeps the
+    scrubbed text). With both off nothing asks for it, so no patch is ever read —
+    the default costs one ``git log`` per poll and nothing else."""
+    if policy is None:
+        return (False, False, False)
+    return (bool(getattr(policy, "wants_body", False)),
+            bool(getattr(policy, "wants_diffstat", False)),
+            bool(getattr(policy, "diff_digest", False)
+                 or getattr(policy, "capture_diffs", False)))
+
+
+def build_commit_event(commit, repo: str, *, body: str = "", diffstat: str = "",
+                       diff: str = "", actor_config: ActorConfig | None = None
+                       ) -> NormalizedEvent:
+    """A live-observed commit as an event, with whatever detail the policy allowed.
+
+    Built by ``make_git_commit`` with the shared ``gitc-<sha>`` id, so a commit seen
+    here and later replayed by ``tl adopt`` is the *same* event rather than two.
+    The extra fields are attached raw and unfiltered on purpose: the gate is the one
+    place that decides what survives, and duplicating that judgement here would give
+    it a second, weaker implementation to drift from."""
+    from throughlog.gitlog import commit_event_id
+
+    e = make_git_commit(repo, commit.author, commit.subject, commit.ts,
+                        files=list(commit.files), actor_config=actor_config,
+                        event_id=commit_event_id(commit.sha))
+    e.payload["sha"] = commit.sha[:12]
+    if body:
+        e.payload["body"] = body
+    if diffstat:
+        e.payload["diffstat"] = diffstat
+    if diff:
+        e.payload["diff"] = diff
+    return e
+
+
+# --------------------------------------------------------------------------- #
+# Local commit capture — the thin driver
+# --------------------------------------------------------------------------- #
+def _load_tracker_state(path) -> dict:
+    import json
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}                              # unreadable state -> start fresh
+
+
+def _save_tracker_state(path, state: dict) -> None:
+    """Atomic tmp+replace, the idiom used by ``capture.write_status``. A crash must
+    never leave a half-written watermark that reads as "this repo is unknown"."""
+    import json
+    from pathlib import Path as _Path
+    p = _Path(path)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(p)
+    except OSError:
+        pass                                   # losing a watermark costs a re-read, not data
+
+
+def poll_commits_once(emitter, repos, tracker: CommitTracker, *, policy=None,
+                      actor_config: ActorConfig | None = None,
+                      runner=None, now: str | None = None,
+                      max_commits: int = 200) -> int:
+    """One sweep over `repos`. Returns how many commit events were emitted.
+
+    Separate from the loop so the whole behaviour is testable with a fake runner and
+    no threads. One unreadable repo never aborts the others — the same discipline as
+    ``adopt.backfill_commits``, for the same reason."""
+    from throughlog.gitlog import read_commits, read_commit_detail, since_arg
+    from throughlog.schema import now_iso
+
+    ts = now or now_iso()
+    want_body, want_stat, want_diff = commit_wants(policy)
+    max_bytes = int(getattr(policy, "max_bytes", 65536) or 65536) if policy else 65536
+    emitted = 0
+
+    for repo in repos:
+        if not tracker.knows(repo):
+            tracker.bootstrap(repo, ts)        # first sight: start at now, import nothing
+            continue
+        window = since_arg(tracker.last_seen(repo), ts,
+                           overlap_sec=COMMIT_POLL_OVERLAP_SEC,
+                           cap_days=COMMIT_BACKLOG_CAP_DAYS)
+        try:
+            commits = read_commits(repo, since=window, max_count=max_commits,
+                                   runner=runner)
+        except Exception:
+            continue
+        for c in tracker.new_commits(repo, commits, ts):
+            detail = {}
+            for what, wanted in (("body", want_body), ("diffstat", want_stat),
+                                 ("diff", want_diff)):
+                detail[what] = read_commit_detail(
+                    repo, c.sha, what, max_bytes=max_bytes * 4, runner=runner
+                ) if wanted else ""
+            try:
+                if emitter.emit(build_commit_event(
+                        c, repo, actor_config=actor_config, **detail)):
+                    emitted += 1
+            except Exception:
+                continue                       # a bad commit never stops the sweep
+    return emitted
+
+
+def watch_commits_live(emitter, roots, *, stop=None, poll_sec: float = 30.0,
+                       policy=None, state_path=None, runner=None,
+                       actor_config: ActorConfig | None = None) -> None:
+    """Poll the repos under `roots` and emit each new local commit.
+
+    Commits were the one first-party signal the tool never saw live: nothing called
+    ``make_git_commit``, and ``.git`` is in ``_NOISE_DIR_PARTS``, so a local-only
+    repo produced file churn and no history at all. ``repo`` is a local path, so the
+    existing ``gate._PATH_GATED`` allowlist check applies unchanged — this widens
+    what is *observed* about folders the user already tracks, not which folders are
+    observable.
+
+    Runs until `stop` is set. Poll failures are swallowed: a missing git binary or a
+    corrupt repo must degrade to "no commits", never take down capture."""
+    import threading
+
+    stop = stop or threading.Event()
+    repos = discover_repos(roots)
+    if not repos:
+        return
+    tracker = CommitTracker(_load_tracker_state(state_path) if state_path else None)
+    try:
+        while not stop.is_set():
+            try:
+                poll_commits_once(emitter, repos, tracker, policy=policy,
+                                  actor_config=actor_config, runner=runner)
+            except Exception:
+                pass
+            if state_path:
+                _save_tracker_state(state_path, tracker.state())
+            stop.wait(max(1.0, float(poll_sec)))
+    except KeyboardInterrupt:
+        pass
 
 
 # --------------------------------------------------------------------------- #

@@ -79,19 +79,30 @@ class BuildSources(unittest.TestCase):
     def test_default_set(self):
         names = [s.name for s in build_sources(
             {}, ["C:/proj"], agent_drop_dir="drop")]
-        self.assertEqual(names, ["os_focus", "proc_monitor", "fs_git",
+        self.assertEqual(names, ["os_focus", "proc_monitor", "fs_git", "git",
                                  "clipboard", "agent_ingest"])
 
     def test_flags_disable_sources(self):
         names = [s.name for s in build_sources(
             {}, [], enable_clipboard=False, enable_agents=False, agent_drop_dir="drop")]
-        # no roots -> no fs_git; clipboard/agents disabled
+        # no roots -> no fs_git and no commit watcher; clipboard/agents disabled
         self.assertEqual(names, ["os_focus", "proc_monitor"])
 
     def test_clipboard_respects_config(self):
         cfg = {"capture": {"enable_clipboard": False}}
         names = [s.name for s in build_sources(cfg, ["C:/proj"])]
         self.assertNotIn("clipboard", names)
+
+    def test_git_watcher_is_bound_to_the_allowlist(self):
+        # It polls repos discovered under the allowlist roots, so with no roots
+        # there is nothing to poll — same rule as the filesystem watcher.
+        self.assertNotIn("git", [s.name for s in build_sources({}, [])])
+
+    def test_git_watcher_can_be_turned_off_by_flag_or_config(self):
+        self.assertNotIn("git", [s.name for s in build_sources(
+            {}, ["C:/proj"], enable_git=False)])
+        self.assertNotIn("git", [s.name for s in build_sources(
+            {"capture": {"enable_git": False}}, ["C:/proj"])])
 
 
 class SupervisorLifecycle(unittest.TestCase):

@@ -121,10 +121,12 @@ Live capture needs the OS adapters' optional dependencies:
 ```bash
 pip install -e .[capture]        # psutil, watchdog, pyperclip, keyboard, uiautomation
 python -m throughlog.cli capture        # start the supervisor; Ctrl+C to stop
-python -m throughlog.cli capture --no-clipboard --no-agents
+python -m throughlog.cli capture --no-clipboard --no-agents --no-git
 ```
 
-The **supervisor** (`throughlog/capture.py`) runs every source adapter concurrently — focus sessionization, process/`LONG_RUN` monitoring, the allowlist-scoped fs/git watcher, clipboard, and the agent drop-folder — each in its own thread, all feeding **one thread-safe emitter** so the privacy gate still runs on every event before it is persisted to `data/events/YYYYMMDD.jsonl`. It writes a heartbeat to `data/daemon_status.json`, shuts down cleanly on Ctrl+C/SIGTERM (each source flushes its in-flight session), and never lets one failing source take the others down. Optional hotkeys: `ctrl+shift+m` whisper note, `ctrl+shift+p` privacy pause. Only allow-listed project directories are watched, and the tool's own `data/`/`journal/` are excluded so it never captures itself.
+The **supervisor** (`throughlog/capture.py`) runs every source adapter concurrently — focus sessionization, process/`LONG_RUN` monitoring, the allowlist-scoped fs/git watcher, the local commit watcher, clipboard, and the agent drop-folder — each in its own thread, all feeding **one thread-safe emitter** so the privacy gate still runs on every event before it is persisted to `data/events/YYYYMMDD.jsonl`. It writes a heartbeat to `data/daemon_status.json`, shuts down cleanly on Ctrl+C/SIGTERM (each source flushes its in-flight session), and never lets one failing source take the others down. Optional hotkeys: `ctrl+shift+m` whisper note, `ctrl+shift+p` privacy pause. Only allow-listed project directories are watched, and the tool's own `data/`/`journal/` are excluded so it never captures itself.
+
+**Your local commits are part of the record.** Every 30 seconds the watcher polls the tracked repos for commits you have actually made and files each one as a `GIT_COMMIT` — subject, author, files, and the same structural digest of the patch that file changes get. It needs no remote: a repo you have never pushed is recorded exactly like one you have. Turning it on widens nothing — the commit goes through the same gate, so a repo outside the allowlist is dropped whole — and it is not a backfill either: a repo the watcher meets for the first time starts at *now*, because importing history you did not ask for would scatter old work across today. Reclaiming history is `tl adopt`'s job, and a commit found both ways is one entry, not two. `--no-git` (or `capture.enable_git: false`) turns it off; `capture.git_poll_sec` changes the interval.
 
 A typical day is then: `capture` runs all day → `synthesize` (e.g. nightly) turns the captured thin-log into journals.
 
@@ -146,7 +148,7 @@ What comes back, and what does not:
 | Signal | Recoverable after adoption? |
 | --- | --- |
 | Focus sessions, deep work, active file, narration, clipboard, long-runs | **Yes, fully** — captured all along, just unattributed |
-| Git commits | **Yes, fully** — git is the durable store; they are replayed |
+| Git commits | **Yes, fully** — git is the durable store; they are replayed (and captured live from here on) |
 | Working-tree file changes | **No** — never observed, because the folder was outside the allowlist |
 | Uncommitted diffs | **No** (committed ones return with the commits) |
 

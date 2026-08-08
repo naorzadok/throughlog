@@ -129,6 +129,43 @@ def _run_filesystem(spec: dict, bus: EventBus) -> None:
                 bus.emit(out)
 
 
+def _run_git_watch(spec: dict, bus: EventBus) -> None:
+    """Drive the LIVE commit watcher's poll through the real bus.
+
+    Uses the adapter's own ``poll_commits_once`` — parse, build, emit — with only
+    ``git`` itself replaced by a canned runner. The point of the row is what a
+    *watched* commit persists as, so everything between the log text and the gate
+    has to be the real code; re-testing subprocess plumbing is not."""
+    from throughlog.gitlog import _FLD, _REC
+    from throughlog.sources.fs_git import CommitTracker, poll_commits_once
+
+    log = "".join(
+        _REC + _FLD.join([c["sha"], c.get("author", ""), c.get("email", ""),
+                          c.get("ts", ""), c.get("subject", "")])
+        + ("\n" + "\n".join(c.get("files", [])) if c.get("files") else "")
+        for c in spec.get("commits", []))
+
+    def runner(argv: list[str]) -> str:
+        if "log" in argv:
+            return log
+        if "--format=%b" in argv:
+            return spec.get("body", "")
+        if "--stat" in argv:
+            return spec.get("diffstat", "")
+        if "--patch" in argv:
+            return spec.get("diff", "")
+        return ""
+
+    repos = spec.get("repos", [])
+    tracker = CommitTracker()
+    # Bootstrapped on purpose: first sight of a repo imports nothing, so a scenario
+    # that skipped this would assert on an empty log and pass for the wrong reason.
+    for r in repos:
+        tracker.bootstrap(r, spec.get("since", "2026-06-21T00:00:00+03:00"))
+    poll_commits_once(bus, repos, tracker, policy=bus.diff_policy, runner=runner,
+                      now=spec.get("now", "2026-06-21T23:59:00+03:00"))
+
+
 def _run_agents(spec: dict, bus: EventBus) -> None:
     """Ingest declarative agent reports (validate -> trust) into the bus."""
     cfg = AgentIngestConfig(
@@ -205,6 +242,8 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
             _run_processes(scn["processes"], bus)
         if "filesystem" in scn:
             _run_filesystem(scn["filesystem"], bus)
+        if "git_watch" in scn:
+            _run_git_watch(scn["git_watch"], bus)
         if "agents" in scn:
             _run_agents(scn["agents"], bus)
         if "github" in scn:

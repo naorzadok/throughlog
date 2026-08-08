@@ -80,12 +80,12 @@ def _run_synthesis_async() -> None:
 
 
 def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
-             heartbeat_sec: float = 30.0) -> None:
+             enable_git: bool = True, heartbeat_sec: float = 30.0) -> None:
     """Build the runtime, start capture, and block on the tray icon until Quit."""
     import pystray
 
     rt = build_runtime(enable_clipboard=enable_clipboard, enable_agents=enable_agents,
-                       heartbeat_sec=heartbeat_sec)
+                       enable_git=enable_git, heartbeat_sec=heartbeat_sec)
     sup, bus = rt.sup, rt.bus
     sup.start()
 

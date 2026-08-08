@@ -17,6 +17,10 @@
     "local_context": 0,
     "local_timeout_sec": 1800
   },
+  "capture": {
+    "enable_git": true,
+    "git_poll_sec": 30
+  },
   "privacy": {
     "allowlist_extra": [],
     "capture_diffs": false,

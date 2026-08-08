@@ -23,7 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from throughlog import adopt
+from throughlog import adopt, gitlog
 from throughlog.categorize import categorize_events
 from throughlog.privacy.allowlist import Allowlist
 from throughlog.schema import DEEP_WORK, FOCUS_SESSION, make_event
@@ -36,8 +36,8 @@ def _log(*records: tuple[str, str, str, str, str, tuple[str, ...]]) -> str:
     """Render records in exactly the format ``git_log_command`` asks git for."""
     out = []
     for sha, author, email, ts, subject, files in records:
-        head = adopt._FLD.join([sha, author, email, ts, subject])
-        out.append(adopt._REC + head + ("\n" + "\n".join(files) if files else ""))
+        head = gitlog._FLD.join([sha, author, email, ts, subject])
+        out.append(gitlog._REC + head + ("\n" + "\n".join(files) if files else ""))
     return "".join(out)
 
 
@@ -70,7 +70,7 @@ class ParseGitLog(unittest.TestCase):
     def test_malformed_record_is_skipped_not_raised(self):
         # One good record, one truncated header. Recovering months of history must
         # not be aborted by a single odd commit.
-        raw = FAKE_LOG + adopt._REC + "not-a-header"
+        raw = FAKE_LOG + gitlog._REC + "not-a-header"
         commits = adopt.parse_git_log(raw)
         self.assertEqual(len(commits), 2)
 
@@ -96,8 +96,8 @@ class ParseGitLog(unittest.TestCase):
         for arg in adopt.git_log_command(REPO, since="90 days ago"):
             self.assertNotIn("\x00", arg)
             self.assertNotIn("\x1f", arg)
-        self.assertIn("%x00", adopt._PRETTY)
-        self.assertIn("%x1f", adopt._PRETTY)
+        self.assertIn("%x00", gitlog._PRETTY)
+        self.assertIn("%x1f", gitlog._PRETTY)
 
 
 class DeterministicEventId(unittest.TestCase):
