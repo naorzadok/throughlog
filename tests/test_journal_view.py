@@ -8,6 +8,7 @@ module exists to fix.
 """
 
 import os
+import re
 import sys
 import unittest
 from datetime import date
@@ -832,6 +833,136 @@ class ProjectRoots(unittest.TestCase):
         from throughlog.synthesize import _rel_display
         self.assertEqual(_rel_display("/srv/app/pkg/x.py", roots), "pkg/x.py")
 
+
+
+# --------------------------------------------------------------------------- #
+# The board: what `/` shows instead of prose
+# --------------------------------------------------------------------------- #
+class _SB:                       # a shape's block, duck-typed
+    def __init__(self, pid, active):
+        self.project_id, self.active_sec = pid, active
+
+
+class _SS:                       # a day shape, duck-typed
+    def __init__(self, date, blocks):
+        self.date, self.blocks = date, blocks
+
+
+class OpenThreads(unittest.TestCase):
+    MD = ("# Checkout\n\n**Status:** active\n\n## Current State\nShipping.\n\n"
+          "## Ongoing Threads\n- **Refunds** needs the API contract\n"
+          "- Flaky test in `test_pay.py`\n- A third thing\n- A fourth thing\n\n"
+          "## Notes\n- not a thread\n")
+
+    def test_it_reads_the_threads_and_stops_at_the_next_heading(self):
+        got = jv.parse_threads(self.MD)
+        self.assertEqual(got[0], "Refunds needs the API contract")
+        self.assertNotIn("not a thread", " ".join(got))
+
+    def test_emphasis_and_code_ticks_come_out_as_plain_text(self):
+        # These land in a card as one line each, so they are text, not markdown.
+        self.assertIn("Flaky test in test_pay.py", jv.parse_threads(self.MD))
+
+    def test_a_card_shows_three_not_nine(self):
+        self.assertEqual(len(jv.parse_threads(self.MD)), 3)
+
+    def test_other_headings_for_the_same_idea_resolve(self):
+        for head in ("## Open Threads", "## Next Steps", "## In flight now"):
+            self.assertEqual(jv.parse_threads(f"{head}\n- a thing\n"), ["a thing"])
+
+    def test_a_document_without_them_returns_nothing_rather_than_a_guess(self):
+        # An overview synthesized without an LLM has no such section, and an
+        # invented "thread" is worse than an empty card.
+        self.assertEqual(jv.parse_threads("# P\n\n## Current State\n- did stuff\n"), [])
+        self.assertEqual(jv.parse_threads(""), [])
+
+
+class WeekTime(unittest.TestCase):
+    def test_a_project_day_is_the_sum_of_its_blocks(self):
+        per = jv.project_day_seconds([_SS("2026-08-08", [_SB("a", 600), _SB("a", 300)])])
+        self.assertEqual(per, {"a": {"2026-08-08": 900}})
+
+    def test_time_with_no_project_is_not_a_project_called_blank(self):
+        # Idle, machine runs and private stretches carry no project id.
+        per = jv.project_day_seconds([_SS("2026-08-08", [_SB(None, 7200), _SB("", 60)])])
+        self.assertEqual(per, {})
+
+    def test_it_sums_active_seconds_not_spans(self):
+        # A block's span closes over gaps and blocks may overlap, so the span is
+        # the one of the two that cannot be added up.
+        b = _SB("a", 600)
+        b.duration_sec = 99999
+        self.assertEqual(jv.project_day_seconds([_SS("2026-08-08", [b])]),
+                         {"a": {"2026-08-08": 600}})
+
+    def test_nothing_measured_is_an_empty_map_not_a_zero_row(self):
+        self.assertEqual(jv.project_day_seconds([]), {})
+
+
+class Sparkline(unittest.TestCase):
+    def test_it_draws_one_bar_per_day(self):
+        svg = jv.render_sparkline([0, 60, 3600, 0, 1800, 0, 0])
+        self.assertEqual(svg.count("<rect"), 7)
+
+    def test_a_short_day_still_shows_and_an_empty_one_does_not(self):
+        # The days you did *something* are the signal; a 60s day against an 8h
+        # peak rounds to nothing without a floor.
+        svg = jv.render_sparkline([60, 28800])
+        heights = [float(h) for h in re.findall(r'height="([\d.]+)"', svg)]
+        self.assertGreaterEqual(heights[0], 2.0)
+        self.assertEqual(jv.render_sparkline([0, 0]).count('height="0.0"'), 2)
+
+    def test_no_days_draws_nothing_rather_than_an_empty_frame(self):
+        self.assertEqual(jv.render_sparkline([]), "")
+
+    def test_a_hostile_day_label_cannot_escape_the_tooltip(self):
+        svg = jv.render_sparkline([60], ['"><script>alert(1)</script>'])
+        self.assertNotIn("<script>", svg)
+        self.assertIn("&lt;script&gt;", svg)
+
+
+class BoardCards(unittest.TestCase):
+    def _card(self, **kw):
+        kw.setdefault("pid", "checkout")
+        kw.setdefault("name", "Checkout")
+        return jv.BoardCard(**kw)
+
+    def test_a_card_leads_with_the_time_and_the_threads(self):
+        h = jv.render_board([self._card(threads=("Refunds pending",),
+                                       week=(0, 3600, 1800),
+                                       day_labels=("a", "b", "c"))])
+        self.assertIn("1h30m", h)          # 3600 + 1800
+        self.assertIn("Refunds pending", h)
+        self.assertIn("<svg", h)
+
+    def test_the_buttons_are_only_offered_for_files_that_exist(self):
+        h = jv.render_board([self._card(has_entries=True)])
+        self.assertIn('href="/entries/checkout"', h)
+        self.assertNotIn('href="/archive/checkout"', h)
+
+    def test_it_says_unmeasured_rather_than_drawing_a_flat_week(self):
+        # An unmeasured week and a week spent elsewhere look identical, and only
+        # one of them means the tool has nothing to show yet.
+        h = jv.render_board([self._card()], measured=False)
+        self.assertIn("No day shape written yet", h)
+        self.assertNotIn("<svg", h)
+        h2 = jv.render_board([self._card()], measured=True)
+        self.assertIn("No time this week", h2)
+
+    def test_a_project_with_no_threads_says_so_instead_of_inventing_one(self):
+        self.assertIn("No open threads recorded", jv.render_board([self._card()]))
+
+    def test_no_projects_at_all_points_at_the_command_that_makes_one(self):
+        h = jv.render_board([])
+        self.assertIn("cli init", h)
+
+    def test_a_hostile_project_name_and_thread_are_escaped(self):
+        h = jv.render_board([jv.BoardCard(pid='a"b', name="<img src=x>",
+                                          threads=("<script>alert(1)</script>",))])
+        self.assertNotIn("<img src=x>", h)
+        self.assertNotIn("<script>", h)
+        self.assertIn("&lt;img src=x&gt;", h)
+        self.assertNotIn('href="/project/a"b"', h)
 
 if __name__ == "__main__":
     unittest.main()

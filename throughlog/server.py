@@ -25,7 +25,7 @@ import os
 import re
 import secrets
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -227,6 +227,27 @@ padding:16px 18px;display:block;color:var(--fg)}
 .pcard b{display:block;margin-bottom:6px}
 .pcard p{color:var(--mut);font-size:13px;margin:0}
 .empty{color:var(--mut)}
+/* The board: one card per project — time, threads, buttons. Wider than .grid's
+   cards because a thread is a sentence, and a sentence wrapped to four lines is
+   the wall this page exists to stop being. */
+.board{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:16px}
+.board .pboard{margin:0;display:flex;flex-direction:column;gap:10px}
+.board h3{margin:0;font-family:var(--display);font-size:16px;color:var(--fg);
+text-transform:none;letter-spacing:0}
+.board h3 a{color:var(--fg)}
+.small{font-size:12px}
+.ptime{display:flex;align-items:center;gap:8px}
+.ptime b{font-size:20px;font-family:var(--display)}
+.spark{overflow:visible;margin-left:auto}
+.spark .sb{fill:var(--acc)}
+.spark .sb.z{fill:var(--bd)}
+.tlabel{text-transform:uppercase;letter-spacing:.05em;font-size:11px;
+border-top:1px solid var(--bd);padding-top:9px}
+ul.threads{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:5px}
+ul.threads li{font-size:13px}
+.board .btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:auto;padding-top:4px}
+.board .btn{padding:6px 12px;font-size:13px}
+.reads{display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:14px}
 .timeline{display:flex;flex-direction:column;gap:2px}
 .ev{display:grid;grid-template-columns:54px 92px 1fr;gap:12px;align-items:baseline;
 padding:7px 10px;border-radius:8px}
@@ -406,9 +427,97 @@ def render_page(title: str, body: str, *, projects: list[tuple[str, str]],
 # --------------------------------------------------------------------------- #
 # Views (pure, given the on-disk artifacts)
 # --------------------------------------------------------------------------- #
+def recent_day_labels(today: str, n: int = journal_view.SPARK_DAYS) -> list[str]:
+    """The last ``n`` calendar days ending at ``today``, oldest first, ISO.
+
+    Calendar days and not "the days that have a file": a fixed axis is what makes
+    a gap in the sparkline mean *nothing happened* rather than *nothing was
+    written*, and what makes two projects' weeks line up under each other.
+    """
+    try:
+        end = datetime.strptime(str(today)[:10], "%Y-%m-%d").date()
+    except ValueError:
+        end = datetime.now().date()
+    return [(end - timedelta(days=i)).isoformat() for i in range(n - 1, -1, -1)]
+
+
+def week_shapes(data_dir_path: Path, journal_dir_path: Path,
+                day_labels: list[str],
+                projects: list[dict[str, Any]] | None = None) -> list[Any]:
+    """A :class:`blocks.DayShape` for each of ``day_labels`` that has one.
+
+    Saved shape first, raw day second — a read-through with a warm path. The
+    saved shape is a few kilobytes and already folded; folding a raw day costs
+    real time (a heavy day in this store is 16 MB), so the raw path exists only
+    to cover the days between the last synthesis and now, and shrinks to nothing
+    as the nightly run writes them.
+
+    Attribution still comes from ``projects.json`` on the raw path, because
+    ``day_events`` recategorizes — a project adopted today is credited for the
+    days it worked on before it was tracked.
+    """
+    from throughlog import blocks as blocksmod
+    out: list[Any] = []
+    for label in day_labels:
+        key = label.replace("-", "")
+        saved = synthesize.load_day_shape(journal_dir_path, key)
+        if saved is not None:
+            out.append(saved)
+            continue
+        events = day_events(data_dir_path, key, projects or [])
+        if not events:
+            continue
+        fold = blocksmod.day_fold(key, events)
+        out.append(blocksmod.DayShape(date=label, blocks=tuple(fold.blocks),
+                                      machine_sec=blocksmod.machine_seconds(events)))
+    return out
+
+
+def board_html(journal_dir: Path, projects: list[tuple[str, str]], *,
+               data_dir_path: Path | None = None, today: str = "") -> str:
+    """The project board: per project, time this week, what is open, buttons."""
+    if not projects:
+        return ('<section class="card"><p class="empty">No journal yet. Run '
+                '<code>python -m throughlog.cli synthesize --replay --no-llm</code> '
+                'then refresh.</p></section>')
+    labels = recent_day_labels(today or datetime.now().date().isoformat())
+    shapes: list[Any] = []
+    if data_dir_path is not None:
+        try:
+            shapes = week_shapes(data_dir_path, journal_dir, labels,
+                                 _safe_load_projects())
+        except Exception:       # a view must never be the thing that 500s
+            shapes = []
+    per = journal_view.project_day_seconds(shapes)
+    cards: list[journal_view.BoardCard] = []
+    for pid, name in projects:
+        pdir = journal_dir / f"project_{pid}"
+        days = per.get(pid, {})
+        cards.append(journal_view.BoardCard(
+            pid=pid, name=name,
+            threads=tuple(journal_view.parse_threads(_read(pdir / "overview.md"))),
+            week=tuple(days.get(d, 0) for d in labels),
+            day_labels=tuple(labels),
+            has_entries=(pdir / "entries").is_dir()
+            and any((pdir / "entries").glob("*.md")),
+            has_archive=(pdir / "archive.md").exists(),
+        ))
+    return journal_view.render_board(cards, measured=bool(shapes))
+
+
 def overview_html(journal_dir: Path, projects: list[tuple[str, str]], *,
                   controls_html: str = "", chart_svg: str = "",
-                  ask_html: str = "") -> str:
+                  ask_html: str = "", data_dir_path: Path | None = None,
+                  today: str = "") -> str:
+    """``/`` — a board and a launchpad, not a reading surface.
+
+    The executive summary, the latest period summary and the daily feed all used
+    to open here, three walls of prose above the projects. They are the things
+    you read *deliberately*, and they are all still one click away at
+    ``/summaries``; what this page is actually opened for is to see what is
+    still open and go somewhere. So it leads with state — time this week, open
+    threads, buttons — and links to the prose instead of printing it.
+    """
     parts: list[str] = ["<h1>Overview</h1>"]
 
     if controls_html:
@@ -419,38 +528,20 @@ def overview_html(journal_dir: Path, projects: list[tuple[str, str]], *,
         parts.append('<h2 class="sech">Time per project (today)</h2>'
                      f'<section class="card chart">{chart_svg}</section>')
 
-    exec_md = _read(journal_dir / "executive_summary.md")
-    if exec_md.strip():
-        parts.append(f'<section class="card">{md_to_html(exec_md)}</section>')
+    parts.append('<h2 class="sech">Projects</h2>')
+    parts.append(board_html(journal_dir, projects, data_dir_path=data_dir_path,
+                            today=today))
 
+    reads: list[str] = []
     sdir = journal_dir / "summaries"
-    sums = sorted((p.stem for p in sdir.glob("*.md")), reverse=True) if sdir.is_dir() else []
-    if sums:
-        latest = _read(sdir / f"{sums[0]}.md")
-        parts.append('<h2 class="sech">Latest summary</h2>'
-                     f'<section class="card">{md_to_html(latest)}'
-                     '<p style="margin-top:14px"><a href="/summaries">All summaries →</a>'
-                     '</p></section>')
-
-    if projects:
-        cards = []
-        for pid, name in projects:
-            excerpt = _overview_excerpt(_read(journal_dir / f"project_{pid}" / "overview.md"))
-            cards.append(
-                f'<a class="pcard" href="/project/{html.escape(pid, quote=True)}">'
-                f'<b>{html.escape(name)}</b><p>{html.escape(excerpt) or "—"}</p></a>'
-            )
-        parts.append('<h2 class="sech">Projects</h2>'
-                     f'<div class="grid">{"".join(cards)}</div>')
-    else:
-        parts.append('<section class="card"><p class="empty">No journal yet. Run '
-                     '<code>python -m throughlog.cli synthesize --replay --no-llm</code> '
-                     'then refresh.</p></section>')
-
-    daily_md = _read(journal_dir / "daily.md")
-    if daily_md.strip():
-        parts.append('<h2 class="sech">Daily feed</h2>'
-                     f'<section class="card">{md_to_html(daily_md)}</section>')
+    if sdir.is_dir() and any(sdir.glob("*.md")):
+        reads.append('<a href="/summaries">Weekly &amp; monthly summaries →</a>')
+    if _read(journal_dir / "executive_summary.md").strip() or \
+            _read(journal_dir / "daily.md").strip():
+        reads.append('<a href="/summaries">Executive summary &amp; daily feed →</a>')
+    if reads:
+        parts.append('<section class="card reads">'
+                     + " &nbsp;·&nbsp; ".join(reads) + "</section>")
     return "\n".join(parts)
 
 
@@ -506,6 +597,37 @@ def entries_html(journal_dir: Path, pid: str, month: str | None = None, *,
     return (f'{back}<section class="card"><p>Entry periods: {nav}</p></section>{body}')
 
 
+_PROSE_OPEN_LINES = 30
+
+
+def _prose_tail(journal_dir: Path) -> str:
+    """The executive summary and the daily feed, collapsed, below the periods.
+
+    These moved off ``/`` when it became a board — but "cut from the home page"
+    had to mean *moved*, not deleted, so they live here with the rest of the
+    reading. Collapsed because the daily feed is the whole corpus of daily
+    paragraphs: on this store it is the longest single document the dashboard
+    renders, and opening it by default is how a reading page becomes a wall
+    again.
+    """
+    out: list[str] = []
+    for name, title in (("executive_summary.md", "Executive summary"),
+                        ("daily.md", "Daily feed")):
+        md = _read(journal_dir / name)
+        if not md.strip():
+            continue
+        lines = len(md.splitlines())
+        # Short enough to read at a glance opens; the daily feed — every daily
+        # paragraph ever written, and growing — does not.
+        open_ = " open" if lines <= _PROSE_OPEN_LINES else ""
+        out.append(f'<section class="card jv">'
+                   f'<details class="grp lvl0"{open_}><summary>'
+                   f'<span class="gtitle">{title}</span>'
+                   f'<span class="chip mut"><b>{lines}</b>lines</span>'
+                   f'</summary>{md_to_html(md)}</details></section>')
+    return "".join(out)
+
+
 def summary_html(journal_dir: Path, period: str | None = None, *,
                  expand: bool = False) -> str:
     """Render ONE period of the cross-project retrospective (newest by default), with links
@@ -514,10 +636,11 @@ def summary_html(journal_dir: Path, period: str | None = None, *,
     sdir = journal_dir / "summaries"
     periods = sorted((p.stem for p in sdir.glob("*.md")), reverse=True) \
         if sdir.is_dir() else []
+    tail = _prose_tail(journal_dir)
     if not periods:
         return ('<h1>Summaries</h1><section class="card"><p class="empty">No weekly or '
                 'monthly summaries yet. Turn one on in Settings → Journal &amp; summaries '
-                '(and synthesize with an LLM key).</p></section>')
+                '(and synthesize with an LLM key).</p></section>' + tail)
     sel = period if period in periods else periods[0]
     nav = " &nbsp;·&nbsp; ".join(
         (f'<strong>{html.escape(p)}</strong>' if p == sel
@@ -526,7 +649,7 @@ def summary_html(journal_dir: Path, period: str | None = None, *,
     body = render_summary_page(_read(sdir / f"{sel}.md"), expand=expand,
                                base=f"/summary/{quote(sel)}")
     return (f'<h1>Summaries</h1><section class="card"><p>Periods: {nav}</p></section>'
-            f"{body}")
+            f"{body}{tail}")
 
 
 _TYPE_CLASS = {
@@ -1978,7 +2101,8 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                                    and capture_is_live(data_dir_path)))
             ask = ask_box_html(token, question=question, answer_html=ans_html)
             body = overview_html(journal_dir, projects_nav, controls_html=controls,
-                                 chart_svg=self._chart_svg(), ask_html=ask)
+                                 chart_svg=self._chart_svg(), ask_html=ask,
+                                 data_dir_path=data_dir_path)
             self._page("Overview", body, active="overview")
 
         def _render_settings(self, *, saved: str = "", added: str = "",

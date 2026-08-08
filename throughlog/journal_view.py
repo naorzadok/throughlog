@@ -1093,3 +1093,175 @@ def render_day_shape(fold, *, row_fn, base_day: str,
                               open_=expand, cls="grp lvl1 mutgrp"))
     parts.append("</section>")
     return "".join(parts)
+
+
+# --------------------------------------------------------------------------- #
+# The board — what `/` shows instead of prose
+#
+# `/` used to be three walls of text (the executive summary, the latest period
+# summary, and the whole daily feed) above a row of cards carrying a truncated
+# paragraph each. Every one of those is a *reading* surface, and they all still
+# exist at /summaries; what the home page is actually opened for is to pick up
+# where you left off. So it is a board now: per project, what is still open, how
+# much time it has had this week, and the buttons to go read the rest.
+# --------------------------------------------------------------------------- #
+# The headings an LLM overview uses for "what is still open". Matched as a
+# substring against a lowercased heading title, so "Ongoing Threads (carried
+# over)" still resolves. The first heading that matches wins, so a document with
+# several of them contributes its threads once rather than merging all of them.
+THREAD_HEADINGS = ("ongoing threads", "open threads", "in flight", "next steps")
+
+# Three fits a card at every width without turning it into a scroll, and a card
+# listing nine threads is a document again — which is the thing being fixed.
+MAX_THREADS = 3
+
+# The sparkline's axis. A week, so "this week" is literally what it shows.
+SPARK_DAYS = 7
+_SPARK_W, _SPARK_H, _SPARK_GAP = 8.0, 26.0, 3.0
+# A day with real but tiny time still gets a visible stub, for the same reason
+# `MIN_BAR_PCT` exists: the days you did *something* are the signal.
+_SPARK_MIN = 2.0
+
+
+def parse_threads(overview_md: str, limit: int = MAX_THREADS) -> list[str]:
+    """The open-thread bullets from an ``overview.md``, as plain text.
+
+    Prose, not markdown: these land in a card as one line each, so emphasis and
+    code ticks are stripped rather than rendered. Returns ``[]`` — never a
+    guess — when the document has no such section, which is the honest state for
+    a project synthesized without an LLM.
+    """
+    out: list[str] = []
+    capturing = False
+    for line in (overview_md or "").splitlines():
+        if line.startswith("#"):
+            if capturing:
+                break
+            title = line.lstrip("#").strip().lower()
+            capturing = any(h in title for h in THREAD_HEADINGS)
+            continue
+        stripped = line.strip()
+        if not capturing or not stripped:
+            continue
+        if stripped[0] in "-*•":
+            text = re.sub(r"[*`]", "", stripped[1:]).strip()
+            if text:
+                out.append(text)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def project_day_seconds(shapes: list) -> dict[str, dict[str, int]]:
+    """``{project_id: {"2026-08-08": active_sec}}`` folded out of saved day shapes.
+
+    ``active_sec`` and not ``duration_sec``: a block's span closes over gaps and
+    blocks may overlap, so the span is the only one of the two that cannot be
+    summed. Blocks with no project (idle, machine runs, private stretches) are
+    not a project's time, so they are skipped rather than bucketed under a blank
+    id — the board would otherwise show a project called "" with the day's away
+    time in it.
+    """
+    out: dict[str, dict[str, int]] = {}
+    for shape in shapes or ():
+        day = str(getattr(shape, "date", "") or "")
+        for b in getattr(shape, "blocks", ()) or ():
+            pid = getattr(b, "project_id", None)
+            secs = int(getattr(b, "active_sec", 0) or 0)
+            if not pid or secs <= 0:
+                continue
+            per = out.setdefault(str(pid), {})
+            per[day] = per.get(day, 0) + secs
+    return out
+
+
+def render_sparkline(values: list[int], labels: list[str] | None = None) -> str:
+    """A fixed-axis bar sparkline as inline SVG — no JS, no image, no dependency.
+
+    Scaled to the largest day *in this series*, so the shape of one project's
+    week is readable even when another project dwarfs it; the hours printed next
+    to it are what makes two cards comparable in absolute terms.
+    """
+    vals = [max(0, int(v or 0)) for v in values]
+    if not vals:
+        return ""
+    peak = max(vals) or 1
+    width = len(vals) * _SPARK_W + (len(vals) - 1) * _SPARK_GAP
+    bars: list[str] = []
+    for i, v in enumerate(vals):
+        h = 0.0 if v <= 0 else max(_SPARK_MIN, _SPARK_H * v / peak)
+        x = i * (_SPARK_W + _SPARK_GAP)
+        tip = ""
+        if labels and i < len(labels):
+            tip = (f"<title>{html.escape(labels[i])}: "
+                   f"{html.escape(fmt_dur(v))}</title>")
+        bars.append(f'<rect class="sb{"" if v > 0 else " z"}" x="{x:.1f}" '
+                    f'y="{_SPARK_H - h:.1f}" width="{_SPARK_W:.1f}" '
+                    f'height="{h:.1f}" rx="1.5">{tip}</rect>')
+    return (f'<svg class="spark" viewBox="0 0 {width:.1f} {_SPARK_H:.1f}" '
+            f'width="{width:.0f}" height="{_SPARK_H:.0f}" role="img" '
+            f'aria-label="time per day over the last {len(vals)} days">'
+            f'{"".join(bars)}</svg>')
+
+
+@dataclass(frozen=True)
+class BoardCard:
+    """One project as the board shows it: state, not content."""
+    pid: str
+    name: str
+    threads: tuple[str, ...] = ()
+    week: tuple[int, ...] = ()          # active seconds per day, oldest first
+    day_labels: tuple[str, ...] = ()
+    has_entries: bool = False
+    has_archive: bool = False
+
+    @property
+    def week_sec(self) -> int:
+        return sum(self.week)
+
+
+def render_board(cards: list[BoardCard], *, measured: bool = True) -> str:
+    """The project board. Every card is time, then threads, then buttons.
+
+    ``measured`` is False when no day shape exists to read — the time line then
+    says so instead of drawing a flat week, because an unmeasured week and a
+    week genuinely spent elsewhere look identical and only one of them means the
+    tool has nothing to show yet.
+    """
+    if not cards:
+        return ('<section class="card"><p class="empty">No projects yet. Run '
+                '<code>python -m throughlog.cli init</code>, or add one in '
+                'Settings.</p></section>')
+    out: list[str] = ['<div class="board">']
+    for c in cards:
+        pid_q = html.escape(c.pid, quote=True)
+        if not measured:
+            time_html = '<p class="mut small">No day shape written yet.</p>'
+        elif c.week_sec:
+            time_html = ('<div class="ptime">'
+                         f"<b>{html.escape(fmt_dur(c.week_sec))}</b>"
+                         '<span class="mut small">this week</span>'
+                         f"{render_sparkline(list(c.week), list(c.day_labels))}"
+                         "</div>")
+        else:
+            time_html = '<p class="mut small">No time this week.</p>'
+        if c.threads:
+            items = "".join(f"<li>{html.escape(t)}</li>" for t in c.threads)
+            threads_html = f'<ul class="threads">{items}</ul>'
+        else:
+            threads_html = '<p class="mut small">No open threads recorded.</p>'
+        btns = [f'<a class="btn" href="/project/{pid_q}">Overview</a>']
+        if c.has_entries:
+            btns.append(f'<a class="btn" href="/entries/{pid_q}">Entries</a>')
+        if c.has_archive:
+            btns.append(f'<a class="btn" href="/archive/{pid_q}">Archive</a>')
+        out.append(
+            '<section class="card pboard">'
+            f'<h3><a href="/project/{pid_q}">{html.escape(c.name)}</a></h3>'
+            f"{time_html}"
+            '<div class="tlabel mut small">Open threads</div>'
+            f"{threads_html}"
+            f'<div class="btns">{"".join(btns)}</div>'
+            "</section>")
+    out.append("</div>")
+    return "".join(out)

@@ -233,6 +233,82 @@ class PurgedDayStillDraws(unittest.TestCase):
             self.assertIn("No captured events", out)
 
 
+class BoardDriver(unittest.TestCase):
+    """`/` reads the saved shapes first and folds a raw day only to cover the gap."""
+
+    def _shape(self, journal, day, pid, secs):
+        sdir = journal / "shapes"
+        sdir.mkdir(parents=True, exist_ok=True)
+        blk = blocks.Block(start=f"{day}T09:00:00+00:00", end=f"{day}T10:00:00+00:00",
+                           duration_sec=secs, active_sec=secs, kind="work",
+                           project_id=pid, events=3)
+        (sdir / f"{day}.json").write_text(
+            json.dumps(blocks.DayShape(date=day, blocks=(blk,)).to_dict()),
+            encoding="utf-8")
+
+    def test_the_axis_is_seven_calendar_days_ending_today(self):
+        # Calendar days, not "days that have a file": that is what makes a gap in
+        # the sparkline mean nothing happened rather than nothing was written.
+        got = server.recent_day_labels("2026-08-09")
+        self.assertEqual(len(got), 7)
+        self.assertEqual(got[0], "2026-08-03")
+        self.assertEqual(got[-1], "2026-08-09")
+
+    def test_a_junk_date_falls_back_to_now_rather_than_raising(self):
+        self.assertEqual(len(server.recent_day_labels("not a date")), 7)
+
+    def test_a_saved_shape_is_used_without_touching_the_raw_day(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = Path(t) / "journal"
+            self._shape(j, "2026-08-08", "logger", 1800)
+            got = server.week_shapes(Path(t) / "nodata", j, ["2026-08-08"], [])
+            self.assertEqual(len(got), 1)
+            self.assertEqual(got[0].blocks[0].project_id, "logger")
+
+    def test_a_day_with_no_shape_yet_is_folded_from_the_raw_store(self):
+        # The read-through that covers the days between the last synthesis and
+        # now; it shrinks to nothing as the nightly run writes them.
+        with tempfile.TemporaryDirectory() as t:
+            d = TimelineDayPage()._store(Path(t) / "data", "20260809")
+            got = server.week_shapes(d, Path(t) / "journal", ["2026-08-09"], [])
+            self.assertEqual(len(got), 1)
+            self.assertTrue(got[0].blocks)
+
+    def test_a_day_with_neither_contributes_nothing(self):
+        with tempfile.TemporaryDirectory() as t:
+            self.assertEqual(
+                server.week_shapes(Path(t) / "d", Path(t) / "j", ["2026-01-01"], []), [])
+
+    def test_the_card_totals_the_week_and_names_the_project(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = Path(t) / "journal"
+            (j / "project_logger").mkdir(parents=True)
+            (j / "project_logger" / "overview.md").write_text(
+                "## Ongoing Threads\n- finish the board\n", encoding="utf-8")
+            self._shape(j, "2026-08-08", "logger", 1800)
+            self._shape(j, "2026-08-09", "logger", 1800)
+            h = server.board_html(j, [("logger", "ThroughLog")],
+                                  data_dir_path=Path(t) / "nodata",
+                                  today="2026-08-09")
+            self.assertIn("ThroughLog", h)
+            self.assertIn("1h", h)                 # 1800 + 1800
+            self.assertIn("finish the board", h)
+
+    def test_a_week_with_no_shape_anywhere_says_so(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = Path(t) / "journal"
+            (j / "project_logger").mkdir(parents=True)
+            h = server.board_html(j, [("logger", "ThroughLog")],
+                                  data_dir_path=Path(t) / "nodata",
+                                  today="2026-08-09")
+            self.assertIn("No day shape written yet", h)
+
+    def test_no_projects_is_the_first_run_message_not_an_empty_board(self):
+        with tempfile.TemporaryDirectory() as t:
+            self.assertIn("synthesize --replay",
+                          server.board_html(Path(t), [], today="2026-08-09"))
+
+
 class StatusBadge(unittest.TestCase):
     def _now(self):
         return datetime(2026, 6, 24, 12, 0, 0, tzinfo=timezone.utc)
@@ -314,12 +390,21 @@ class HttpSmoke(unittest.TestCase):
         conn.close()
         return resp.status, body
 
-    def test_overview_lists_project_and_exec_summary(self):
+    def test_the_home_page_is_a_board_of_projects(self):
         status, body = self._get("/")
         self.assertEqual(status, 200)
         self.assertIn("Demo Project", body)
-        self.assertIn("Shipped the dashboard.", body)
         self.assertIn('href="/project/demo"', body)
+
+    def test_the_home_page_links_to_the_prose_instead_of_printing_it(self):
+        # `/` is a launchpad; the executive summary and the daily feed are the
+        # things you read deliberately, and they moved to /summaries whole.
+        _, home = self._get("/")
+        self.assertNotIn("Shipped the dashboard.", home)
+        self.assertIn('href="/summaries"', home)
+        _, sums = self._get("/summaries")
+        self.assertIn("Shipped the dashboard.", sums)
+        self.assertIn("built the UI", sums)
 
     def test_project_page_renders_overview_and_escapes(self):
         status, body = self._get("/project/demo")
@@ -827,10 +912,10 @@ class PostRoutes(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("2026-W26", body)                  # crafted period -> newest valid file
 
-    def test_overview_shows_latest_summary(self):
-        status, body = self._req("GET", "/")
-        self.assertIn("Latest summary", body)
-        self.assertIn("Shipped a lot this week", body)
+    def test_the_latest_summary_is_a_link_from_home_not_a_wall_on_it(self):
+        _, body = self._req("GET", "/")
+        self.assertNotIn("Shipped a lot this week", body)
+        self.assertIn("Weekly &amp; monthly summaries", body)
 
     def test_add_project_enrich_gated_on_toggle_and_key(self):
         import unittest.mock as mock
