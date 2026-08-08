@@ -1,0 +1,27 @@
+{
+  "name": "p1_denylist_anonymous_block",
+  "description": "P1 — a session on a denylisted app (an online-banking tab under an ordinary browser process) is ANONYMIZED, not dropped: the duration survives so the day still adds up, but the title, process, active file and satellites are gone. The coding session that follows is untouched except for the one WhatsApp satellite glimpsed in its background — a denied window seen behind real work costs that satellite, never the session.",
+  "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
+  "app_policy": {"enabled": true},
+  "focus": {
+    "anchor_timeout_sec": 60,
+    "idle_threshold_sec": 600,
+    "ticks": [
+      {"ts": "2026-06-21T09:00:00+03:00", "window": {"title": "Online Banking - Accounts overview - Google Chrome", "process": "chrome.exe"}, "keys": 40},
+      {"ts": "2026-06-21T09:05:00+03:00", "window": {"title": "Online Banking - Transfer to savings - Google Chrome", "process": "chrome.exe"}, "keys": 60},
+      {"ts": "2026-06-21T09:10:00+03:00", "window": {"title": "Online Banking - Accounts overview - Google Chrome", "process": "chrome.exe"}, "keys": 80},
+      {"ts": "2026-06-21T09:11:00+03:00", "window": {"title": "bus.py - throughlog - Visual Studio Code", "process": "Code.exe"}, "keys": 300},
+      {"ts": "2026-06-21T09:20:00+03:00", "window": {"title": "bus.py - throughlog - Visual Studio Code", "process": "Code.exe"}, "keys": 400},
+      {"ts": "2026-06-21T09:22:00+03:00", "window": {"title": "WhatsApp", "process": "WhatsApp.exe"}, "keys": 5},
+      {"ts": "2026-06-21T09:25:00+03:00", "window": {"title": "bus.py - throughlog - Visual Studio Code", "process": "Code.exe"}, "keys": 500},
+      {"ts": "2026-06-21T09:40:00+03:00", "window": {"title": "bus.py - throughlog - Visual Studio Code", "process": "Code.exe"}, "keys": 900}
+    ]
+  },
+  "expect": {
+    "written": 2,
+    "event_types": {"FOCUS_SESSION": 2},
+    "persisted_present": ["\"private\": true", "duration_sec", "bus.py"],
+    "persisted_absent": ["Online Banking", "Transfer to savings", "WhatsApp"],
+    "redactions_any": ["app_denied", "app_denied_satellite"]
+  }
+}

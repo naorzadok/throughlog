@@ -1,9 +1,12 @@
 """The privacy gate — the mandatory chokepoint before persistence/egress.
 
-gate(event, allowlist, policy=DEFAULT_POLICY) -> NormalizedEvent (stamped) | Dropped
+gate(event, allowlist, policy=DEFAULT_POLICY, app_policy=DEFAULT_APP_POLICY)
+    -> NormalizedEvent (stamped) | Dropped
 
 Deterministic. Runs:
   1. allowlist check on path-bearing event types,
+  1b. (opt-in, default OFF) sensitive-app denylist — a denied focus/deep-work
+      session is anonymized to a duration-only time block rather than dropped,
   2. clipboard typing (never store raw; drop credential-shaped) + optional preview,
   3a. (opt-in, default OFF) diff/body/diffstat capture — per-file scrub for
       FILE_CHANGE/GIT_COMMIT only; the scrubbed diff is parked on the transient
@@ -12,9 +15,9 @@ Deterministic. Runs:
   4. recursive redaction of every remaining string value (secrets + home paths),
   5. privacy audit stamp.
 
-With the DEFAULT (capture-off) policy, step 3a is a no-op and behavior is
-byte-identical to before this feature existed: any ``diff``/``body`` field is
-stripped exactly as before.
+With the DEFAULT (capture-off) policies, steps 1b and 3a are no-ops and behavior is
+byte-identical to before those features existed: any ``diff``/``body`` field is
+stripped exactly as before, and no title is anonymized.
 """
 
 from __future__ import annotations
@@ -22,16 +25,24 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from throughlog.schema import NormalizedEvent, Privacy, now_iso, CLIPBOARD, FILE_CHANGE, GIT_COMMIT
+from throughlog.schema import (NormalizedEvent, Privacy, now_iso, CLIPBOARD, DEEP_WORK,
+                               FILE_CHANGE, FOCUS_SESSION, GIT_COMMIT)
 from throughlog.privacy.allowlist import Allowlist
 from throughlog.privacy import redactors
+from throughlog.privacy import app_policy as ap
 from throughlog.privacy import diff_policy as dp
+from throughlog.privacy.app_policy import AppPolicy, DEFAULT_APP_POLICY
 from throughlog.privacy.diff_policy import DiffPolicy, DEFAULT_POLICY
 
 GATE_VERSION = "1"
 
 # Event types whose primary path MUST be inside the allowlist to be persisted.
 _PATH_GATED: dict[str, str] = {FILE_CHANGE: "path", GIT_COMMIT: "repo"}
+
+# Event types carrying a window title/process, i.e. the ones the app denylist can
+# reduce to an anonymous time block. LONG_RUN is deliberately absent: it is an
+# unattended background process, not something a person is looking at.
+_ANONYMIZABLE_TYPES = frozenset({FOCUS_SESSION, DEEP_WORK})
 
 # Only first-party local file/commit events may ever retain a diff/body. An
 # AGENT_REPORT is the spoof surface and must NEVER get the retention upgrade
@@ -92,7 +103,8 @@ def _capture_diff(event: NormalizedEvent, policy: DiffPolicy,
 
 
 def gate(event: NormalizedEvent, allowlist: Allowlist,
-         policy: DiffPolicy = DEFAULT_POLICY) -> NormalizedEvent | Dropped:
+         policy: DiffPolicy = DEFAULT_POLICY,
+         app_policy: AppPolicy = DEFAULT_APP_POLICY) -> NormalizedEvent | Dropped:
     redactions: set[str] = set()
 
     # 1. Allowlist — path-gated event types must resolve to an allowed path.
@@ -103,6 +115,22 @@ def gate(event: NormalizedEvent, allowlist: Allowlist,
             return Dropped("missing_path", event)
         if not allowlist.allows(str(path)):
             return Dropped("not_in_allowlist", event)
+
+    # 1b. Sensitive-app denylist. A denied session is anonymized, never dropped, so
+    #     the day still adds up to its real hours and a private stretch reads as
+    #     "deliberately not recorded" rather than an unexplained gap. A denied window
+    #     seen only in the *background* costs that one satellite, not the session.
+    if app_policy.enabled and event.type in _ANONYMIZABLE_TYPES:
+        if ap.is_denied(str(event.payload.get("anchor", "")),
+                        str(event.payload.get("process", "")), app_policy):
+            event.payload = ap.anonymize_focus(event.payload)
+            redactions.add(ap.APP_DENIED)
+        else:
+            kept, removed = ap.filter_satellites(event.payload.get("satellites"),
+                                                 app_policy)
+            if removed:
+                event.payload["satellites"] = kept
+                redactions.add(ap.SATELLITE_DENIED)
 
     # 2. Clipboard — replace raw content with a typed summary; drop credentials.
     if event.type == CLIPBOARD:

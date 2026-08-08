@@ -17,9 +17,11 @@ from typing import Callable, TextIO
 from throughlog.schema import NormalizedEvent
 from throughlog.privacy.allowlist import Allowlist
 from throughlog.privacy.gate import gate as default_gate, Dropped
+from throughlog.privacy.app_policy import AppPolicy, DEFAULT_APP_POLICY
 from throughlog.privacy.diff_policy import DiffPolicy, DEFAULT_POLICY
 
-GateFn = Callable[[NormalizedEvent, Allowlist, DiffPolicy], "NormalizedEvent | Dropped"]
+GateFn = Callable[[NormalizedEvent, Allowlist, DiffPolicy, AppPolicy],
+                  "NormalizedEvent | Dropped"]
 
 
 def _date_key(ts_wall: str) -> str:
@@ -35,12 +37,14 @@ class EventBus:
     def __init__(self, out_dir: str | Path, allowlist: Allowlist,
                  gate_fn: GateFn = default_gate, *,
                  diff_policy: DiffPolicy = DEFAULT_POLICY,
+                 app_policy: AppPolicy = DEFAULT_APP_POLICY,
                  diffs_dir: str | Path | None = None):
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.allowlist = allowlist
         self.gate_fn = gate_fn
         self.diff_policy = diff_policy
+        self.app_policy = app_policy
         # Sidecar location is explicit (never derived inside callers' temp dirs) so
         # the simulator can sandbox it; defaults to a `diffs/` sibling of events/.
         self._diffs_dir = Path(diffs_dir) if diffs_dir is not None else self.out_dir.parent / "diffs"
@@ -52,7 +56,7 @@ class EventBus:
 
     def emit(self, event: NormalizedEvent) -> bool:
         """Gate, then persist. Returns True if persisted, False if dropped."""
-        result = self.gate_fn(event, self.allowlist, self.diff_policy)
+        result = self.gate_fn(event, self.allowlist, self.diff_policy, self.app_policy)
         if isinstance(result, Dropped):
             self.dropped[result.reason] += 1
             return False

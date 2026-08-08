@@ -180,6 +180,12 @@ def summarize_event(ev: NormalizedEvent) -> str:
         mode = p.get("mode", "")
         head = f"[{tm}] {t} {dur}s" + (f" ({mode})" if mode else "")
         parts = [head]
+        # A denylisted app is anonymized, not dropped (privacy/app_policy.py), so the
+        # day still reconstructs to its real hours. Say so explicitly — an unexplained
+        # block is exactly the thing a reader wastes time re-investigating.
+        if p.get("private"):
+            parts.append("  private: app on the denylist — duration only")
+            return "\n".join(parts)
         anchor = p.get("anchor") or p.get("process") or ""
         if anchor:
             proc = p.get("process", "")

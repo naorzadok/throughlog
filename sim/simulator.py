@@ -171,6 +171,7 @@ def _run_clipboard(spec: dict, bus: EventBus) -> None:
 
 def run_scenario(scn: dict) -> tuple[bool, list[str]]:
     """Run one scenario dict. Returns (passed, failure_messages)."""
+    from throughlog.privacy.app_policy import AppPolicy, DEFAULT_APP_POLICY, resolve_denylist
     from throughlog.privacy.diff_policy import DiffPolicy
 
     msgs: list[str] = []
@@ -181,8 +182,19 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
         # system-temp root) so sidecars are isolated, cleaned, and visible to the
         # sidecar leak-scan below.
         diff_policy = DiffPolicy(**scn.get("diff_policy", {}))
+        # Resolved the same way `config.app_policy_from` does, so a scenario that only
+        # says `{"enabled": true}` exercises the *shipped* denylist rather than a
+        # hand-written copy of it — the list itself is what needs proving.
+        ap_spec = scn.get("app_policy")
+        if ap_spec is None:
+            app_policy = DEFAULT_APP_POLICY
+        else:
+            procs, titles = resolve_denylist(ap_spec.get("denylist", []))
+            app_policy = AppPolicy(enabled=bool(ap_spec.get("enabled", True)),
+                                   processes=procs, titles=titles)
         diffs_dir = out / "diffs"
-        bus = EventBus(out, allow, diff_policy=diff_policy, diffs_dir=diffs_dir)
+        bus = EventBus(out, allow, diff_policy=diff_policy, app_policy=app_policy,
+                       diffs_dir=diffs_dir)
         for raw in scn.get("events", []):
             rec = dict(raw)
             rec.setdefault("schema_version", 2)

@@ -369,7 +369,7 @@ def _reload_registry(sup: Supervisor, bus: EventBus, *, exclude_dirs: list[Path]
     """Re-read config + projects, swap the live allowlist/diff-policy, and cycle the
     filesystem watcher onto the new roots. Returns the new roots.
 
-    `EventBus.allowlist` and `.diff_policy` are read fresh on every ``emit``, so a
+    `EventBus.allowlist`, `.diff_policy` and `.app_policy` are read fresh on every ``emit``, so a
     single attribute rebind is enough to move the boundary — and rebinding beats
     mutating because ``Allowlist`` normalizes its roots in ``__init__``, keeping the
     invariant "the allowlist is exactly what projects.json says" literally true."""
@@ -380,6 +380,7 @@ def _reload_registry(sup: Supervisor, bus: EventBus, *, exclude_dirs: list[Path]
     policy = cfgmod.diff_policy_from(cfg, projects)
     bus.allowlist = Allowlist(roots)
     bus.diff_policy = policy
+    bus.app_policy = cfgmod.app_policy_from(cfg)
 
     sup.cycle_source("fs_git", fs_git_spec(
         [str(r) for r in roots], exclude_dirs=list(exclude_dirs), diff_policy=policy))
@@ -418,7 +419,8 @@ def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
     ddir = cfgmod.data_dir(cfg)
     journal_dir = cfgmod.BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
     diff_policy = cfgmod.diff_policy_from(cfg, projects)
-    bus = EventBus(ddir / "events", allow, diff_policy=diff_policy, diffs_dir=ddir / "diffs")
+    bus = EventBus(ddir / "events", allow, diff_policy=diff_policy,
+                   app_policy=cfgmod.app_policy_from(cfg), diffs_dir=ddir / "diffs")
 
     agent_drop = ddir / "agent_drop"
     agent_archive = agent_drop / "_processed"

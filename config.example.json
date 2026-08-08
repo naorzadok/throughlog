@@ -24,7 +24,9 @@
     "diff_max_bytes": 65536,
     "ignore_globs": [],
     "clipboard_preview": false,
-    "clipboard_preview_chars": 256
+    "clipboard_preview_chars": 256,
+    "deny_sensitive_apps": true,
+    "app_denylist": []
   },
   "synthesis": {
     "write_entries": true,
