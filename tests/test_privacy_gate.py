@@ -58,6 +58,55 @@ class SecretRedaction(unittest.TestCase):
         self.assertIn("aws_access_key", egress.assert_clean("key AKIA1234567890ABCDEF"))
 
 
+class ScrubbingTwiceReportsOnce(unittest.TestCase):
+    """Re-scanning already-scrubbed text must report clean.
+
+    `gate.py --audit` re-scrubs a store that the gate already scrubbed, and treats
+    any finding as a gate bug. So a scrubber that re-detects its own placeholder
+    doesn't produce a harmless duplicate — it produces a false accusation on the one
+    command whose whole value is being believed.
+    """
+
+    def test_a_placeholder_is_not_a_finding(self):
+        clean, _ = redactors.redact_secrets("token = hunter2SuperSecret")
+        again, found = redactors.redact_secrets(clean)
+        self.assertEqual(again, clean)        # text was always idempotent
+        self.assertEqual(found, [])           # the report now is too
+
+    def test_every_placeholder_name_survives_a_re_scan(self):
+        # Locks in the property for names that don't trip the pattern today either
+        # (the entropy backstop needs a digit, and no placeholder name has one) so a
+        # future secret type named `oauth2_token` can't quietly reintroduce this.
+        for name, _pat in redactors._SECRET_PATTERNS:
+            with self.subTest(name=name):
+                text = f"token = [REDACTED:{name}]"
+                self.assertEqual(redactors.redact_secrets(text), (text, []))
+
+    def test_a_real_secret_beside_a_placeholder_is_still_caught(self):
+        out, found = redactors.redact_secrets(
+            "token = [REDACTED:kv_secret]\npassword = hunter2SuperSecret")
+        self.assertIn("kv_secret", found)
+        self.assertNotIn("hunter2SuperSecret", out)
+
+    def test_a_value_merely_containing_a_placeholder_is_not_exempt(self):
+        out, found = redactors.redact_secrets("token = [REDACTED:kv_secret]andmore")
+        self.assertIn("kv_secret", found)
+        self.assertNotIn("andmore", out)
+
+    def test_a_key_at_end_of_line_does_not_claim_the_next_lines_marker(self):
+        # `\s*` spans the newline, so in a patch `token:` above a removed line used
+        # to capture the bare `-` — a finding, and a mangled diff line.
+        text = "   token:\n-    value = 1\n"
+        self.assertEqual(redactors.redact_secrets(text), (text, []))
+
+    def test_but_a_value_on_the_next_line_is_still_caught(self):
+        # The reason the fix rejects the *value* instead of narrowing `\s*`: this
+        # YAML shape is exactly what spanning the newline exists to catch.
+        out, found = redactors.redact_secrets("password:\n  hunter2SuperSecret\n")
+        self.assertIn("kv_secret", found)
+        self.assertNotIn("hunter2SuperSecret", out)
+
+
 class ClipboardTyping(unittest.TestCase):
     def test_url_typed_not_raw(self):
         e = make_event(CLIPBOARD, kind="intent", adapter="intent_bridge",
