@@ -239,27 +239,11 @@ class FileEntry:
     transient: bool  # editor/build churn rather than work
 
 
-# Atomic-save and build churn. These are real entries in the corpus — a single
-# archive holds 370 `.tmp` hits and numeric extensions like `.24836` — and mixing
-# them into the file count is what makes a day claim 253 files when it touched 40.
-# They are bucketed, never dropped: they are evidence of *something*, and this
-# module does not get to decide what the user is allowed to look at.
-_TRANSIENT_PATTERNS = (
-    re.compile(r"\.tmp\.\d+\.[0-9a-f]+$", re.I),   # foo.py.tmp.19992.27f0a4208a9d
-    re.compile(r"\.\d+$"),                          # foo.py.24836
-    re.compile(r"\.(tmp|temp|pyc|pyo|swp|swo|swx|orig|rej|bak|orig|"
-               r"crdownload|part|partial|lock)$", re.I),
-    re.compile(r"^~\$"),                            # ~$report.docx (Office lock)
-    re.compile(r"^\.#"),                            # .#file (Emacs lock)
-    re.compile(r"^(\.DS_Store|Thumbs\.db|desktop\.ini)$", re.I),
-)
-
-# The *folder* half of the same question lives in `throughlog/generated.py`,
-# which capture also consults — one list, so a file cannot be build output on
-# the archive page and real work on the timeline. What stays here is the half
-# that is purely a *name* shape: an atomic-save scratch file is invisible to
-# `.gitignore` and to any folder rule, because it exists for milliseconds under
-# a name nobody chose.
+# Both halves of the question — the build tree and the atomic-save scratch — live
+# in `throughlog/generated.py`, which capture also consults. One list, so a file
+# cannot be build output on the archive page and real work on the timeline.
+# Bucketed here, never dropped: they are evidence of *something*, and this module
+# does not get to decide what the user is allowed to look at.
 
 # Additive, never authoritative and never a filter: an unknown extension renders
 # bare. This only ever changes a label.
@@ -295,7 +279,7 @@ def _split_ext(base: str) -> str:
 
 
 def is_transient(name: str, folder: str = "") -> bool:
-    if any(p.search(name) for p in _TRANSIENT_PATTERNS):
+    if generated.is_transient_name(name):
         return True
     return generated.is_generated_path(f"{folder}/{name}" if folder else name)
 

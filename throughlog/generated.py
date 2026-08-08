@@ -37,6 +37,8 @@ as noisy as it is today, which is a known state and not a regression.
 
 from __future__ import annotations
 
+import re
+
 # The payload key capture stamps and the renderer reads. Deliberately a plain
 # key rather than a `_`-prefixed transient: unlike `_first_party`, this one is a
 # derived fact about the file that we *want* persisted and re-read months later.
@@ -101,6 +103,49 @@ def is_generated_event(payload: dict | None) -> bool:
     if p.get(PAYLOAD_KEY) is True:
         return True
     return is_generated_path(str(p.get("path") or ""))
+
+
+# --------------------------------------------------------------------------- #
+# The other half: a file the machine wrote under a name nobody chose
+# --------------------------------------------------------------------------- #
+# Atomic-save scratch and editor locks. These are invisible to `.gitignore` and
+# to any folder rule — `client.py.tmp.19992.27f0a4208a9d` exists for milliseconds
+# in the same directory as the file it is saving — so the *name* is the only thing
+# that can identify them. Capture drops them on sight (`sources/fs_git.py`); this
+# is what the read side needs, because 370 of them are already on disk in a single
+# archive and a day that touched forty files claimed 253.
+#
+# It lives here rather than in the renderer for the reason the whole module exists:
+# the timeline, the archive page and the day-shape all have to reach the same
+# verdict about the same file, and a second copy of the list is how they stop.
+TRANSIENT_PATTERNS = (
+    re.compile(r"\.tmp\.\d+\.[0-9a-f]+$", re.I),   # foo.py.tmp.19992.27f0a4208a9d
+    re.compile(r"\.\d+$"),                          # foo.py.24836
+    re.compile(r"\.(tmp|temp|pyc|pyo|swp|swo|swx|orig|rej|bak|"
+               r"crdownload|part|partial|lock)$", re.I),
+    re.compile(r"^~\$"),                            # ~$report.docx (Office lock)
+    re.compile(r"^\.#"),                            # .#file (Emacs lock)
+    re.compile(r"^(\.DS_Store|Thumbs\.db|desktop\.ini)$", re.I),
+)
+
+
+def is_transient_name(name: str) -> bool:
+    """Whether a *basename* is save/lock scratch rather than a file someone named."""
+    base = str(name or "").replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    if not base:
+        return False
+    return any(p.search(base) for p in TRANSIENT_PATTERNS)
+
+
+def is_noise_event(payload: dict | None) -> bool:
+    """Whether a persisted ``FILE_CHANGE`` payload should count toward the day.
+
+    The union of the two halves — the build tree and the save scratch — because
+    every caller that asks "how many files did I touch" wants both excluded, and
+    asking that question in two places is how they come to disagree.
+    """
+    p = payload or {}
+    return is_generated_event(p) or is_transient_name(str(p.get("path") or ""))
 
 
 class GitIgnoreOracle:
