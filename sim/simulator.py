@@ -106,7 +106,19 @@ def _run_filesystem(spec: dict, bus: EventBus) -> None:
     if "existing_paths" in spec:
         existing = set(spec["existing_paths"])
         exists_fn = lambda p: p in existing            # noqa: E731
-    churn = FileChurnFilter(actor_config=actor_cfg, exists_fn=exists_fn, **cfg)
+    # Declarative stand-in for `git check-ignore`, in the same spirit: the scenario
+    # states what the repo's .gitignore would say, so the real oracle's *caching and
+    # directory-first* logic runs without a git binary or a repo on disk. Absent ->
+    # None, i.e. nothing is ever marked and the payload is what it always was.
+    generated_fn = None
+    if "gitignored_paths" in spec:
+        ignored = set(spec["gitignored_paths"])
+        from throughlog.generated import GitIgnoreOracle
+        generated_fn = GitIgnoreOracle(
+            repo_fn=lambda p: spec.get("repo") or None,
+            check=lambda repo, path: path.replace("\\", "/") in ignored)
+    churn = FileChurnFilter(actor_config=actor_cfg, exists_fn=exists_fn,
+                            generated_fn=generated_fn, **cfg)
     for ev in spec.get("events", []):
         if ev.get("kind") == "git_commit":
             commit = make_git_commit(

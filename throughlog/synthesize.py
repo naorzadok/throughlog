@@ -28,7 +28,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from throughlog import activity, sysproc
+from throughlog import activity, generated, sysproc
 from throughlog.schema import (
     NormalizedEvent,
     FOCUS_SESSION, DEEP_WORK, LONG_RUN, FILE_CHANGE, GIT_COMMIT,
@@ -324,6 +324,12 @@ def summarize_event(ev: NormalizedEvent) -> str:
     diff_mark = f" ({digest})" if digest else (" (+diff)" if p.get("diff_ref") else "")
 
     if t == FILE_CHANGE:
+        # Gradle wrote 27,922 of this store's 34,588 file events. Spending the
+        # prompt on them crowds out the forty files the day was actually about,
+        # and the model has no way to tell that `app/build/intermediates/...` is
+        # not something a person chose to open (throughlog/generated.py).
+        if generated.is_generated_event(p):
+            return ""
         return f"[{tm}] file {p.get('action', 'changed')}: {p.get('path', '')}{diff_mark}"
 
     if t == GIT_COMMIT:
@@ -361,6 +367,12 @@ def summarize_event(ev: NormalizedEvent) -> str:
 # --------------------------------------------------------------------------- #
 # Deterministic archive section (NO LLM)
 # --------------------------------------------------------------------------- #
+# How many leading folder segments the "Generated files" rollup keeps. Three is
+# where `app/build/tmp` and `graphify-out/cache/ast` both land — deep enough to
+# name the tool that wrote them, shallow enough not to reproduce the build tree.
+_GEN_ROLLUP_DEPTH = 3
+
+
 def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
                           rel_to: Sequence[str] | None = None) -> str:
     """The permanent, append-only record for one date — derived purely from event
@@ -453,10 +465,33 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
     # With no ``rel_to`` the display path *is* the basename, so this is the old
     # behaviour exactly.
     files: list[str] = []
+    gen_folders: dict[str, int] = {}
+    seen_gen: set[str] = set()
     for e in events:
         if e.type == FILE_CHANGE:
-            name = _rel_display((e.payload or {}).get("path", ""), rel_to or ())
-            if name and name not in files:
+            p = e.payload or {}
+            name = _rel_display(p.get("path", ""), rel_to or ())
+            if not name:
+                continue
+            if generated.is_generated_event(p):
+                if name not in seen_gen:
+                    seen_gen.add(name)
+                    # Keyed off the *display* path, so with no ``rel_to`` there is
+                    # no folder to report and the rollup says only how many. That
+                    # is the right way round: this section must never be the one
+                    # place a path leaks into an archive that asked for basenames.
+                    #
+                    # Cut to the top of the subtree, because a build tree is deep
+                    # and self-similar: the real store's worst day spreads 5,399
+                    # files over `app/build/tmp/kotlin-classes/{debug,release}/com/
+                    # nofrictionlabs/foldio/ui/...`, and twenty lines of that says
+                    # less than two lines of "app/build/tmp — 2,318 files". The
+                    # count is of the whole subtree, which is why no ellipsis is
+                    # appended: the folder named is a real folder.
+                    parts = name.replace("\\", "/").split("/")[:-1]
+                    folder = "/".join(parts[:_GEN_ROLLUP_DEPTH])
+                    gen_folders[folder] = gen_folders.get(folder, 0) + 1
+            elif name not in files:
                 files.append(name)
     for e in commits + agents:
         for f in (e.payload or {}).get("files", []) or []:
@@ -477,6 +512,28 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
         for n in files:
             frag = digests.get(_basename(n), "")
             lines.append(f"- {n} ({frag})" if frag else f"- {n}")
+        lines.append("")
+
+    # Rolled up by folder, not listed. Every other section here names each thing
+    # it records, and this is the one place that would be wrong: a single day of
+    # Android work contributes ~2,000 build artifacts, and 2,000 lines nobody will
+    # read is how a permanent record stops being readable. The folder and the count
+    # are the whole content — "Gradle rebuilt app/build 1,842 times" is the fact,
+    # and the individual paths live in data/events/ for as long as retention keeps
+    # them, which is exactly the tier that is allowed to age out.
+    if gen_folders:
+        total = sum(gen_folders.values())
+        lines.append(f"### Generated files: {total}")
+        lines.append("Written by a build or tool, not counted as work.")
+        known = sorted(({k: v for k, v in gen_folders.items() if k}).items(),
+                       key=lambda kv: (-kv[1], kv[0]))
+        for folder, n in known[:20]:
+            lines.append(f"- {folder} — {n} file{'s' if n != 1 else ''}")
+        if len(known) > 20:
+            # Said out loud rather than quietly truncated: the heading total
+            # already counts these files, so a list that just stops would be a
+            # list that disagrees with the number above it.
+            lines.append(f"- …and {len(known) - 20} more folders")
         lines.append("")
 
     # What was run. Grouped by tool rather than listed one command per line: forty

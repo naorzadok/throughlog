@@ -1,0 +1,185 @@
+"""Files the machine wrote, told apart from files you wrote.
+
+A day of Android work in the real store files 34,588 FILE_CHANGE events, and
+27,922 of them are Gradle build output under ``app/build/intermediates`` — a
+tree the user has never opened and would not recognize. The archive counted
+them, the "Files changed" list was made of them, and a day that touched forty
+real files claimed two thousand.
+
+There is already a perfect, per-project, user-authored description of exactly
+which files are generated: the repo's own ``.gitignore``. Measured on that
+store it catches 80.7% of file events on its own. A hand-written folder list
+adds 1.2% on top, and all of it is one entry (``.git-rewrite``); every other
+candidate segment measured *zero*, because git already knew. So git is the
+rule and the folder list is the fallback for the case git cannot serve — a
+project that is not a repo at all, where the list is the only thing standing
+between the journal and a ``node_modules`` flood.
+
+This is a leaf module for the reason :mod:`throughlog.gitlog` is one: capture
+marks these as they arrive and the renderer has to reach the same verdict about
+the 34,588 already on disk, and if the two lists ever drift the same file is
+work on one page and noise on the next.
+
+**Marked, never dropped.** A generated file is a real fact about the day — the
+build ran, and that is sometimes the thing you are looking for. What it loses
+is its claim on the file count, its place in the LLM prompt, and its share of
+the page. That is the opposite of the transient-write filter in
+``sources/fs_git.py``, which drops atomic-save scratch on sight: a
+``client.py.tmp.19992.27f0a4208`` is an artifact of *how* a save works and
+records nothing, whereas ``app/build/outputs/apk/debug/app-debug.apk`` records
+that you built the app.
+
+**Failure means "not generated".** A missing git, a repo that has moved, a
+subprocess that times out — each costs a mark and none invents one. Marking too
+much hides work that really happened; marking too little leaves the page exactly
+as noisy as it is today, which is a known state and not a regression.
+"""
+
+from __future__ import annotations
+
+# The payload key capture stamps and the renderer reads. Deliberately a plain
+# key rather than a `_`-prefixed transient: unlike `_first_party`, this one is a
+# derived fact about the file that we *want* persisted and re-read months later.
+PAYLOAD_KEY = "generated"
+
+# The git-free fallback. Every entry here is build/tool output in some ecosystem
+# under a name that is not plausibly hand-written source. `bin`, `out`, `obj` and
+# `target` were candidates and are deliberately absent for the same reason
+# `app_policy.py` refuses "chase" and "signal": they are ordinary words that name
+# real source directories, and all four measured zero marginal catch — git had
+# already found every one of them.
+GENERATED_DIRS = frozenset({
+    # measured: the only segment that caught anything git missed (415 events)
+    ".git-rewrite",
+    # python
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
+    ".venv", "venv", "site-packages", ".eggs",
+    # js
+    "node_modules", ".next", ".nuxt", ".svelte-kit", ".parcel-cache",
+    # jvm / android
+    ".gradle",
+    # generic build + tool output
+    "dist", "build", ".cache", "coverage", "htmlcov",
+    # ide caches
+    ".idea", ".vs",
+})
+
+# Not a bare segment: `worktrees` on its own is a plausible folder someone made.
+# These are matched as a path fragment, so only the tool's own scratch is caught.
+GENERATED_FRAGMENTS = ("/.claude/worktrees/", "/.git/worktrees/")
+
+
+def _segments(path: str) -> list[str]:
+    return [s for s in str(path or "").replace("\\", "/").split("/") if s]
+
+
+def is_generated_path(path: str) -> bool:
+    """Path-only verdict: no git, no I/O, no repo required.
+
+    Used as the fallback when the git oracle is unavailable, and as the *only*
+    rule at render time — the renderer meets a markdown line, not a file, and
+    must not shell out once per row of a 1,810-line archive.
+    """
+    norm = str(path or "").replace("\\", "/")
+    if not norm:
+        return False
+    lowered = norm.lower()
+    if any(f in lowered for f in GENERATED_FRAGMENTS):
+        return True
+    # The file's own name is not a folder: `build.gradle` is source, `build/x` is not.
+    return any(s.lower() in GENERATED_DIRS for s in _segments(norm)[:-1])
+
+
+def is_generated_event(payload: dict | None) -> bool:
+    """Verdict for a persisted FILE_CHANGE payload.
+
+    Prefers the mark capture stamped (which had the repo's real ``.gitignore``
+    in hand) and falls back to the path rule, so the 34,588 events already on
+    disk — captured before any of this existed — get the same treatment.
+    """
+    p = payload or {}
+    if p.get(PAYLOAD_KEY) is True:
+        return True
+    return is_generated_path(str(p.get("path") or ""))
+
+
+class GitIgnoreOracle:
+    """``.gitignore`` as a live predicate, cheap enough to run inside capture.
+
+    Two things make one subprocess per file affordable. The *directory* is asked
+    first, because ignore status is overwhelmingly a property of the folder — one
+    answer for ``app/build/intermediates/dex`` settles the several thousand files
+    under it and the Gradle flood costs a handful of calls, not thousands. And
+    every answer is cached, so a file saved forty times is asked about once.
+
+    ``git check-ignore`` is also exactly the right question rather than an
+    approximation of it: by default it reports a *tracked* file as not ignored
+    even when a pattern matches, which is the answer we want — a file you have
+    committed is yours no matter what the patterns say.
+    """
+
+    # A capture daemon runs for weeks; the cache is bounded and simply cleared
+    # when it fills. A cold cache costs one subprocess, so the failure mode of
+    # being wrong about the bound is slowness, never a wrong verdict.
+    MAX_CACHE = 20_000
+
+    def __init__(self, *, repo_fn=None, check=None) -> None:
+        self._repo_fn = repo_fn or _default_repo_fn
+        self._check = check or _default_check
+        self._cache: dict[str, bool] = {}
+
+    def _ask(self, repo: str, path: str) -> bool:
+        key = f"{repo}\x00{path}"
+        hit = self._cache.get(key)
+        if hit is not None:
+            return hit
+        try:
+            ans = bool(self._check(repo, path))
+        except Exception:
+            ans = False              # never let git failing stop capture
+        if len(self._cache) >= self.MAX_CACHE:
+            self._cache.clear()
+        self._cache[key] = ans
+        return ans
+
+    def __call__(self, path: str) -> bool:
+        p = str(path or "")
+        if not p:
+            return False
+        if is_generated_path(p):
+            return True              # free, and true with or without a repo
+        try:
+            repo = self._repo_fn(p)
+        except Exception:
+            repo = None
+        if not repo:
+            return False             # not in a repo -> the path rule was the whole answer
+        import os
+        parent = os.path.dirname(p)
+        if parent and parent != repo and self._ask(repo, parent):
+            return True
+        return self._ask(repo, p)
+
+
+def _default_repo_fn(path: str):
+    from throughlog.sources.fs_git import _find_repo_root
+    return _find_repo_root(path)
+
+
+def _default_check(repo: str, path: str) -> bool:
+    """One ``git check-ignore``, answered by exit code.
+
+    ``-q`` and the return code rather than parsing stdout: on Windows a
+    ``text=True`` stdin write turns every ``\\n`` into ``\\r\\n``, so paths fed
+    through ``--stdin`` come back quoted with a trailing carriage return and
+    match nothing. That mistake silently reported 8 ignored files out of 34,588.
+    ``--`` keeps a flag-shaped path a pathspec; argv list means no shell.
+    """
+    import subprocess
+    try:
+        r = subprocess.run(["git", "-C", repo, "check-ignore", "-q", "--", path],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=5.0)
+    except Exception:
+        return False
+    return r.returncode == 0

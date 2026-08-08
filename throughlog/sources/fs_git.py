@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import PureWindowsPath
 
+from throughlog.generated import PAYLOAD_KEY as GEN_KEY
 from throughlog.schema import NormalizedEvent, make_event, FILE_CHANGE, GIT_COMMIT
 
 # --------------------------------------------------------------------------- #
@@ -192,7 +193,8 @@ def should_capture_diff(rel_path: str, policy) -> bool:
 class FileChurnFilter:
     def __init__(self, *, coalesce_sec: float = 2.0, burst_window_sec: float = 5.0,
                  burst_threshold: int = 5, actor_config: ActorConfig | None = None,
-                 diff_fn=None, policy=None, exists_fn=None) -> None:
+                 diff_fn=None, policy=None, exists_fn=None,
+                 generated_fn=None) -> None:
         self.coalesce_sec = float(coalesce_sec)
         self.burst_window = float(burst_window_sec)
         self.burst_threshold = int(burst_threshold)
@@ -206,6 +208,12 @@ class FileChurnFilter:
         # driver passes os.path.exists). Injected rather than imported so the core stays
         # dependency-free; None -> actions are never corrected, byte-identical to before.
         self.exists_fn = exists_fn
+        # `generated_fn(path) -> bool` reports whether the machine wrote this file
+        # rather than the user (throughlog/generated.py — the repo's own .gitignore,
+        # plus a small folder fallback). Injected for the same reason exists_fn is:
+        # the core stays dependency-free and shells out to nothing. None -> nothing
+        # is ever marked, so the emitted payload is byte-identical to before.
+        self.generated_fn = generated_fn
         self._last_emit: dict[str, str] = {}     # path -> ts of last emitted change
         self._recent: deque[str] = deque()       # ts of recent emitted changes (burst window)
 
@@ -253,6 +261,16 @@ class FileChurnFilter:
                        ts_wall=ev.ts)
         e.attribution.method = method
         e.attribution.confidence = conf
+
+        # Marked, not dropped — the build really did run, and that is occasionally
+        # the thing you came looking for. The key is only ever *added*, so an
+        # ordinary source file's payload is exactly what it was before this existed.
+        if self.generated_fn is not None:
+            try:
+                if self.generated_fn(path):
+                    e.payload[GEN_KEY] = True
+            except Exception:
+                pass                               # a git hiccup must not drop the event
 
         if self.diff_fn is not None and should_capture_diff(path, self.policy):
             try:
@@ -653,8 +671,10 @@ def watch_live(emitter, roots, *, stop=None, human_active_fn=lambda: False,
     from throughlog.schema import now_iso
 
     stop = stop or threading.Event()
+    from throughlog.generated import GitIgnoreOracle
     churn = FileChurnFilter(diff_fn=_make_diff_fn(policy), policy=policy,
-                            exists_fn=os.path.exists, **cfg)
+                            exists_fn=os.path.exists,
+                            generated_fn=GitIgnoreOracle(), **cfg)
     excl = [os.path.normcase(os.path.abspath(str(e))) for e in (exclude or [])]
 
     def _excluded(path: str) -> bool:

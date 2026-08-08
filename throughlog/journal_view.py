@@ -41,7 +41,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date
 
-from throughlog import sysproc
+from throughlog import generated, sysproc
 
 # --------------------------------------------------------------------------- #
 # Markdown — a tiny, safe converter for the journal subset (NO third-party dep).
@@ -253,10 +253,13 @@ _TRANSIENT_PATTERNS = (
     re.compile(r"^\.#"),                            # .#file (Emacs lock)
     re.compile(r"^(\.DS_Store|Thumbs\.db|desktop\.ini)$", re.I),
 )
-_TRANSIENT_DIRS = frozenset({
-    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
-    "node_modules", ".venv", "venv", "dist", "build", ".next", ".cache",
-})
+
+# The *folder* half of the same question lives in `throughlog/generated.py`,
+# which capture also consults — one list, so a file cannot be build output on
+# the archive page and real work on the timeline. What stays here is the half
+# that is purely a *name* shape: an atomic-save scratch file is invisible to
+# `.gitignore` and to any folder rule, because it exists for milliseconds under
+# a name nobody chose.
 
 # Additive, never authoritative and never a filter: an unknown extension renders
 # bare. This only ever changes a label.
@@ -294,8 +297,7 @@ def _split_ext(base: str) -> str:
 def is_transient(name: str, folder: str = "") -> bool:
     if any(p.search(name) for p in _TRANSIENT_PATTERNS):
         return True
-    return any(seg in _TRANSIENT_DIRS
-               for seg in (folder or "").split("/") if seg)
+    return generated.is_generated_path(f"{folder}/{name}" if folder else name)
 
 
 def ext_label(ext: str) -> str:
@@ -626,8 +628,12 @@ def render_sessions_section(lines: list[str], *, open_: bool = False) -> str:
 _COLLAPSE_SECTIONS = ("files changed",)
 
 # Written by `build_archive_section` for days synthesized after the machine/work
-# split; rendered muted for the same reason the bucket above is.
-_MUTED_SECTIONS = ("machine activity",)
+# split; rendered muted for the same reason the bucket above is. Matched on the
+# part before any ``:`` so a heading that carries its own count ("Generated
+# files: 1842") is still recognized — the count is in the heading precisely
+# because that section rolls up rather than listing, and it should not have to
+# be repeated as a chip.
+_MUTED_SECTIONS = ("machine activity", "generated files")
 
 
 def render_day(day: Section, *, open_: bool = False, expand: bool = False) -> str:
@@ -642,7 +648,7 @@ def render_day(day: Section, *, open_: bool = False, expand: bool = False) -> st
     if any(line.strip() for line in day.lines):
         body.append(md_to_html("\n".join(day.lines)))
     for sub in day.children:
-        name = sub.title.strip().lower()
+        name = sub.title.strip().lower().split(":")[0].strip()
         if name in _COLLAPSE_SECTIONS:
             body.append(render_files_section(sub.lines, open_=expand))
             continue
@@ -650,9 +656,14 @@ def render_day(day: Section, *, open_: bool = False, expand: bool = False) -> st
             body.append(render_sessions_section(sub.lines, open_=expand))
             continue
         if name in _MUTED_SECTIONS:
+            # A section that rolls up carries its own total in the heading; a
+            # bullet count beside it would be the number of *folders*, which
+            # reads as a smaller, wronger version of the same number.
+            tally = ("" if ":" in sub.title
+                     else f'<span class="chip mut"><b>{_bullets(sub)}</b></span>')
             msum = (f'<span class="gtitle mut">{html.escape(sub.title)}</span>'
-                    f'<span class="chip mut"><b>{_bullets(sub)}</b></span>'
-                    '<span class="chip mut">not counted as work</span>')
+                    + tally
+                    + '<span class="chip mut">not counted as work</span>')
             body.append(_details(msum, md_to_html("\n".join(sub.lines)),
                                  open_=expand, cls="grp lvl3 mutgrp"))
             continue
