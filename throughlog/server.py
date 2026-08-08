@@ -734,7 +734,13 @@ def project_durations(events: list[Any],
                       projects: list[dict[str, Any]]) -> list[tuple[str, int]]:
     """[(display_name, seconds)] of session time attributed to each project, busiest
     first. Categorizes deterministically (``client=None`` — never touches the LLM)
-    then sums ``duration_sec`` over focus/deep-work/long-run sessions."""
+    then sums ``duration_sec`` over focus/deep-work/long-run sessions.
+
+    Machine runs are excluded (``throughlog/sysproc.py``). Relying on them simply
+    failing to categorize would be luck: this is the one place on the dashboard that
+    prints hours, so it states the rule itself.
+    """
+    from throughlog import sysproc
     from throughlog.categorize import categorize_events
     from throughlog.synthesize import group_by_project
 
@@ -751,6 +757,8 @@ def project_durations(events: list[Any],
         secs = 0
         for ev in evs:
             if ev.type in (FOCUS_SESSION, DEEP_WORK, LONG_RUN):
+                if sysproc.is_machine_session(ev.payload):
+                    continue
                 try:
                     secs += int((ev.payload or {}).get("duration_sec") or 0)
                 except (TypeError, ValueError):

@@ -41,6 +41,8 @@ import re
 from dataclasses import dataclass, field
 from datetime import date
 
+from throughlog import sysproc
+
 # --------------------------------------------------------------------------- #
 # Markdown — a tiny, safe converter for the journal subset (NO third-party dep).
 # Everything is HTML-escaped first; only a known set of constructs is re-marked.
@@ -398,6 +400,44 @@ def group_files(entries: list[FileEntry], by: str = "auto") -> list[FileGroup]:
 
 
 # --------------------------------------------------------------------------- #
+# Sessions — separating the machine's hours from yours, on days already written
+# --------------------------------------------------------------------------- #
+# `- 09:14 — throughlog/gate.py - Cursor (1820s, PRODUCING) — fixing the gate`.
+# The anchor is everything between the em-dash and the metadata parenthesis. For a
+# LONG_RUN there is no anchor and `build_archive_section` writes the process name
+# in its place, which is precisely the row this needs to recognize.
+_SESSION_LINE = re.compile(r"^\s*[-*•]\s*(?:\d{1,2}:\d{2}\s*[—–-]\s*)?(.*?)\s*\(")
+
+
+def session_anchor(line: str) -> str:
+    """The anchor (or process name) from one ``### Sessions`` bullet, else ``""``."""
+    m = _SESSION_LINE.match(line or "")
+    return m.group(1).strip() if m else ""
+
+
+def partition_machine(lines: list[str]) -> tuple[list[str], list[str]]:
+    """``(your_sessions, machine_sessions)`` over raw ``### Sessions`` bullets.
+
+    Days synthesized from now on arrive already split — ``build_archive_section``
+    writes machine runs under their own heading. This exists for the archive
+    already on disk, where 151 hours of ``System Idle Process`` sit inside
+    ``### Sessions`` and would otherwise go on being counted as work in the one
+    place a collapsed day states a number.
+
+    Bucketed, never hidden: the same rule this module applies to build churn.
+    """
+    mine: list[str] = []
+    machine: list[str] = []
+    for line in lines or []:
+        if line.strip()[:1] in ("-", "*", "•") and sysproc.is_system_process(
+                session_anchor(line)):
+            machine.append(line)
+        else:
+            mine.append(line)
+    return mine, machine
+
+
+# --------------------------------------------------------------------------- #
 # Weeks and per-day stats
 # --------------------------------------------------------------------------- #
 @dataclass
@@ -440,11 +480,12 @@ def group_days_by_week(sections: list[Section]
     return weeks, orphans
 
 
+def _count_bullets(lines: list[str]) -> int:
+    return sum(1 for line in lines or [] if line.strip()[:1] in ("-", "*", "•"))
+
+
 def _bullets(sec: Section | None) -> int:
-    if sec is None:
-        return 0
-    return sum(1 for line in sec.lines
-               if line.strip()[:1] in ("-", "*", "•"))
+    return 0 if sec is None else _count_bullets(sec.lines)
 
 
 def day_stats(day: Section) -> list[tuple[str, str]]:
@@ -455,9 +496,11 @@ def day_stats(day: Section) -> list[tuple[str, str]]:
     """
     out: list[tuple[str, str]] = []
 
-    n = _bullets(day.child("Sessions"))
-    if n:
-        out.append((str(n), "session" if n == 1 else "sessions"))
+    sess = day.child("Sessions")
+    if sess is not None:
+        n = _count_bullets(partition_machine(sess.lines)[0])
+        if n:
+            out.append((str(n), "session" if n == 1 else "sessions"))
 
     files = day.child("Files changed")
     if files is not None:
@@ -565,7 +608,26 @@ def render_files_section(lines: list[str], *, open_: bool = False) -> str:
     return _details("".join(head), "".join(body), open_=open_, cls="grp lvl2")
 
 
+def render_sessions_section(lines: list[str], *, open_: bool = False) -> str:
+    """The ``### Sessions`` list, with the machine's own runs moved out of it."""
+    mine, machine = partition_machine(lines)
+    out: list[str] = []
+    if any(l.strip() for l in mine):
+        out.append('<h4 class="sub">Sessions</h4>' + md_to_html("\n".join(mine)))
+    if machine:
+        items = md_to_html("\n".join(machine))
+        msum = ('<span class="gtitle mut">machine activity</span>'
+                f'<span class="chip mut"><b>{_count_bullets(machine)}</b></span>'
+                '<span class="chip mut">not counted as work</span>')
+        out.append(_details(msum, items, open_=open_, cls="grp lvl3 mutgrp"))
+    return "".join(out)
+
+
 _COLLAPSE_SECTIONS = ("files changed",)
+
+# Written by `build_archive_section` for days synthesized after the machine/work
+# split; rendered muted for the same reason the bucket above is.
+_MUTED_SECTIONS = ("machine activity",)
 
 
 def render_day(day: Section, *, open_: bool = False, expand: bool = False) -> str:
@@ -580,8 +642,19 @@ def render_day(day: Section, *, open_: bool = False, expand: bool = False) -> st
     if any(line.strip() for line in day.lines):
         body.append(md_to_html("\n".join(day.lines)))
     for sub in day.children:
-        if sub.title.strip().lower() in _COLLAPSE_SECTIONS:
+        name = sub.title.strip().lower()
+        if name in _COLLAPSE_SECTIONS:
             body.append(render_files_section(sub.lines, open_=expand))
+            continue
+        if name == "sessions":
+            body.append(render_sessions_section(sub.lines, open_=expand))
+            continue
+        if name in _MUTED_SECTIONS:
+            msum = (f'<span class="gtitle mut">{html.escape(sub.title)}</span>'
+                    f'<span class="chip mut"><b>{_bullets(sub)}</b></span>'
+                    '<span class="chip mut">not counted as work</span>')
+            body.append(_details(msum, md_to_html("\n".join(sub.lines)),
+                                 open_=expand, cls="grp lvl3 mutgrp"))
             continue
         inner = md_to_html("\n".join(sub.lines))
         body.append(f'<h4 class="sub">{html.escape(sub.title)}</h4>{inner}')

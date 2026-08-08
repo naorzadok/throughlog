@@ -342,6 +342,73 @@ class DayStats(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+# Machine sessions on an archive already written
+# --------------------------------------------------------------------------- #
+MACHINE_MD = """\
+## 2026-08-08
+
+### Sessions
+- 03:12 — System Idle Process (26430s)
+- 09:41 — MsMpEng.exe (3810s)
+- 10:15 — throughlog/gate.py - Cursor (1800s, PRODUCING) — fixing the gate
+- 14:00 — Unknown (900s, READING) — also: Confirm Exit
+"""
+
+
+class MachineSessions(unittest.TestCase):
+    def test_the_anchor_is_read_back_out_of_a_real_bullet(self):
+        self.assertEqual(
+            jv.session_anchor("- 08:00 — Unknown (3387s, READING) — also: Confirm Exit"),
+            "Unknown")
+        self.assertEqual(
+            jv.session_anchor("- 03:12 — System Idle Process (26430s)"),
+            "System Idle Process")
+        self.assertEqual(jv.session_anchor("not a bullet"), "")
+
+    def test_a_hebrew_title_survives_the_parse(self):
+        # The real corpus is full of these; a regex that assumes ASCII would file
+        # them as unparseable and, worse, could file them as machine activity.
+        line = "- 23:24 — מסך הנעילה המשמש כברירת מחדל ב- Windows (244s, READING)"
+        self.assertFalse(jv.sysproc.is_system_process(jv.session_anchor(line)))
+
+    def test_partition_splits_the_machines_hours_from_yours(self):
+        sec = jv.parse_sections(MACHINE_MD)[0].child("Sessions")
+        mine, machine = jv.partition_machine(sec.lines)
+        self.assertEqual(len(machine), 2)
+        self.assertEqual(jv._count_bullets(mine), 2)
+        self.assertTrue(any("System Idle" in l for l in machine))
+        self.assertTrue(any("Cursor" in l for l in mine))
+
+    def test_a_collapsed_day_no_longer_claims_them_as_sessions(self):
+        day = jv.parse_sections(MACHINE_MD)[0]
+        self.assertIn(("2", "sessions"), jv.day_stats(day))
+
+    def test_they_are_shown_muted_rather_than_hidden(self):
+        h = jv.render_day(jv.parse_sections(MACHINE_MD)[0])
+        self.assertIn("machine activity", h)
+        self.assertIn("26430s", h)
+        self.assertIn("not counted as work", h)
+        self.assertIn("mutgrp", h)
+
+    def test_a_day_with_no_machine_runs_gets_no_bucket(self):
+        day = jv.parse_sections(
+            "## 2026-08-08\n\n### Sessions\n- 10:15 — Cursor (1800s)\n")[0]
+        h = jv.render_day(day)
+        self.assertNotIn("machine activity", h)
+        self.assertIn("Cursor", h)
+
+    def test_the_new_archive_heading_renders_muted_too(self):
+        # Days synthesized after the split arrive already separated.
+        day = jv.parse_sections(
+            "## 2026-08-08\n\n### Sessions\n- 10:15 — Cursor (1800s)\n\n"
+            "### Machine activity\n- 03:12 — System Idle Process (26430s)\n")[0]
+        h = jv.render_day(day)
+        self.assertIn("Machine activity", h)
+        self.assertIn("not counted as work", h)
+        self.assertIn(("1", "session"), jv.day_stats(day))
+
+
+# --------------------------------------------------------------------------- #
 # Rendering
 # --------------------------------------------------------------------------- #
 class RenderDayPage(unittest.TestCase):

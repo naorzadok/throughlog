@@ -10,6 +10,16 @@ sustained period while the human is away.
 time order and it returns the LONG_RUN events as runs complete. No psutil, no
 clock — fully deterministic and unit-testable. The live driver (``monitor_live``)
 lazily imports psutil so the core and the test path stay stdlib-only.
+
+**The threshold has no idea what a process is.** "Busy and unattended" describes an
+overnight training run and it describes the antivirus scanner, the search indexer,
+and ``System Idle Process`` — whose CPU percentage is literally the share of the
+CPU that nothing is using, so the more idle the machine, the more work this adapter
+recorded. Runs owned by a system process are therefore never opened at all
+(``throughlog/sysproc.py``), the same way ``shell.py`` never emits an ``ls``: the
+difference is that a skipped ``ls`` is uninteresting work while a skipped idle run
+was never work in the first place. The list lives in a leaf module because the
+render side has to reach the identical answer for every day already on disk.
 """
 
 from __future__ import annotations
@@ -18,6 +28,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from throughlog.schema import NormalizedEvent, make_event, LONG_RUN
+from throughlog.sysproc import is_system_process
 
 DEFAULT_CPU_THRESHOLD = 50.0       # percent; at/above counts as "busy"
 DEFAULT_LONG_RUN_MIN_SEC = 1800.0  # a busy+unattended run must last this long to matter
@@ -49,6 +60,10 @@ class LongRunTracker:
                  long_run_min_sec: float = DEFAULT_LONG_RUN_MIN_SEC) -> None:
         self.cpu_threshold = float(cpu_threshold)
         self.long_run_min = float(long_run_min_sec)
+        # An attribute rather than a config key: it is a correctness rule, not a
+        # preference, and a user who could widen it would be turning idle back into
+        # hours. Tests override the instance.
+        self.is_system = is_system_process
         # pid -> running record while busy & unattended
         self._open: dict[int, dict] = {}
 
@@ -56,8 +71,13 @@ class LongRunTracker:
         out: list[NormalizedEvent] = []
         busy_now: dict[int, Proc] = {}
         if not sample.human_present:
+            # Filtered here rather than at finalize so a system process never
+            # occupies a slot in `_open` at all: an entry that can only ever be
+            # discarded is a state machine with a branch nothing reads, and the
+            # next person to touch `_finalize` has to rediscover why.
             busy_now = {p.pid: p for p in sample.procs
-                        if p.cpu_percent >= self.cpu_threshold}
+                        if p.cpu_percent >= self.cpu_threshold
+                        and not self.is_system(p.name)}
 
         # Extend or open runs for currently busy+unattended processes.
         for pid, proc in busy_now.items():

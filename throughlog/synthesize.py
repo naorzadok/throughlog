@@ -28,7 +28,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from throughlog import activity
+from throughlog import activity, sysproc
 from throughlog.schema import (
     NormalizedEvent,
     FOCUS_SESSION, DEEP_WORK, LONG_RUN, FILE_CHANGE, GIT_COMMIT,
@@ -273,6 +273,12 @@ def summarize_event(ev: NormalizedEvent) -> str:
     t = ev.type
 
     if t in (FOCUS_SESSION, DEEP_WORK, LONG_RUN):
+        # Machine activity narrates as poorly as idle does, and worse than idle it
+        # invites the model to write a sentence about it: an eight-hour block on the
+        # antivirus is the largest number in the prompt, so the prose reaches for it.
+        # It stays in the deterministic archive; it does not go to the LLM.
+        if sysproc.is_machine_session(p):
+            return ""
         dur = _as_int(p.get("duration_sec"))
         mode = p.get("mode", "")
         head = f"[{tm}] {t} {dur}s" + (f" ({mode})" if mode else "")
@@ -368,7 +374,15 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
     """
     lines: list[str] = ["---", f"## {date_label}", ""]
 
-    sessions = [e for e in events if e.type in (FOCUS_SESSION, DEEP_WORK, LONG_RUN)]
+    # A LONG_RUN owned by the antivirus or by `System Idle Process` is a fact about
+    # the threshold, not about the day (throughlog/sysproc.py). It is separated
+    # rather than dropped: the archive is the permanent record once retention ages
+    # the raw store out, and "the scanner ran all night" is a real thing to be able
+    # to look up — it just must not be counted as your hours, which is precisely
+    # what one shared `### Sessions` heading made it.
+    all_sessions = [e for e in events if e.type in (FOCUS_SESSION, DEEP_WORK, LONG_RUN)]
+    sessions = [e for e in all_sessions if not sysproc.is_machine_session(e.payload)]
+    machine = [e for e in all_sessions if sysproc.is_machine_session(e.payload)]
     if sessions:
         lines.append("### Sessions")
         for e in sessions:
@@ -403,6 +417,14 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
             for kind, secs in sorted(kinds.items(), key=lambda kv: -kv[1]):
                 lines.append(f"- {kind}: {_span(secs)}")
             lines.append("")
+
+    if machine:
+        lines.append("### Machine activity")
+        for e in machine:
+            p = e.payload or {}
+            name = p.get("process") or p.get("anchor") or "process"
+            lines.append(f"- {_hhmm(e.ts_wall)} — {name} ({_as_int(p.get('duration_sec'))}s)")
+        lines.append("")
 
     commits = [e for e in events if e.type == GIT_COMMIT]
     if commits:
