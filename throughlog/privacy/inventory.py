@@ -53,6 +53,7 @@ KEY_MEANING: dict[str, str] = {
     "path": "file path, inside a tracked project only",
     "action": "created / modified / deleted",
     "actor": "human or agent",
+    "diff_digest": "what changed structurally: file, +N/-M, symbol names — never a code line",
     "diff_ref": "sha256 pointer to a scrubbed diff sidecar (not the diff)",
     "diff_lines": "how many diff lines were kept (a count, not the diff)",
     "diff_truncated": "whether the kept diff hit its size cap",

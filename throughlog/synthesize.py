@@ -151,6 +151,40 @@ def _as_event(ev: Any) -> NormalizedEvent:
     return ev if isinstance(ev, NormalizedEvent) else NormalizedEvent.from_dict(ev)
 
 
+def _digest_by_basename(events: list[NormalizedEvent]) -> dict[str, str]:
+    """``basename -> "+34/-8: _post, _targets"`` folded across a day's events.
+
+    Keyed by basename to match the archive's existing "Files changed" list rather
+    than introduce a second, differently-keyed list of the same files. Counts add
+    up and symbol names union across the day, so a file touched in four commits
+    reads as everything worked on in it. Guarded for the same reason as
+    :func:`_render_digest`.
+    """
+    try:
+        from throughlog.privacy import diff_digest as dd
+        payloads = [(e.payload or {}).get("diff_digest") for e in events]
+        merged = dd.merge_by_basename([p for p in payloads if p])
+        return {base: dd.render_file(fd) for base, fd in merged.items()}
+    except Exception:
+        return {}
+
+
+def _render_digest(payload: Any) -> str:
+    """``+34/-8: _post, _targets; code`` for a stored ``diff_digest``, else ``""``.
+
+    Imported lazily and guarded because synthesis must survive anything a stored
+    payload can be — this reads events off disk, including ones written by older
+    versions, and a malformed digest is not a reason to lose a day's journal.
+    """
+    if not payload:
+        return ""
+    try:
+        from throughlog.privacy import diff_digest as dd
+        return dd.render_digest(payload)
+    except Exception:
+        return ""
+
+
 # --------------------------------------------------------------------------- #
 # Grouping
 # --------------------------------------------------------------------------- #
@@ -204,9 +238,13 @@ def summarize_event(ev: NormalizedEvent) -> str:
             parts.append(f"  cmd: {cmd}")
         return "\n".join(parts)
 
-    # A diff lives only in the sidecar (referenced by hash); the marker hints it
-    # exists without ever putting diff text into the line (so it never reaches an LLM).
-    diff_mark = " (+diff)" if p.get("diff_ref") else ""
+    # What changed, structurally. The digest is names + counts derived post-scrub
+    # (privacy/diff_digest.py) — no diff text ever reaches this line, and therefore
+    # none ever reaches an LLM. The bare "(+diff)" marker remains the fallback for
+    # events captured before the digest existed, where all we know is that a
+    # sidecar exists.
+    digest = _render_digest(p.get("diff_digest"))
+    diff_mark = f" ({digest})" if digest else (" (+diff)" if p.get("diff_ref") else "")
 
     if t == FILE_CHANGE:
         return f"[{tm}] file {p.get('action', 'changed')}: {p.get('path', '')}{diff_mark}"
@@ -297,8 +335,16 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent]) -> str
             if name and name not in files:
                 files.append(name)
     if files:
+        # Attach the structural digest where one exists. This is the tier that has
+        # to carry it: the archive is the fallback for every LLM failure and, once
+        # retention ages the raw store out, the permanent record. A bare list of
+        # basenames is the least it could say; +N/-M and the symbols worked on is
+        # the difference between "touched client.py" and a record of the work.
+        digests = _digest_by_basename(events)
         lines.append("### Files changed")
-        lines.extend(f"- {n}" for n in files)
+        for n in files:
+            frag = digests.get(n, "")
+            lines.append(f"- {n} ({frag})" if frag else f"- {n}")
         lines.append("")
 
     notes = [e for e in events if e.type == NARRATION]

@@ -43,6 +43,7 @@ DIFF_TRUNCATED = "diff_truncated"
 DIFF_BINARY_SUPPRESSED = "diff_binary_suppressed"
 DIFF_SUPPRESSED_IGNORED = "diff_suppressed_ignored"
 DIFF_ERROR_SUPPRESSED = "diff_error_suppressed"
+DIFF_DIGESTED = "diff_digested"
 COMMIT_BODY_CAPTURED = "commit_body_captured"
 DIFFSTAT_CAPTURED = "diffstat_captured"
 CLIPBOARD_PREVIEW = "clipboard_preview"
@@ -63,6 +64,35 @@ class DiffPolicy:
     ignore_globs: tuple[str, ...] = ()
     clipboard_preview: bool = False
     clipboard_preview_chars: int = DEFAULT_PREVIEW_CHARS
+    # Retention of *derived structure* rather than of content. Separable from
+    # capture_diffs on purpose: the digest (names + counts, never a code line) is
+    # what the journal can actually read, and it is derived post-scrub, so it can
+    # be on by default while keeping the scrubbed diff itself stays opt-in.
+    diff_digest: bool = False
+    commit_body: bool = False
+    diffstat: bool = False
+
+    @property
+    def wants_body(self) -> bool:
+        """Whether the commit message body may be retained.
+
+        ``capture_diffs`` implies it because it was the *only* switch before these
+        fields existed — an existing config that turned diffs on must keep getting
+        the body it already had, rather than silently losing it to a new default.
+        """
+        return self.capture_diffs or self.commit_body
+
+    @property
+    def wants_diffstat(self) -> bool:
+        return self.capture_diffs or self.diffstat
+
+    @property
+    def diff_aware(self) -> bool:
+        """Whether the gate's opt-in diff step does anything at all. With
+        :data:`DEFAULT_POLICY` this is False, which is what keeps the gate
+        byte-identical to before any of this existed."""
+        return bool(self.capture_diffs or self.diff_digest
+                    or self.commit_body or self.diffstat)
 
 
 DEFAULT_POLICY = DiffPolicy()

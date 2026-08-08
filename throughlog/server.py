@@ -1206,8 +1206,11 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
     parts.append(
         '<section class="card"><h2 class="sech" style="margin-top:0">Privacy</h2>'
         '<p class="empty" style="font-size:13px">The sensitive-app denylist is <b>on</b> '
-        'by default; everything else here is off. Diffs and clipboard previews are '
-        'scrubbed and size-capped, and nothing here leaves your machine.</p>'
+        'by default, and so is the change summary — it is derived <i>after</i> '
+        'scrubbing, so it can only ever describe text that already survived the '
+        'secret filters. Keeping the diff text itself, and clipboard previews, stay '
+        'off. Everything here is scrubbed and size-capped, and none of it leaves '
+        'your machine.</p>'
         '<form method="post" action="/settings/privacy">' + _hidden_token(token) +
         _checkbox("deny_sensitive_apps",
                   "Record banking, messaging and password apps as an anonymous time "
@@ -1222,8 +1225,16 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         '<span class="hint">A denylist can never be complete — an app nobody listed '
         'is recorded normally. <code>tl forget --app &lt;name&gt;</code> is how you '
         'remove what it missed, after the fact.</span></span>'
-        + _checkbox("capture_diffs", "Capture scrubbed file diffs",
-                    bool(priv.get("capture_diffs"))) +
+        + _checkbox("diff_digest",
+                    "Record what changed in a file: +/- line counts and the names of "
+                    "the functions touched (never a line of code)",
+                    bool(priv.get("diff_digest", True))) +
+        _checkbox("commit_body", "Keep the body of commit messages",
+                  bool(priv.get("commit_body", True))) +
+        _checkbox("capture_diffs",
+                  "Also keep the scrubbed diff text itself (off by default — the "
+                  "summary above is what the journal reads)",
+                  bool(priv.get("capture_diffs"))) +
         _checkbox("clipboard_preview", "Keep a scrubbed clipboard preview",
                   bool(priv.get("clipboard_preview"))) +
         f'<span class="fld"><label for="diff_max_lines">Max diff lines</label>'
@@ -1859,6 +1870,8 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                 elif path == "/settings/privacy":
                     patch = {
                         "capture_diffs": "capture_diffs" in form,
+                        "diff_digest": "diff_digest" in form,
+                        "commit_body": "commit_body" in form,
                         "clipboard_preview": "clipboard_preview" in form,
                         "deny_sensitive_apps": "deny_sensitive_apps" in form,
                         # One term per line. Blank lines are dropped and the box is

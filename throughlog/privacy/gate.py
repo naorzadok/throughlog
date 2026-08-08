@@ -8,9 +8,11 @@ Deterministic. Runs:
   1b. (opt-in, default OFF) sensitive-app denylist — a denied focus/deep-work
       session is anonymized to a duration-only time block rather than dropped,
   2. clipboard typing (never store raw; drop credential-shaped) + optional preview,
-  3a. (opt-in, default OFF) diff/body/diffstat capture — per-file scrub for
-      FILE_CHANGE/GIT_COMMIT only; the scrubbed diff is parked on the transient
-      ``_diff_clean`` payload key for the bus to sidecar,
+  3a. (opt-in, default OFF) diff/digest/body/diffstat capture — per-file scrub for
+      FILE_CHANGE/GIT_COMMIT only; the structural ``diff_digest`` (names + counts,
+      never a code line) and the scrubbed diff itself are separately switchable,
+      and the diff is parked on the transient ``_diff_clean`` key for the bus to
+      sidecar,
   3. content-field stripping (metadata-by-default) for everything not kept above,
   4. recursive redaction of every remaining string value (secrets + home paths),
   5. privacy audit stamp.
@@ -30,6 +32,7 @@ from throughlog.schema import (NormalizedEvent, Privacy, now_iso, CLIPBOARD, DEE
 from throughlog.privacy.allowlist import Allowlist
 from throughlog.privacy import redactors
 from throughlog.privacy import app_policy as ap
+from throughlog.privacy import diff_digest as dd
 from throughlog.privacy import diff_policy as dp
 from throughlog.privacy.app_policy import AppPolicy, DEFAULT_APP_POLICY
 from throughlog.privacy.diff_policy import DiffPolicy, DEFAULT_POLICY
@@ -74,15 +77,24 @@ def _redact_walk(obj: Any, found: set[str]) -> Any:
 
 def _capture_diff(event: NormalizedEvent, policy: DiffPolicy,
                   redactions: set[str]) -> None:
-    """Step 3a (opt-in). Per-file scrub the ``diff`` field and park the clean text
-    on the transient ``_diff_clean`` key for the bus to write to a sidecar; the raw
-    ``diff`` is always removed from the payload here. A committed secret-file hunk
-    inside a multi-file diff is dropped by the secrets denylist / ignore globs."""
+    """Step 3a (opt-in). Per-file scrub the ``diff`` field, then take two separately
+    switchable things from the *scrubbed* text: a structural digest (``diff_digest``,
+    a real payload key) and/or the clean diff itself, parked on the transient
+    ``_diff_clean`` key for the bus to write to a sidecar. The raw ``diff`` is always
+    removed from the payload here. A committed secret-file hunk inside a multi-file
+    diff is dropped by the secrets denylist / ignore globs before either runs.
+
+    Deriving the digest *after* the scrub, inside the same loop, is the whole safety
+    argument for it being on by default: it can only ever see text that already
+    survived the denylist, the PEM suppression, the secret redactors and the size
+    cap. It cannot re-widen anything, because it never sees the wider input.
+    """
     raw = event.payload.get("diff")
     if not isinstance(raw, str) or not raw:
         return
     del event.payload["diff"]
     kept: list[str] = []
+    digests: list[dd.FileDigest] = []
     total_lines = 0
     truncated = False
     for file_rel, hunk in dp.split_diff_by_file(raw):
@@ -93,13 +105,30 @@ def _capture_diff(event: NormalizedEvent, policy: DiffPolicy,
         redactions.update(codes)
         if dp.DIFF_TRUNCATED in codes:
             truncated = True
-        if clean is not None:
+        if clean is None:
+            continue
+        if policy.diff_digest and len(digests) < dd.MAX_FILES:
+            fd = dd.digest_file(file_rel, clean)
+            if fd is not None:
+                digests.append(fd)
+        if policy.capture_diffs:
             kept.append(clean)
             total_lines += clean.count("\n") + 1
     if kept:
         event.payload["_diff_clean"] = "\n".join(kept)   # transient -> bus sidecar
         event.payload["diff_lines"] = total_lines
         event.payload["diff_truncated"] = truncated
+    if digests:
+        event.payload["diff_digest"] = dd.DiffDigest(
+            files=tuple(digests), truncated=truncated).to_payload()
+        redactions.add(dp.DIFF_DIGESTED)
+    if not policy.capture_diffs:
+        # `scrub_diff` reports what *it* did, and it runs either way — the digest is
+        # derived from its output. But an audit trail claiming `diff_captured` when
+        # nothing was retained reads as a leak that did not happen, so drop the code
+        # the retention step never earned. `diff_scrubbed` stays: it is true, and it
+        # is the reason the digest is safe.
+        redactions.discard(dp.DIFF_CAPTURED)
 
 
 def gate(event: NormalizedEvent, allowlist: Allowlist,
@@ -151,16 +180,16 @@ def gate(event: NormalizedEvent, allowlist: Allowlist,
     # 3a. Opt-in diff/body/diffstat capture (FIRST-PARTY file/commit events only).
     #     With DEFAULT_POLICY this whole block is skipped -> identical to before.
     kept_keys: set[str] = set()
-    if policy.capture_diffs and event.type in _DIFF_AWARE_TYPES:
+    if policy.diff_aware and event.type in _DIFF_AWARE_TYPES:
         body = event.payload.get("body")
-        if isinstance(body, str) and body:
+        if policy.wants_body and isinstance(body, str) and body:
             cleaned, reds = redactors.scrub(body)
             event.payload["body"] = cleaned
             redactions.add(dp.COMMIT_BODY_CAPTURED)
             redactions.update(reds)
             kept_keys.add("body")
         stat = event.payload.get("diffstat")
-        if isinstance(stat, str) and stat:
+        if policy.wants_diffstat and isinstance(stat, str) and stat:
             cleaned, reds = redactors.scrub(stat)
             event.payload["diffstat"] = cleaned
             redactions.add(dp.DIFFSTAT_CAPTURED)
