@@ -79,6 +79,8 @@ sources/ (adapters) ─► privacy/gate ─► timeline (reconcile) ─► data/
 | `tl up` | **The app**: start live capture *and* open the dashboard/control panel in one command. Settings, Ask, time-per-project chart, pause/synthesize controls — all in the browser. |
 | `tl demo` | Zero-config guided tour: generate a synthetic demo day (no key) and open the dashboard on it. The fastest way to see what the tool produces. |
 | `tl init [root]` | Auto-discover git repos under a root into a ready-to-edit `projects.json` (paths, git remotes, inferred keywords) — clone to first journal in under 2 minutes. |
+| `tl suggest` | Name folders you clearly worked in that no project covers — read from events already on disk, so untracked work gets noticed instead of silently dropped. |
+| `tl adopt --path DIR` | **Track a project after the fact and get its history back**: replay its git commits, then re-synthesize the affected days so focus time already captured gets attributed. |
 | `tl serve` | A stdlib local **dashboard** over the journal: overview, per-project pages, reconciled timeline, live-capture status. (`tl up` = this + capture + write access.) |
 | `tl shortcut create` | Create a double-clickable desktop + Start-menu launcher for `tl up` (Windows). |
 | `tl capture` / `tray` | Live capture supervisor (Windows/macOS/Linux), optionally behind a tray icon. |
@@ -119,6 +121,30 @@ python -m throughlog.cli capture --no-clipboard --no-agents
 The **supervisor** (`throughlog/capture.py`) runs every source adapter concurrently — focus sessionization, process/`LONG_RUN` monitoring, the allowlist-scoped fs/git watcher, clipboard, and the agent drop-folder — each in its own thread, all feeding **one thread-safe emitter** so the privacy gate still runs on every event before it is persisted to `data/events/YYYYMMDD.jsonl`. It writes a heartbeat to `data/daemon_status.json`, shuts down cleanly on Ctrl+C/SIGTERM (each source flushes its in-flight session), and never lets one failing source take the others down. Optional hotkeys: `ctrl+shift+m` whisper note, `ctrl+shift+p` privacy pause. Only allow-listed project directories are watched, and the tool's own `data/`/`journal/` are excluded so it never captures itself.
 
 A typical day is then: `capture` runs all day → `synthesize` (e.g. nightly) turns the captured thin-log into journals.
+
+### Worked somewhere you never set up? Adopt it later
+
+Only tracked project folders are observable, so work in a folder you never registered looks lost. Most of it is not — the privacy allowlist gates *file* signals, not the whole timeline, so the record of your attention survives with nothing to attribute it to.
+
+```bash
+python -m throughlog.cli suggest                      # folders with real work but no project
+python -m throughlog.cli adopt --path ~/dev/newapp    # register it, then reclaim what survives
+```
+
+`suggest` reads only events already on disk — it surfaces work, it never widens capture. `adopt` registers the folder (the same guarded write the dashboard does), replays that repo's git commits from the last 90 days through the real privacy gate, and re-synthesizes the days it touched. Attribution is recomputed from `projects.json` on **every** synthesize run and never frozen to disk, which is why yesterday's focus sessions simply attribute themselves once the project exists.
+
+The dashboard does the same thing: Settings shows a **"Worked on, but not tracked"** card with a one-click adopt, which still goes through the confirm-before-widening step.
+
+What comes back, and what does not:
+
+| Signal | Recoverable after adoption? |
+| --- | --- |
+| Focus sessions, deep work, active file, narration, clipboard, long-runs | **Yes, fully** — captured all along, just unattributed |
+| Git commits | **Yes, fully** — git is the durable store; they are replayed |
+| Working-tree file changes | **No** — never observed, because the folder was outside the allowlist |
+| Uncommitted diffs | **No** (committed ones return with the commits) |
+
+Re-running `adopt` is safe: commits carry a deterministic id, so a second run recovers nothing new instead of duplicating history. Adding a project while capture is running takes effect on the next heartbeat — no restart needed.
 
 ### Run it hands-free (tray + autostart + nightly schedule)
 

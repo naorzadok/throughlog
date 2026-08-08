@@ -18,6 +18,13 @@ heartbeat loop writing ``data/daemon_status.json`` → on Ctrl+C / SIGTERM a sha
 a final status is written and the bus is closed. One source raising never takes the
 supervisor down — the error is recorded and the other sources keep running.
 
+Each source also holds its OWN stop Event, so ``cycle_source`` can restart just one
+of them. That exists because the privacy allowlist is not fixed for the life of the
+process: adopting a project (dashboard, ``tl init``, ``tl adopt``) rewrites
+``projects.json``, and ``RegistryWatcher`` notices on the next heartbeat, rebinds
+``bus.allowlist``/``bus.diff_policy`` and cycles the filesystem watcher onto the new
+roots. Without it a freshly adopted folder stays unwatched until the next restart.
+
 Two optional hotkeys (best-effort, via the ``keyboard`` lib if present):
 ``ctrl+shift+m`` pops a whisper note, ``ctrl+shift+p`` toggles a privacy pause that
 drops events at the emitter until resumed.
@@ -77,6 +84,29 @@ class SourceSpec:
     run: Callable[[Any, threading.Event], None]
 
 
+def fs_git_spec(roots: list[str], *,
+                idle_fn: Callable[[], float] | None = None,
+                exclude_dirs: list[str | Path] | None = None,
+                diff_policy: Any = None) -> SourceSpec | None:
+    """The filesystem-watch spec for `roots`, or None when there is nothing to watch.
+
+    Factored out of ``build_sources`` because the allowlist is not fixed for the
+    life of the process: ``Supervisor.cycle_source`` rebuilds this one spec when
+    ``projects.json`` changes, so a project adopted from the dashboard starts
+    being watched without restarting the daemon."""
+    if not roots:
+        return None
+    idle = idle_fn or os_focus.idle_seconds
+
+    def _human_active() -> bool:
+        return idle() < 5.0                 # input within the last 5s -> human at keyboard
+
+    exclude = list(exclude_dirs or [])
+    return SourceSpec("fs_git", lambda e, stop: fs_git.watch_live(
+        e, roots, stop=stop, human_active_fn=_human_active, exclude=exclude,
+        policy=diff_policy))
+
+
 def build_sources(cfg: dict[str, Any], roots: list[str], *,
                   enable_clipboard: bool = True, enable_agents: bool = True,
                   agent_drop_dir: str | Path | None = None,
@@ -92,7 +122,6 @@ def build_sources(cfg: dict[str, Any], roots: list[str], *,
     idle_threshold = float(cap.get("idle_threshold_sec", 600.0))
     heartbeat = float(cap.get("heartbeat_sec", 2.0))
     clip_interval = float(cap.get("clipboard_check_interval_sec", 3.0))
-    exclude = list(exclude_dirs or [])
 
     specs: list[SourceSpec] = [
         SourceSpec("os_focus", lambda e, stop: os_focus.capture_live(
@@ -101,12 +130,10 @@ def build_sources(cfg: dict[str, Any], roots: list[str], *,
             e, idle_fn, stop=stop, idle_threshold_sec=idle_threshold)),
     ]
 
-    if roots:
-        def _human_active() -> bool:
-            return idle_fn() < 5.0          # input within the last 5s -> human at keyboard
-        specs.append(SourceSpec("fs_git", lambda e, stop: fs_git.watch_live(
-            e, roots, stop=stop, human_active_fn=_human_active, exclude=exclude,
-            policy=diff_policy)))
+    fsg = fs_git_spec(roots, idle_fn=idle_fn, exclude_dirs=exclude_dirs,
+                      diff_policy=diff_policy)
+    if fsg is not None:
+        specs.append(fsg)
 
     if enable_clipboard and cap.get("enable_clipboard", True):
         specs.append(SourceSpec("clipboard", lambda e, stop: intent_bridge.watch_clipboard_live(
@@ -125,35 +152,82 @@ def build_sources(cfg: dict[str, Any], roots: list[str], *,
 class Supervisor:
     def __init__(self, bus: Any, sources: list[SourceSpec], *,
                  status_path: str | Path | None = None, heartbeat_sec: float = 30.0,
-                 paused: threading.Event | None = None) -> None:
+                 paused: threading.Event | None = None,
+                 on_tick: Callable[[], None] | None = None) -> None:
         self.bus = bus
         self.paused = paused or threading.Event()
         self.emitter = ThreadSafeEmitter(bus, paused=self.paused)
         self.sources = list(sources)
         self.status_path = Path(status_path) if status_path else None
         self.heartbeat_sec = float(heartbeat_sec)
+        # `on_tick` runs once per heartbeat on the supervisor's own thread. It is how
+        # config/registry reload is injected without Supervisor knowing about config.
+        self.on_tick = on_tick
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
+        # Each source ALSO gets its own stop Event, so one can be cycled (stopped and
+        # respawned with a new spec) without disturbing the others. The shared
+        # `_stop` still ends everything; per-source events are set alongside it.
+        self._source_stops: dict[str, threading.Event] = {}
+        self._lifecycle = threading.Lock()
         self.started_at = ""
         self.errors: dict[str, str] = {}
 
     # -- lifecycle ---------------------------------------------------------- #
     def start(self) -> None:
         self.started_at = now_iso()
-        for spec in self.sources:
-            t = threading.Thread(target=self._run_source, args=(spec,),
-                                 name=f"tl-{spec.name}", daemon=True)
-            t.start()
-            self._threads.append(t)
+        with self._lifecycle:
+            for spec in self.sources:
+                self._spawn(spec)
 
-    def _run_source(self, spec: SourceSpec) -> None:
+    def _spawn(self, spec: SourceSpec) -> None:
+        """Start one source in its own thread with its own stop Event. Caller holds
+        the lifecycle lock."""
+        stop = threading.Event()
+        if self._stop.is_set():
+            stop.set()                  # shutting down: don't start new work
+        self._source_stops[spec.name] = stop
+        self.errors.pop(spec.name, None)
+        t = threading.Thread(target=self._run_source, args=(spec, stop),
+                             name=f"tl-{spec.name}", daemon=True)
+        t.start()
+        self._threads.append(t)
+
+    def _run_source(self, spec: SourceSpec, stop: threading.Event) -> None:
         try:
-            spec.run(self.emitter, self._stop)
+            spec.run(self.emitter, stop)
         except Exception as exc:        # one bad source never kills the supervisor
             self.errors[spec.name] = f"{type(exc).__name__}: {exc}"
 
+    def cycle_source(self, name: str, spec: SourceSpec | None,
+                     *, timeout: float = 10.0) -> None:
+        """Stop the source named `name` (if running) and start `spec` in its place.
+
+        `spec=None` just retires it — used when the allowlist empties out and there
+        is nothing left to watch. Blocking: the old thread is joined before the new
+        one starts, so two watchers never race on the same roots."""
+        with self._lifecycle:
+            old = self._source_stops.pop(name, None)
+            if old is not None:
+                old.set()
+            self.sources = [s for s in self.sources if s.name != name]
+
+        if old is not None:             # join outside the lock — the driver may be slow
+            for t in list(self._threads):
+                if t.name == f"tl-{name}" and t.is_alive():
+                    t.join(timeout)
+        self._threads = [t for t in self._threads if t.is_alive()]
+
+        if spec is None:
+            return
+        with self._lifecycle:
+            self.sources.append(spec)
+            self._spawn(spec)
+
     def stop(self) -> None:
         self._stop.set()
+        for ev in list(self._source_stops.values()):
+            ev.set()
 
     def join(self, timeout: float | None = 10.0) -> None:
         for t in self._threads:
@@ -201,6 +275,11 @@ class Supervisor:
         try:
             while not self._stop.is_set():
                 self.write_status()
+                if self.on_tick is not None:
+                    try:
+                        self.on_tick()
+                    except Exception as exc:   # a reload failure must never stop capture
+                        self.errors["on_tick"] = f"{type(exc).__name__}: {exc}"
                 self._stop.wait(self.heartbeat_sec)
         except KeyboardInterrupt:
             pass
@@ -247,6 +326,69 @@ def _register_hotkeys(sup: Supervisor) -> bool:
 
 
 # --------------------------------------------------------------------------- #
+# Registry reload — the allowlist is not fixed for the life of the process
+# --------------------------------------------------------------------------- #
+StatFn = Callable[[Path], "tuple[int, int] | None"]
+
+
+def _default_stat(p: Path) -> tuple[int, int] | None:
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+class RegistryWatcher:
+    """Detects edits to `config.json` / `projects.json` by (mtime_ns, size).
+
+    Pure and injectable (`stat_fn`) so the reload logic is testable without touching
+    a real clock or filesystem. A file that does not exist has signature ``None``, so
+    creating or deleting one counts as a change — adopting a project on a machine
+    that had no ``projects.json`` yet is exactly that case."""
+
+    def __init__(self, paths: list[Path] | list[str], *, stat_fn: StatFn | None = None) -> None:
+        self._paths = [Path(p) for p in paths]
+        self._stat = stat_fn or _default_stat
+        self._sig = self._signature()
+
+    def _signature(self) -> tuple[tuple[int, int] | None, ...]:
+        return tuple(self._stat(p) for p in self._paths)
+
+    def changed(self) -> bool:
+        """True exactly once per distinct change; updates the stored signature."""
+        sig = self._signature()
+        if sig == self._sig:
+            return False
+        self._sig = sig
+        return True
+
+
+def _reload_registry(sup: Supervisor, bus: EventBus, *, exclude_dirs: list[Path],
+                     log: Callable[[str], None] | None = None) -> list[Path]:
+    """Re-read config + projects, swap the live allowlist/diff-policy, and cycle the
+    filesystem watcher onto the new roots. Returns the new roots.
+
+    `EventBus.allowlist` and `.diff_policy` are read fresh on every ``emit``, so a
+    single attribute rebind is enough to move the boundary — and rebinding beats
+    mutating because ``Allowlist`` normalizes its roots in ``__init__``, keeping the
+    invariant "the allowlist is exactly what projects.json says" literally true."""
+    cfg = cfgmod.load_config() if cfgmod.CONFIG_PATH.exists() else {}
+    projects = cfgmod.load_projects() if cfgmod.PROJECTS_PATH.exists() else []
+
+    roots = cfgmod.allowlist_roots(cfg, projects)
+    policy = cfgmod.diff_policy_from(cfg, projects)
+    bus.allowlist = Allowlist(roots)
+    bus.diff_policy = policy
+
+    sup.cycle_source("fs_git", fs_git_spec(
+        [str(r) for r in roots], exclude_dirs=list(exclude_dirs), diff_policy=policy))
+    if log is not None:
+        log(f"[tl] registry reloaded — allowlist roots: {len(roots)}")
+    return roots
+
+
+# --------------------------------------------------------------------------- #
 # Runtime construction (shared by the CLI entry and the tray UI)
 # --------------------------------------------------------------------------- #
 @dataclass
@@ -265,6 +407,7 @@ def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
                   cfg: dict[str, Any] | None = None,
                   projects: list[dict[str, Any]] | None = None) -> Runtime:
     """Resolve config -> allowlist -> bus -> sources -> Supervisor (not started)."""
+    _explicit_cfg = cfg is not None or projects is not None
     cfg = cfg if cfg is not None else (
         cfgmod.load_config() if cfgmod.CONFIG_PATH.exists() else {})
     projects = projects if projects is not None else (
@@ -288,6 +431,20 @@ def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
 
     sup = Supervisor(bus, sources, status_path=ddir / "daemon_status.json",
                      heartbeat_sec=heartbeat_sec)
+
+    # Adopting a project from the dashboard rewrites projects.json; without this the
+    # new folder stays unwatched until the daemon is restarted, which reads as "the
+    # tool is broken". Only wire it up when we own config resolution (`cfg`/`projects`
+    # passed in explicitly means a test/simulator harness, which must stay hermetic).
+    if not _explicit_cfg:
+        watcher = RegistryWatcher([cfgmod.CONFIG_PATH, cfgmod.PROJECTS_PATH])
+
+        def _on_tick() -> None:
+            if watcher.changed():
+                _reload_registry(sup, bus, exclude_dirs=[ddir, journal_dir], log=print)
+
+        sup.on_tick = _on_tick
+
     return Runtime(sup, bus, roots, journal_dir, ddir)
 
 

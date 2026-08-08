@@ -261,9 +261,16 @@ class FileChurnFilter:
 
 def make_git_commit(repo: str, author: str, message: str, ts: str,
                     files: list[str] | None = None,
-                    actor_config: ActorConfig | None = None) -> NormalizedEvent:
+                    actor_config: ActorConfig | None = None,
+                    event_id: str | None = None) -> NormalizedEvent:
     """Build a GIT_COMMIT event with the actor resolved from the author. ``repo``
-    is the path the gate allowlist-checks."""
+    is the path the gate allowlist-checks.
+
+    ``event_id`` overrides the schema's uuid4 default. Live capture leaves it None
+    (every observation is genuinely new), but a *replay* of history — ``tl adopt``
+    backfilling from ``git log`` — must key on the commit sha instead, so that
+    adopting the same range twice de-dups in ``timeline.reconcile`` rather than
+    importing the whole history again."""
     cfg = actor_config or ActorConfig()
     actor = classify_author(author, cfg) or "human"   # commits default to human
     e = make_event(GIT_COMMIT, kind="git", adapter="fs_git", ts_wall=ts,
@@ -271,6 +278,8 @@ def make_git_commit(repo: str, author: str, message: str, ts: str,
                             "actor": actor, "files": files or []})
     e.attribution.method = "git_author"
     e.attribution.confidence = 0.95 if classify_author(author, cfg) else 0.5
+    if event_id:
+        e.event_id = event_id
     return e
 
 

@@ -494,6 +494,93 @@ def timeline_events(data_dir_path: Path, date_key: str) -> list[Any]:
     return events
 
 
+def untracked_work(data_dir_path: Path, cfg: dict[str, Any],
+                   projects: list[dict[str, Any]], *, days: int = 30,
+                   min_seconds: float = 900.0, limit: int = 5) -> list[Any]:
+    """Folders (or editor workspaces) with recorded focus time that no project covers.
+
+    Reads only events already on the log — this surfaces work, it never widens
+    capture. Bounded on purpose: it runs on every Settings render, so it looks at the
+    most recent ``days`` day-files rather than the whole corpus, and the answer only
+    ever concerns work recent enough to still be worth adopting. Degrades to ``[]`` on
+    any read problem — a suggestion card must never be able to break Settings."""
+    from throughlog import adopt as adoptmod
+    from throughlog.config import allowlist_roots
+    from throughlog.privacy.allowlist import Allowlist
+    from throughlog.timeline import load_jsonl
+
+    try:
+        files = sorted((Path(data_dir_path) / "events").glob("*.jsonl"))[-max(1, days):]
+        raw: list[dict] = []
+        for p in files:
+            raw.extend(load_jsonl(p))
+        if not raw:
+            return []
+        allow = Allowlist([str(r) for r in allowlist_roots(cfg, projects)])
+        return adoptmod.suggest_untracked(
+            raw, allow, min_seconds=min_seconds, limit=limit,
+            search_roots=adoptmod.search_roots_from(projects),
+            known_names=adoptmod.tracked_names(projects))
+    except Exception:
+        return []
+
+
+def _project_for_folder(folder: str, projects: list[dict[str, Any]]) -> dict[str, Any]:
+    """The tracked project whose signal paths cover ``folder``, or ``{}``.
+
+    Matched through ``Allowlist`` rather than string equality so a re-add resolves
+    the same way capture does — case and separator normalization on Windows, and a
+    subdirectory of a tracked path counting as covered by it. The containment runs in
+    that direction only: a *parent* of a tracked folder is not that project."""
+    from throughlog.privacy.allowlist import Allowlist
+    try:
+        want = str(Path(folder).expanduser().resolve())
+    except OSError:
+        return {}
+    for p in projects:
+        paths = [str(sp) for sp in (p.get("signals", {}) or {}).get("paths", []) or []]
+        if paths and Allowlist(paths).allows(want):
+            return p
+    return {}
+
+
+def backfill_project(entry: dict[str, Any], cfg: dict[str, Any],
+                     projects: list[dict[str, Any]], data_dir_path: Path) -> int:
+    """Replay a just-adopted project's git commits through the real bus.
+
+    Cheap enough to run inside the POST: one bounded ``git log`` subprocess and a
+    handful of ``bus.emit`` calls. Re-synthesis deliberately does *not* happen here —
+    with an LLM it can take minutes, and a browser request is the wrong place for it,
+    so the banner tells the user the recovered commits land at the next synthesis.
+
+    ``projects`` must already contain ``entry``: the allowlist is derived from it, and
+    the replayed commits are gated like any other event, so a stale registry would
+    drop every one of them. Returns commits recovered; never raises — a failed replay
+    must not undo an otherwise-successful project add."""
+    from throughlog import adopt as adoptmod
+    from throughlog.bus import EventBus
+    from throughlog.config import allowlist_roots, diff_policy_from
+    from throughlog.privacy.allowlist import Allowlist
+
+    try:
+        repos = adoptmod.repos_for_project(entry)
+        if not repos:
+            return 0
+        ddir = Path(data_dir_path)
+        bus = EventBus(ddir / "events",
+                       Allowlist([str(r) for r in allowlist_roots(cfg, projects)]),
+                       diff_policy=diff_policy_from(cfg, projects),
+                       diffs_dir=ddir / "diffs")
+        try:
+            res = adoptmod.backfill_commits(bus.emit, repos, events_dir=ddir / "events",
+                                            project_id=str(entry.get("id", "")))
+        finally:
+            bus.close()
+        return res.commits_emitted
+    except Exception:
+        return 0
+
+
 def read_diff(data_dir_path: Path, ref: str) -> str:
     """Return the scrubbed sidecar diff for ``ref`` (a sha256), or "" if missing or
     tampered. The filename IS the content hash, so we re-verify before rendering —
@@ -905,10 +992,51 @@ def _mode_notice(mode: str, llm: dict[str, Any]) -> str:
     return ""
 
 
+def untracked_card_html(suggestions: list[Any], token: str) -> str:
+    """Work already in the log that belongs to no project, with a one-click adopt.
+
+    Rendered inside the Projects card. The two kinds stay apart for the same reason
+    the CLI keeps them apart: a resolved folder is a real path the button can submit
+    verbatim, while an unresolved editor-workspace name is real evidence with an
+    unknown location — so it is reported, not offered.
+
+    The button posts to the same ``/settings/project`` endpoint as the manual adder,
+    so adopting from here still goes through the confirm-before-widening
+    interstitial. Discovery must not become a shortcut around consent."""
+    if not suggestions:
+        return ""
+    from throughlog.adopt import _span
+
+    rows = []
+    for s in suggestions:
+        meta = (f"{_span(s.seconds)} over {len(s.days)} day(s), "
+                f"{s.sessions} session(s)")
+        if getattr(s, "resolved", True):
+            root_q = html.escape(s.root, quote=True)
+            action = (
+                '<form method="post" action="/settings/project" style="margin:0">'
+                + _hidden_token(token) +
+                f'<input type="hidden" name="folder" value="{root_q}">'
+                '<button class="btn">Track &amp; recover</button></form>')
+        else:
+            meta += " — location unknown"
+            action = '<span class="meta">add it by folder below</span>'
+        rows.append(f'<div class="proj"><div><b>{html.escape(s.root)}</b>'
+                    f'<div class="meta">{html.escape(meta)}</div></div>{action}</div>')
+    return (
+        '<h3 class="sech" style="font-size:14px">Worked on, but not tracked</h3>'
+        '<p class="empty" style="font-size:13px">Focus time already on disk that '
+        'belongs to no project. Tracking one registers the folder, replays its git '
+        'commits from the last 90 days, and re-attributes those days on the next '
+        'synthesis. Working-tree file changes from before adoption were never '
+        'observed and do not come back.</p>' + "".join(rows))
+
+
 def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
                   token: str, key_set: bool = False,
                   automation: dict[str, Any] | None = None, saved: str = "",
-                  added: str = "", error: str = "", note: str = "") -> str:
+                  added: str = "", error: str = "", note: str = "",
+                  untracked: list[Any] | None = None, recovered: int = 0) -> str:
     """The settings screen: LLM, privacy toggles, automation (autostart + nightly
     synthesis), and a merge-only project adder. The API key is write-only — never
     rendered back, only a "set" hint."""
@@ -941,8 +1069,13 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
     elif saved:
         banner = f'<p class="ok">Saved {html.escape(saved)} settings.</p>'
     elif added:
+        # The recovery count is the whole point of adopting late, so it is stated
+        # here rather than left for the user to discover in the journal.
+        extra = (f" Replayed {recovered} past commit(s) from git — they appear in the "
+                 f"journal after the next synthesis." if recovered else "")
         banner = (f'<p class="ok">Added project '
-                  f'<code>{html.escape(added)}</code> — now being observed.</p>')
+                  f'<code>{html.escape(added)}</code> — now being observed.'
+                  f'{html.escape(extra)}</p>')
 
     key_hint = ("•••• key is set (leave blank to keep it)"
                 if key_set else "paste your OpenRouter / OpenAI-compatible key")
@@ -1146,6 +1279,7 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         'observable. Adding one widens the privacy allowlist — you\'ll confirm first. '
         '"Synthesize on" spreads projects\' LLM calls across the week — the deterministic '
         'archive still updates every night.</p>' + proj_list +
+        untracked_card_html(untracked or [], token) +
         '<form method="post" action="/settings/init" style="margin-top:14px">'
         + _hidden_token(token) +
         _checkbox("llm_enrich", "Use the LLM to fill in keywords &amp; description for new "
@@ -1457,14 +1591,18 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
             self._page("Overview", body, active="overview")
 
         def _render_settings(self, *, saved: str = "", added: str = "",
-                             error: str = "", note: str = "", code: int = 200) -> None:
+                             error: str = "", note: str = "", recovered: int = 0,
+                             code: int = 200) -> None:
             from throughlog import appconfig
             cfg = self._cfg()
+            plist = _safe_load_projects()
             self._page("Settings",
-                       settings_html(cfg, _safe_load_projects(), token=token,
+                       settings_html(cfg, plist, token=token,
                                      key_set=appconfig.key_is_set(cfg),
                                      automation=automation_state(),
-                                     saved=saved, added=added, error=error, note=note),
+                                     saved=saved, added=added, error=error, note=note,
+                                     untracked=untracked_work(data_dir_path, cfg, plist),
+                                     recovered=recovered),
                        active="settings", code=code)
 
         # -- GET ------------------------------------------------------------ #
@@ -1484,8 +1622,13 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                                active="timeline")
                 elif path == "/settings":
                     qs = parse_qs(u.query)
+                    try:                       # query strings are user-editable
+                        rec = max(0, int(qs.get("recovered", ["0"])[0]))
+                    except ValueError:
+                        rec = 0
                     self._render_settings(saved=qs.get("saved", [""])[0],
-                                          added=qs.get("added", [""])[0])
+                                          added=qs.get("added", [""])[0],
+                                          recovered=rec)
                 elif path.startswith("/project/"):
                     pid = unquote(path[len("/project/"):])
                     name = registry.get(pid, pid)
@@ -1780,8 +1923,20 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
             # resolves. The model never sets paths, so the allowlist stays deterministic.
             cfg = self._cfg()
             client = _llm_client(cfg) if appconfig.init_enrich_enabled(cfg) else None
-            entry = appconfig.add_project(folder, client=client)
-            self._redirect(f"/settings?added={quote(entry['id'])}")
+            try:
+                entry = appconfig.add_project(folder, client=client)
+            except ValueError as exc:
+                if not str(exc).startswith("Already tracked"):
+                    raise                      # do_POST renders validation errors
+                # Re-adding a tracked folder is how you ask for its history again, so
+                # it reclaims rather than errors — the same thing `tl adopt` does.
+                entry = _project_for_folder(folder, _safe_load_projects())
+            # Reload the registry *before* backfilling: the allowlist is derived from
+            # it, and the replayed commits are gated like any other event.
+            recovered = backfill_project(entry, cfg, _safe_load_projects(),
+                                         data_dir_path) if entry else 0
+            self._redirect(f"/settings?added={quote(str(entry.get('id', folder)))}"
+                           f"&recovered={recovered}")
 
         def _handle_scan(self, root: str, *, confirmed: bool) -> None:
             from throughlog import appconfig

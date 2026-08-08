@@ -305,6 +305,171 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_raw_events(events_dir: Path) -> list[dict]:
+    """Every persisted event dict under `events_dir`, un-reconciled.
+
+    `adopt`'s analysis works on raw dicts (it only reads type/payload/ts_wall) and
+    wants every copy, so it deliberately skips the reconcile step `gather_events`
+    does — de-duplication would not change any answer here."""
+    from throughlog.timeline import load_jsonl
+    raw: list[dict] = []
+    for p in sorted(events_dir.glob("*.jsonl")):
+        raw.extend(load_jsonl(p))
+    return raw
+
+
+def cmd_adopt(args: argparse.Namespace) -> int:
+    """Adopt a project after the fact and reclaim the history that survives.
+
+    Two halves, because untracked work fails at two different layers. Commits were
+    never captured but git still has them, so they are replayed through the bus.
+    Focus/narration/clipboard *were* captured all along (the gate path-checks only
+    FILE_CHANGE/GIT_COMMIT) but belonged to no project — and attribution is
+    recomputed from projects.json on every synthesize run, so re-running synthesis
+    over the affected days is the whole fix. Working-tree churn from before adoption
+    was never observed and does not come back; `format_result` says so out loud."""
+    from throughlog import adopt as adoptmod
+    from throughlog import appconfig
+    from throughlog import config as cfgmod
+    from throughlog.bus import EventBus
+    from throughlog.privacy.allowlist import Allowlist
+
+    cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
+
+    # Register first: adding the folder to projects.json is what puts it in the
+    # allowlist, and the backfill below is gated on that. Already-tracked is not an
+    # error — re-adopting to pick up newer commits is a normal thing to do.
+    if args.path:
+        folder = Path(args.path).expanduser()
+        try:
+            entry = appconfig.add_project(folder)
+            print(f"[tl] now tracking {entry['id']} -> {folder}")
+        except ValueError as exc:
+            if not str(exc).startswith("Already tracked"):
+                print(f"[tl] {exc}")
+                return 1
+            print(f"[tl] {exc} — reclaiming its history anyway.")
+
+    projects = load_projects()                  # re-read: add_project just wrote it
+    if args.project:
+        targets = [p for p in projects if p.get("id") == args.project]
+        if not targets:
+            print(f"[tl] no project with id {args.project!r} in projects.json.")
+            return 1
+    elif args.path:
+        want = str(Path(args.path).expanduser().resolve())
+        allow = Allowlist([want])
+        targets = [p for p in projects
+                   if any(allow.allows(str(sp))
+                          for sp in (p.get("signals", {}) or {}).get("paths", []) or [])]
+    else:
+        print("[tl] adopt needs --path <folder> or --project <id>. "
+              "Run `tl suggest` to see folders with work but no project.")
+        return 1
+
+    paths = [sp for p in targets
+             for sp in (p.get("signals", {}) or {}).get("paths", []) or []]
+    repos = [r for p in targets for r in adoptmod.repos_for_project(p)]
+    ddir = cfgmod.data_dir(cfg)
+    events_dir = ddir / "events"
+
+    # Replay the commits through the real bus, so a backfilled commit is gated,
+    # scrubbed and stamped exactly like a live one.
+    if repos:
+        roots = cfgmod.allowlist_roots(cfg, projects)
+        bus = EventBus(events_dir, Allowlist([str(r) for r in roots]),
+                       diff_policy=cfgmod.diff_policy_from(cfg, projects),
+                       diffs_dir=ddir / "diffs")
+        try:
+            res = adoptmod.backfill_commits(
+                bus.emit, repos, events_dir=events_dir,
+                since_days=args.since_days, since=args.since,
+                project_id=targets[0].get("id", ""))
+        finally:
+            bus.close()
+    else:
+        res = adoptmod.AdoptResult(project_id=targets[0].get("id", ""))
+        print("[tl] no git repo among this project's paths — nothing to replay. "
+              "(Focus time already on disk is still re-attributed below.)")
+    print(adoptmod.format_result(res))
+
+    if args.no_resynth:
+        print("[tl] --no-resynth: skipping re-attribution. Run "
+              "`tl synthesize` to pick up the recovered history.")
+        return 0
+
+    days = set(res.days)
+    if paths:
+        days |= adoptmod.touched_days(
+            _load_raw_events(events_dir), Allowlist(paths),
+            search_roots=adoptmod.search_roots_from(targets))
+    if not days:
+        print("[tl] no days to re-synthesize.")
+        return 0
+
+    client = build_client(cfg, enable=args.llm)
+    if client is not None and len(days) > 30:
+        print(f"[tl] warning: --llm over {len(days)} days is a lot of model calls — "
+              f"narrow it with --since if that is not what you want.")
+
+    from dataclasses import replace
+    options = synthesis_options_from(cfg)
+    if client is None:
+        # Deterministic re-synthesis is *repair*, not a rebuild: it re-attributes the
+        # events and rewrites archive.md, and must not damage prose it cannot
+        # regenerate. skip_unchanged off (its reused daily paragraph would re-prepend
+        # an old day into daily.md) and summaries off (a keyless period rollup would
+        # overwrite an LLM-written retrospective with a deterministic concat).
+        options = replace(options, skip_unchanged=False, summary_cadence="off")
+
+    journal_dir = BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
+    print(f"[tl] re-synthesizing {len(days)} day(s) (llm={'on' if client else 'off'}) "
+          f"-> {journal_dir}")
+    reattributed = 0
+    for day in sorted(days):
+        events = gather_events([events_dir / f"{day}.jsonl"])
+        if not events:
+            continue
+        today = f"{day[:4]}-{day[4:6]}-{day[6:8]}" if len(day) == 8 else day
+        run_pipeline(events, projects, journal_dir=journal_dir,
+                     client=client, today=today, options=options)
+        hit = sum(1 for e in events
+                  if e.attribution and e.attribution.project_id in
+                  {p.get("id") for p in targets})
+        reattributed += hit
+        print(f"  {day}: {len(events)} event(s), {hit} attributed to this project")
+    print(f"[tl] done — {reattributed} event(s) now belong to "
+          f"{', '.join(p.get('id', '?') for p in targets)}.")
+    return 0
+
+
+def cmd_suggest(args: argparse.Namespace) -> int:
+    """Name folders with real work but no project, so adoption is prompted.
+
+    Reads only events already on the log — no new capture surface. Today the tool
+    silently declines to watch an untracked folder *and* silently fails to mention
+    it; this closes that loop."""
+    from throughlog import adopt as adoptmod
+    from throughlog import config as cfgmod
+    from throughlog.privacy.allowlist import Allowlist
+
+    cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
+    projects = load_projects()
+    events_dir = cfgmod.data_dir(cfg) / "events"
+    if not events_dir.is_dir():
+        print(f"[tl] no captured events under {events_dir} — run `tl up` first.")
+        return 0
+
+    allow = Allowlist([str(r) for r in cfgmod.allowlist_roots(cfg, projects)])
+    suggestions = adoptmod.suggest_untracked(
+        _load_raw_events(events_dir), allow,
+        min_seconds=max(0.0, args.min_minutes) * 60.0, limit=args.limit,
+        search_roots=adoptmod.search_roots_from(projects),
+        known_names=adoptmod.tracked_names(projects))
+    print(adoptmod.format_suggestions(suggestions))
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     """Serve the local dashboard over the already-synthesized journal."""
     from throughlog.server import serve, DEFAULT_PORT
@@ -1082,6 +1247,34 @@ def build_parser() -> argparse.ArgumentParser:
                      help="enrich each discovered repo via one metadata-only LLM call "
                           "(structure + README only; needs a key)")
     ini.set_defaults(func=cmd_init)
+
+    ad = sub.add_parser("adopt",
+                        help="track a project after the fact and reclaim its history")
+    ad_who = ad.add_mutually_exclusive_group()
+    ad_who.add_argument("--path", metavar="FOLDER",
+                        help="folder to start tracking (registered if new, then adopted)")
+    ad_who.add_argument("--project", metavar="ID",
+                        help="an id already in projects.json")
+    from throughlog.adopt import DEFAULT_SINCE_DAYS   # stdlib-only; keeps help in sync
+    ad.add_argument("--since-days", type=int, default=DEFAULT_SINCE_DAYS, metavar="N",
+                    help=f"how far back to replay commits (default {DEFAULT_SINCE_DAYS} days)")
+    ad.add_argument("--since", metavar="WHEN",
+                    help="explicit git --since window (e.g. '2026-01-01'); overrides --since-days")
+    ad.add_argument("--llm", action="store_true",
+                    help="write model prose while re-synthesizing. Default is deterministic: "
+                         "it re-attributes the events and rebuilds archive.md, and leaves "
+                         "existing prose untouched — the next nightly run writes it")
+    ad.add_argument("--no-resynth", action="store_true",
+                    help="replay commits only; skip re-attributing the affected days")
+    ad.set_defaults(func=cmd_adopt)
+
+    sg = sub.add_parser("suggest",
+                        help="list folders with recorded work that no project covers")
+    sg.add_argument("--min-minutes", type=float, default=10.0, metavar="M",
+                    help="ignore folders with less than M minutes of focus (default 10)")
+    sg.add_argument("--limit", type=int, default=20, metavar="N",
+                    help="max folders to list (default 20)")
+    sg.set_defaults(func=cmd_suggest)
 
     sv = sub.add_parser("serve", help="serve the local dashboard over the journal")
     sv.add_argument("--host", default="127.0.0.1", help="bind host (default 127.0.0.1)")
