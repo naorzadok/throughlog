@@ -47,6 +47,17 @@ DIFF_DIGESTED = "diff_digested"
 COMMIT_BODY_CAPTURED = "commit_body_captured"
 DIFFSTAT_CAPTURED = "diffstat_captured"
 CLIPBOARD_PREVIEW = "clipboard_preview"
+# An agent report arrived carrying gate-derived keys it cannot have earned
+# (`diff_digest`, `diff_ref`, ...). They were discarded; a first-party report has
+# its digest re-derived afterwards from a diff this gate scrubbed itself.
+AGENT_CLAIM_DISCARDED = "agent_claim_discarded"
+# ...and the counterpart: this report came in over a local, first-party transport,
+# so it was eligible for the same body/digest retention a local commit gets. The
+# code is what makes the trust split visible in `--audit` rather than implied.
+# Deliberately NOT named after the `_first_party` transient: that marker must never
+# appear in a persisted event, and a code containing it as a substring would make
+# "grep the store for the marker" answer yes on every upgraded report.
+AGENT_LOCAL_TRANSPORT = "agent_local_transport"
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,28 @@
+{
+  "name": "p6_agent_local_hook_digest",
+  "description": "Phase 2.4 — the first half of the transport trust split. The SAME report as p7, ingested from the LOCAL DROP FOLDER instead of over the network: your own Claude Code hook writing to a filesystem path only local processes can write. It now earns what a local commit earns — a scrubbed body and a structural diff_digest naming the symbols it touched. Everything else still holds: the diff text itself is never persisted (digest-only policy, so no diff_ref and no sidecar), and the committed API key is scrubbed by the same redactors, because the digest is derived AFTER the scrub and cannot see anything the scrub removed.",
+  "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
+  "diff_policy": {"diff_digest": true, "commit_body": true},
+  "agents": {
+    "now": "2026-06-21T12:00:00+03:00",
+    "first_party": true,
+    "trusted_identities": ["agent:claude-1"],
+    "reports": [
+      {"type": "AGENT_REPORT", "source": {"kind": "agent", "adapter": "agent_ingest", "identity": "agent:claude-1", "session_id": "s1"}, "ts_wall": "2026-06-21T11:30:00+03:00",
+       "payload": {"summary": "tightened the local-endpoint check",
+                   "repo": "C:/Users/dev/Desktop/projects/throughlog",
+                   "body": "Reject a non-loopback local_endpoint at resolution time.",
+                   "diff_digest": {"files": [{"path": "totally/made/up.py", "added": 9999, "removed": 0, "symbols": ["spoofed_symbol"], "kind": "code"}]},
+                   "diff": "diff --git a/throughlog/llm/local.py b/throughlog/llm/local.py\n@@ -10,6 +10,9 @@\n+def _loopback_host(endpoint):\n+    api_key = \"sk-ant-api03-LEAK1234567890abcdefGHIJ\"\n+    return True\n"}}
+    ]
+  },
+  "expect": {
+    "written": 1,
+    "persisted_present": ["tightened the local-endpoint check", "_loopback_host",
+                          "non-loopback local_endpoint", "diff_digest"],
+    "persisted_absent": ["sk-ant-api03-LEAK", "return True", "diff_ref", "_diff_clean",
+                         "spoofed_symbol", "totally/made/up.py"],
+    "redactions_any": ["agent_local_transport", "agent_claim_discarded",
+                       "diff_digested", "commit_body_captured"]
+  }
+}

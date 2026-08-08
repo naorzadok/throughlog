@@ -4,18 +4,27 @@ gate(event, allowlist, policy=DEFAULT_POLICY, app_policy=DEFAULT_APP_POLICY)
     -> NormalizedEvent (stamped) | Dropped
 
 Deterministic. Runs:
+  0. consume the ``_first_party`` transient (see FIRST_PARTY_KEY),
   1. allowlist check on path-bearing event types,
   1b. (opt-in, default OFF) sensitive-app denylist — a denied focus/deep-work
       session is anonymized to a duration-only time block rather than dropped,
   2. clipboard typing (never store raw; drop credential-shaped) + optional preview,
+  2b. discard gate-derived claims (``diff_digest``/``diff_ref``/...) from every
+      AGENT_REPORT — the gate makes those claims, senders do not,
   3a. (opt-in, default OFF) diff/digest/body/diffstat capture — per-file scrub for
-      FILE_CHANGE/GIT_COMMIT only; the structural ``diff_digest`` (names + counts,
-      never a code line) and the scrubbed diff itself are separately switchable,
-      and the diff is parked on the transient ``_diff_clean`` key for the bus to
-      sidecar,
+      FILE_CHANGE/GIT_COMMIT, plus a *first-party* AGENT_REPORT; the structural
+      ``diff_digest`` (names + counts, never a code line) and the scrubbed diff
+      itself are separately switchable, and the diff is parked on the transient
+      ``_diff_clean`` key for the bus to sidecar,
   3. content-field stripping (metadata-by-default) for everything not kept above,
   4. recursive redaction of every remaining string value (secrets + home paths),
   5. privacy audit stamp.
+
+The agent-report trust split is by **transport, not by content**: a report read
+from the local drop folder (a path only local processes can write) is treated like
+a local commit, and a report that arrived over HTTP/relay/sync is fully stripped —
+the relay gates with DEFAULT_POLICY and never honors a sender toggle. Nothing in
+the payload participates in that decision.
 
 With the DEFAULT (capture-off) policies, steps 1b and 3a are no-ops and behavior is
 byte-identical to before those features existed: any ``diff``/``body`` field is
@@ -27,8 +36,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from throughlog.schema import (NormalizedEvent, Privacy, now_iso, CLIPBOARD, DEEP_WORK,
-                               FILE_CHANGE, FOCUS_SESSION, GIT_COMMIT, SHELL_COMMAND)
+from throughlog.schema import (NormalizedEvent, Privacy, now_iso, AGENT_REPORT, CLIPBOARD,
+                               DEEP_WORK, FILE_CHANGE, FOCUS_SESSION, GIT_COMMIT,
+                               SHELL_COMMAND)
 from throughlog.privacy.allowlist import Allowlist
 from throughlog.privacy import redactors
 from throughlog.privacy import app_policy as ap
@@ -52,13 +62,35 @@ _PATH_GATED: dict[str, str] = {FILE_CHANGE: "path", GIT_COMMIT: "repo",
 # unattended background process, not something a person is looking at.
 _ANONYMIZABLE_TYPES = frozenset({FOCUS_SESSION, DEEP_WORK})
 
-# Only first-party local file/commit events may ever retain a diff/body. An
-# AGENT_REPORT is the spoof surface and must NEVER get the retention upgrade
-# (V-07) — it falls through to the content strip regardless of the toggle.
+# Only first-party local events may ever retain a diff/body. These two are
+# first-party by construction — they are produced by an adapter running on this
+# machine, so there is no sender to distrust.
 _DIFF_AWARE_TYPES = frozenset({FILE_CHANGE, GIT_COMMIT})
+
+# An AGENT_REPORT is the spoof surface, so it joins them ONLY when the ingest path
+# marked it first-party (see FIRST_PARTY_KEY) — that marker is set by the local
+# drop-folder reader and by nothing else, so a report over HTTP/relay/sync falls
+# through to the content strip exactly as it always did.
+#
+# The transient the ingest path uses to say "this arrived over a local transport".
+# A transient (`_`-prefixed) key is the right channel because `schema.to_dict`
+# refuses to serialize one and `schema.from_dict` refuses to deserialize one, so
+# it is *provably* process-local: a sender cannot put it in a report, which is the
+# difference between a trust decision and a field an attacker controls. The gate
+# consumes it — it is popped before anything else runs, so it can never be
+# persisted even by a future writer that forgets the transient rule.
+FIRST_PARTY_KEY = "_first_party"
 
 # Raw content fields that are stripped entirely (metadata-by-default).
 _CONTENT_DROP_KEYS = ("content", "file_contents", "diff", "body", "text_full", "snippet_full")
+
+# Payload keys the GATE writes itself, as its own claim about content it scrubbed.
+# On an AGENT_REPORT they are sender-supplied by definition and, once persisted,
+# indistinguishable from the real thing — a spoofed `diff_digest` reads as a
+# verified structural summary, a spoofed `diff_ref` points at somebody else's
+# sidecar. They are discarded from every agent report; a first-party one gets a
+# genuine digest back in step 3a, derived from a diff this gate scrubbed itself.
+_GATE_DERIVED_KEYS = ("diff_digest", "diff_ref", "diff_lines", "diff_truncated")
 
 
 @dataclass
@@ -141,6 +173,12 @@ def gate(event: NormalizedEvent, allowlist: Allowlist,
          app_policy: AppPolicy = DEFAULT_APP_POLICY) -> NormalizedEvent | Dropped:
     redactions: set[str] = set()
 
+    # 0. Consume the first-party marker. Popped first and unconditionally: it is a
+    #    transient, so it must not reach step 4's redaction walk or any writer, and
+    #    reading it here (rather than from a parameter) is what keeps the gate's
+    #    signature — and every custom `gate_fn` and test emitter — unchanged.
+    first_party = event.payload.pop(FIRST_PARTY_KEY, False) is True
+
     # 1. Allowlist — path-gated event types must resolve to an allowed path.
     path_key = _PATH_GATED.get(event.type)
     if path_key is not None:
@@ -182,10 +220,29 @@ def gate(event: NormalizedEvent, allowlist: Allowlist,
                 event.payload["preview"] = preview
                 redactions.update(preds)
 
-    # 3a. Opt-in diff/body/diffstat capture (FIRST-PARTY file/commit events only).
+    # 2b. An agent report never keeps a claim the gate is supposed to make about it.
+    #     This runs for EVERY agent report, first-party or not, and before step 3a —
+    #     so a first-party report's digest is the one derived below from a diff this
+    #     gate scrubbed, and an untrusted report simply has none. Unconditional
+    #     because a `diff_digest` on a report with no `diff` would otherwise sail
+    #     past step 3a untouched.
+    if event.type == AGENT_REPORT:
+        if any(k in event.payload for k in _GATE_DERIVED_KEYS):
+            for k in _GATE_DERIVED_KEYS:
+                event.payload.pop(k, None)
+            redactions.add(dp.AGENT_CLAIM_DISCARDED)
+        if first_party:
+            redactions.add(dp.AGENT_LOCAL_TRANSPORT)
+
+    # 3a. Opt-in diff/body/diffstat capture. First-party events only: the two local
+    #     adapter types always, and an agent report only when the ingest path marked
+    #     it first-party — a local hook writing to the drop folder is as trustworthy
+    #     as the commit watcher, and treating it like an anonymous remote sender was
+    #     defeating the product's own agent-oversight goal.
     #     With DEFAULT_POLICY this whole block is skipped -> identical to before.
     kept_keys: set[str] = set()
-    if policy.diff_aware and event.type in _DIFF_AWARE_TYPES:
+    if policy.diff_aware and (event.type in _DIFF_AWARE_TYPES
+                              or (first_party and event.type == AGENT_REPORT)):
         body = event.payload.get("body")
         if policy.wants_body and isinstance(body, str) and body:
             cleaned, reds = redactors.scrub(body)

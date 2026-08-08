@@ -1,0 +1,27 @@
+{
+  "name": "p7_agent_remote_still_stripped",
+  "description": "Phase 2.4 — the other half, and the one that matters. Byte-for-byte the SAME report as p6 under the SAME capture-on policy, but arriving over the network (HTTP endpoint / relay / sync) instead of the local drop folder. Nothing is retained: no body, no diff, and — the gap this phase closed — no diff_digest either. A digest is a claim the gate makes about text it scrubbed itself; a sender-supplied one is indistinguishable from a real one once persisted, so it is discarded rather than tallied. Only what an agent report is *for* survives: its own summary.",
+  "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
+  "diff_policy": {"diff_digest": true, "commit_body": true},
+  "agents": {
+    "now": "2026-06-21T12:00:00+03:00",
+    "trusted_identities": ["agent:claude-1"],
+    "reports": [
+      {"type": "AGENT_REPORT", "source": {"kind": "agent", "adapter": "agent_ingest", "identity": "agent:claude-1", "session_id": "s1"}, "ts_wall": "2026-06-21T11:30:00+03:00",
+       "payload": {"summary": "tightened the local-endpoint check",
+                   "repo": "C:/Users/dev/Desktop/projects/throughlog",
+                   "body": "Reject a non-loopback local_endpoint at resolution time.",
+                   "diff_digest": {"files": [{"path": "totally/made/up.py", "added": 9999, "removed": 0, "symbols": ["spoofed_symbol"], "kind": "code"}]},
+                   "diff": "diff --git a/throughlog/llm/local.py b/throughlog/llm/local.py\n@@ -10,6 +10,9 @@\n+def _loopback_host(endpoint):\n+    api_key = \"sk-ant-api03-LEAK1234567890abcdefGHIJ\"\n+    return True\n"}}
+    ]
+  },
+  "expect": {
+    "written": 1,
+    "persisted_present": ["tightened the local-endpoint check"],
+    "persisted_absent": ["sk-ant-api03-LEAK", "_loopback_host", "return True",
+                         "non-loopback local_endpoint", "diff_digest", "diff_ref",
+                         "_diff_clean", "spoofed_symbol", "totally/made/up.py"],
+    "redactions_any": ["agent_claim_discarded", "content_stripped"],
+    "sidecar_absent": ["sk-ant-api03-LEAK"]
+  }
+}

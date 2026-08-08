@@ -190,14 +190,21 @@ def _run_shell(spec: dict, bus: EventBus) -> None:
 
 
 def _run_agents(spec: dict, bus: EventBus) -> None:
-    """Ingest declarative agent reports (validate -> trust) into the bus."""
+    """Ingest declarative agent reports (validate -> trust) into the bus.
+
+    ``first_party`` (default false) picks the transport: false is the network path
+    (HTTP endpoint / relay), true is the local drop folder. It is a property of the
+    *row*, never of a report, which is what makes the pair of scenarios meaningful —
+    the same report over the two transports must land differently.
+    """
     cfg = AgentIngestConfig(
         trusted_identities=tuple(spec.get("trusted_identities", [])),
         future_tolerance_sec=spec.get("future_tolerance_sec", 120.0),
     )
     now = spec.get("now")
+    first_party = bool(spec.get("first_party", False))
     for raw in spec.get("reports", []):
-        bus.emit(ingest_report(raw, now=now, cfg=cfg))
+        bus.emit(ingest_report(raw, now=now, cfg=cfg, first_party=first_party))
 
 
 def _run_github(spec: dict, bus: EventBus) -> None:

@@ -148,7 +148,17 @@ class NormalizedEvent:
             type=d.get("type", ""),
             source=Source.from_dict(d.get("source", {})),
             ts_wall=d.get("ts_wall", ""),
-            payload=dict(d.get("payload", {})),
+            # Symmetric with to_dict, and load-bearing: because to_dict never writes
+            # a "_" key, a "_" key in a *deserialized* dict cannot have come from our
+            # own writer — whoever produced the JSON put it there. Dropping it on the
+            # way in is what makes the transient namespace process-local, and that is
+            # the whole reason a transient can be trusted: a remote agent report
+            # cannot inject `_diff_clean` (which the bus would write verbatim to a
+            # sidecar, unscrubbed) nor `_first_party` (which the gate reads as "this
+            # came from a local source"). Both would otherwise be a payload key an
+            # attacker controls, which is exactly what those markers must not be.
+            payload={k: v for k, v in dict(d.get("payload", {})).items()
+                     if not str(k).startswith("_")},
             recv_ts=d.get("recv_ts", ""),
             clock_offset_sec=_coerce_offset(d.get("clock_offset_sec")),
             attribution=Attribution.from_dict(d.get("attribution", {})),
