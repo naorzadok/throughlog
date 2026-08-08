@@ -32,55 +32,22 @@ the user.
 
 from __future__ import annotations
 
-import json
 import re
-import subprocess
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from throughlog.schema import DEEP_WORK, FOCUS_SESSION
 from throughlog.sources.fs_git import make_git_commit, ActorConfig
-
-#: Field/record separators in the fixed ``git log`` *output*. NUL starts each
-#: record and 0x1f separates fields, so neither can be produced by a commit
-#: subject or an author name and the parse cannot be knocked out of alignment.
-_REC = "\x00"
-_FLD = "\x1f"
-
-#: The same two bytes as git's own format escapes. They must be written this way,
-#: not as the literal characters: an argv string is NUL-terminated by the OS, so a
-#: literal ``\x00`` in the ``--pretty`` argument silently truncates it to nothing
-#: and git falls back to its default format — which parses to zero commits, with no
-#: error anywhere. ``%x00``/``%x1f`` are expanded by git when it writes the output,
-#: which is where we actually want the bytes.
-_REC_FMT = "%x00"
-_FLD_FMT = "%x1f"
-
-#: The commit fields we replay. Anything not here is not recovered.
-_PRETTY = _REC_FMT + _FLD_FMT.join(["%H", "%an", "%ae", "%aI", "%s"])
-
-DEFAULT_SINCE_DAYS = 90
-
-
-@dataclass(frozen=True)
-class Commit:
-    """One replayed commit. Frozen: parsing is pure and the result is a value."""
-    sha: str
-    author: str
-    email: str
-    ts: str                                   # ISO-8601 from %aI
-    subject: str
-    files: tuple[str, ...] = ()
-
-    @property
-    def event_id(self) -> str:
-        return commit_event_id(self.sha)
-
-    @property
-    def date_key(self) -> str:
-        return date_key_for(self.ts)
+# The git-log primitives live in `throughlog.gitlog` because the LIVE commit
+# watcher uses exactly the same ones — one parser, and one `gitc-<sha>` id shared
+# by both routes, which is what makes "adopted, then also watched" collapse to a
+# single event in `reconcile` instead of double-counting the day. Re-exported here
+# because this module's public surface predates the split.
+from throughlog.gitlog import (                                  # noqa: F401
+    DEFAULT_SINCE_DAYS, Commit, commit_event_id, date_key_for,
+    git_log_command, parse_git_log, read_commits, run_git as _run_git,
+)
 
 
 @dataclass
@@ -99,60 +66,6 @@ class AdoptResult:
 # --------------------------------------------------------------------------- #
 # Pure core
 # --------------------------------------------------------------------------- #
-def commit_event_id(sha: str) -> str:
-    """Deterministic event id for a commit, so replaying a range twice de-dups.
-
-    ``reconcile`` keys on ``event_id``; a uuid4 (the schema default) would make
-    every ``tl adopt`` run duplicate the whole history it imports."""
-    return f"gitc-{(sha or '').strip().lower()}"
-
-
-def date_key_for(ts: str) -> str:
-    """``YYYYMMDD`` bucket for an ISO timestamp — matches ``bus._date_key`` so the
-    days we report are exactly the day files the backfill wrote into."""
-    try:
-        return datetime.fromisoformat(ts).strftime("%Y%m%d")
-    except (ValueError, TypeError):
-        return (ts or "")[:10].replace("-", "") or "00000000"
-
-
-def git_log_command(repo: str | Path, *, since: str, max_count: int = 5000) -> list[str]:
-    """argv (never a shell string) for the fixed log format this module parses.
-
-    ``--no-pager`` because a configured pager would hang the read; ``--date-order``
-    so the output order is a property of the history rather than of the local
-    branch layout; ``max_count`` bounds a pathological repo."""
-    return [
-        "git", "-C", str(repo), "--no-pager", "log",
-        "--no-color", "--date-order", "--name-only",
-        f"--since={since}", f"--max-count={int(max_count)}",
-        f"--pretty=format:{_PRETTY}",
-    ]
-
-
-def parse_git_log(raw: str) -> list[Commit]:
-    """Parse the fixed-format ``git log`` output into Commits. Pure and total —
-    a malformed record is skipped, never raised, so one odd commit cannot abort an
-    adoption that would otherwise recover months of history."""
-    out: list[Commit] = []
-    for chunk in (raw or "").split(_REC):
-        if not chunk.strip():
-            continue
-        lines = chunk.splitlines()
-        head, rest = lines[0], lines[1:]
-        parts = head.split(_FLD)
-        if len(parts) < 5:
-            continue                          # not a header we wrote — skip it
-        sha, author, email, ts, subject = (p.strip() for p in parts[:5])
-        if not sha:
-            continue
-        files = tuple(dict.fromkeys(               # de-dup, preserve order
-            ln.strip() for ln in rest if ln.strip()))
-        out.append(Commit(sha=sha, author=author, email=email, ts=ts,
-                          subject=subject, files=files))
-    return out
-
-
 def to_event(c: Commit, repo: str, *, actor_config: ActorConfig | None = None):
     """Build the GIT_COMMIT event for a replayed commit.
 
@@ -175,43 +88,8 @@ def repos_for_project(project: dict[str, Any]) -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
-# Thin drivers (subprocess + filesystem)
+# Thin drivers (filesystem)
 # --------------------------------------------------------------------------- #
-def _run_git(argv: list[str], *, max_bytes: int = 8_000_000,
-             timeout: float = 30.0) -> str:
-    """Bounded, shell-free ``git`` read. Mirrors the discipline in
-    ``fs_git._git_diff_worktree``: argv list (no shell, no injection), read at most
-    ``max_bytes`` then kill, and degrade to "" on any failure rather than raising —
-    a repo we cannot read must not abort adoption of the others."""
-    try:
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    except Exception:
-        return ""
-    try:
-        data = proc.stdout.read(max_bytes) if proc.stdout else b""
-    except Exception:
-        data = b""
-    finally:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=timeout)
-        except Exception:
-            pass
-    return data.decode("utf-8", "replace")
-
-
-def read_commits(repo: str | Path, *, since_days: int = DEFAULT_SINCE_DAYS,
-                 since: str | None = None, max_count: int = 5000,
-                 runner: Callable[[list[str]], str] | None = None) -> list[Commit]:
-    """Replay `repo`'s recent commits. `runner` is injectable so tests never shell out."""
-    run = runner or _run_git
-    window = since or f"{max(1, int(since_days))} days ago"
-    return parse_git_log(run(git_log_command(repo, since=window, max_count=max_count)))
-
-
 _EID_RE = re.compile(r'"event_id"\s*:\s*"(gitc-[0-9a-f]+)"')
 
 

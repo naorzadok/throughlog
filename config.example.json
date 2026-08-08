@@ -17,14 +17,31 @@
     "local_context": 0,
     "local_timeout_sec": 1800
   },
+  "capture": {
+    "enable_git": true,
+    "git_poll_sec": 30,
+    "enable_shell": true,
+    "shell_poll_sec": 2,
+    "shell_coalesce_sec": 120
+  },
   "privacy": {
     "allowlist_extra": [],
     "capture_diffs": false,
+    "diff_digest": true,
+    "commit_body": true,
+    "diffstat": true,
     "diff_max_lines": 400,
     "diff_max_bytes": 65536,
     "ignore_globs": [],
-    "clipboard_preview": false,
-    "clipboard_preview_chars": 256
+    "clipboard_preview": true,
+    "clipboard_preview_chars": 256,
+    "deny_sensitive_apps": true,
+    "app_denylist": []
+  },
+  "retention": {
+    "enabled": true,
+    "raw_days": 90,
+    "sidecar_days": 90
   },
   "synthesis": {
     "write_entries": true,

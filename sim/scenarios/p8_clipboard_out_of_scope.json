@@ -1,0 +1,21 @@
+{
+  "name": "p8_clipboard_out_of_scope",
+  "description": "Phase 2.5 — the other half of m1. Same policy, same run, three copies made somewhere else: one in a bank tab, one in a personal folder, and one the focus probe could not place at all. None keeps a preview, because a clipboard is a single global resource shared by every app on the machine and an unscoped preview would reach further than any other signal here — further than the app denylist, which anonymizes a bank window's title while its copied account number sailed straight past. The typed summary still lands for all three, so the day keeps the fact that a copy happened; only the text is withheld, and clipboard_out_of_scope says so in the audit trail rather than leaving 'no preview' ambiguous.",
+  "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
+  "diff_policy": {"clipboard_preview": true, "clipboard_preview_chars": 60},
+  "clipboard": {
+    "captures": [
+      {"text": "account 4012 8888 8888 1881 sort code 20 30 40", "ts": "2026-06-21T16:00:00+03:00",
+       "focus_path": "C:/Users/dev/Documents/banking/statement.pdf"},
+      {"text": "the landlord wants the deposit back by friday", "ts": "2026-06-21T16:05:00+03:00",
+       "focus_path": "C:/Users/dev/Desktop/personal/notes.md"},
+      {"text": "an unplaceable copy from a window nothing could identify", "ts": "2026-06-21T16:10:00+03:00"}
+    ]
+  },
+  "expect": {
+    "written": 3,
+    "persisted_absent": ["preview", "4012 8888", "landlord", "unplaceable", "_focus_path",
+                         "banking", "statement.pdf", "personal"],
+    "redactions_any": ["clipboard_out_of_scope", "clipboard_typed"]
+  }
+}

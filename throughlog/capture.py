@@ -43,7 +43,8 @@ from throughlog.schema import NormalizedEvent, now_iso
 from throughlog.bus import EventBus
 from throughlog.privacy.allowlist import Allowlist
 from throughlog import config as cfgmod
-from throughlog.sources import os_focus, proc_monitor, fs_git, intent_bridge, agent_ingest
+from throughlog.sources import (os_focus, proc_monitor, fs_git, intent_bridge,
+                                agent_ingest, shell)
 
 
 # --------------------------------------------------------------------------- #
@@ -107,13 +108,46 @@ def fs_git_spec(roots: list[str], *,
         policy=diff_policy))
 
 
+def git_spec(roots: list[str], *, diff_policy: Any = None,
+             state_path: str | Path | None = None,
+             poll_sec: float = 30.0) -> SourceSpec | None:
+    """The local-commit watcher for `roots`, or None when there is nothing to poll.
+
+    Factored out for the same reason as ``fs_git_spec``: it is bound to the
+    allowlist, so ``_reload_registry`` has to be able to cycle it when a project is
+    adopted mid-run. Repo discovery happens inside the driver (it touches the
+    filesystem), so an empty return here only means "no roots at all"."""
+    if not roots:
+        return None
+    return SourceSpec("git", lambda e, stop: fs_git.watch_commits_live(
+        e, roots, stop=stop, policy=diff_policy, state_path=state_path,
+        poll_sec=poll_sec))
+
+
+def shell_spec(roots: list[str], *, poll_sec: float = 2.0,
+               coalesce_sec: float = 120.0) -> SourceSpec | None:
+    """The terminal watcher for `roots`, or None when there is nothing to scope to.
+
+    Bound to the allowlist like the other two, and for a stricter reason: without
+    roots it would have to read the working directory of every process on the
+    machine to find out whether it cared. An empty allowlist means it does nothing
+    at all, rather than observing everything and discarding it at the gate."""
+    if not roots:
+        return None
+    return SourceSpec("shell", lambda e, stop: shell.watch_commands_live(
+        e, roots, stop=stop, poll_sec=poll_sec, coalesce_sec=coalesce_sec))
+
+
 def build_sources(cfg: dict[str, Any], roots: list[str], *,
                   enable_clipboard: bool = True, enable_agents: bool = True,
+                  enable_git: bool = True, enable_shell: bool = True,
                   agent_drop_dir: str | Path | None = None,
                   agent_archive_dir: str | Path | None = None,
                   exclude_dirs: list[str | Path] | None = None,
                   idle_fn: Callable[[], float] | None = None,
-                  diff_policy: Any = None) -> list[SourceSpec]:
+                  state_dir: str | Path | None = None,
+                  diff_policy: Any = None,
+                  roots_fn: Callable[[], list[str]] | None = None) -> list[SourceSpec]:
     """Assemble the live source set from config flags. Pure wiring — returns
     specs whose ``run`` closes over the per-source args but receives the shared
     emitter + stop event at spawn time, so this is testable without any OS deps."""
@@ -135,9 +169,30 @@ def build_sources(cfg: dict[str, Any], roots: list[str], *,
     if fsg is not None:
         specs.append(fsg)
 
+    if enable_git and cap.get("enable_git", True):
+        gs = git_spec(roots, diff_policy=diff_policy,
+                      state_path=(Path(state_dir) / "git_watermarks.json"
+                                  if state_dir else None),
+                      poll_sec=float(cap.get("git_poll_sec", 30.0)))
+        if gs is not None:
+            specs.append(gs)
+
+    if enable_shell and cap.get("enable_shell", True):
+        ss = shell_spec(roots, poll_sec=float(cap.get("shell_poll_sec", 2.0)),
+                        coalesce_sec=float(cap.get("shell_coalesce_sec", 120.0)))
+        if ss is not None:
+            specs.append(ss)
+
     if enable_clipboard and cap.get("enable_clipboard", True):
+        # `roots_fn`, not `roots`: the clipboard preview is scoped to the allowlist,
+        # and unlike its path-watching siblings this source is not *bound* to those
+        # directories — it consults them once per copy. Reading them through a
+        # callable keeps it correct after an adopt without a cycle (and so without
+        # losing the de-dup state), and defaulting to the startup roots keeps every
+        # existing caller working.
+        live_roots = roots_fn or (lambda: list(roots))
         specs.append(SourceSpec("clipboard", lambda e, stop: intent_bridge.watch_clipboard_live(
-            e, stop=stop, interval_sec=clip_interval)))
+            e, stop=stop, interval_sec=clip_interval, roots_fn=live_roots)))
 
     if enable_agents and agent_drop_dir is not None:
         specs.append(SourceSpec("agent_ingest", lambda e, stop: agent_ingest.watch_drop_folder_live(
@@ -365,11 +420,13 @@ class RegistryWatcher:
 
 
 def _reload_registry(sup: Supervisor, bus: EventBus, *, exclude_dirs: list[Path],
+                     state_dir: Path | None = None, enable_git: bool = True,
+                     enable_shell: bool = True,
                      log: Callable[[str], None] | None = None) -> list[Path]:
     """Re-read config + projects, swap the live allowlist/diff-policy, and cycle the
     filesystem watcher onto the new roots. Returns the new roots.
 
-    `EventBus.allowlist` and `.diff_policy` are read fresh on every ``emit``, so a
+    `EventBus.allowlist`, `.diff_policy` and `.app_policy` are read fresh on every ``emit``, so a
     single attribute rebind is enough to move the boundary — and rebinding beats
     mutating because ``Allowlist`` normalizes its roots in ``__init__``, keeping the
     invariant "the allowlist is exactly what projects.json says" literally true."""
@@ -380,9 +437,24 @@ def _reload_registry(sup: Supervisor, bus: EventBus, *, exclude_dirs: list[Path]
     policy = cfgmod.diff_policy_from(cfg, projects)
     bus.allowlist = Allowlist(roots)
     bus.diff_policy = policy
+    bus.app_policy = cfgmod.app_policy_from(cfg)
 
     sup.cycle_source("fs_git", fs_git_spec(
         [str(r) for r in roots], exclude_dirs=list(exclude_dirs), diff_policy=policy))
+    # The commit watcher is bound to the allowlist too — a newly adopted repo has to
+    # start being polled without a restart, exactly like its working tree. Keyed on
+    # whether it is *enabled*, not on whether it is currently running: the first
+    # adopted project is precisely the case where it is enabled and idle (no roots
+    # at startup meant no spec), and that is the run where it matters most.
+    if enable_git:
+        sup.cycle_source("git", git_spec(
+            [str(r) for r in roots], diff_policy=policy,
+            state_path=(state_dir / "git_watermarks.json") if state_dir else None))
+    # Same reasoning for the terminal watcher, and the same idle-until-adopted case:
+    # with no roots there was no spec at startup, and the commands run in the folder
+    # the user just adopted are happening right now.
+    if enable_shell:
+        sup.cycle_source("shell", shell_spec([str(r) for r in roots]))
     if log is not None:
         log(f"[tl] registry reloaded — allowlist roots: {len(roots)}")
     return roots
@@ -403,6 +475,7 @@ class Runtime:
 
 
 def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
+                  enable_git: bool = True, enable_shell: bool = True,
                   heartbeat_sec: float = 30.0,
                   cfg: dict[str, Any] | None = None,
                   projects: list[dict[str, Any]] | None = None) -> Runtime:
@@ -418,7 +491,8 @@ def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
     ddir = cfgmod.data_dir(cfg)
     journal_dir = cfgmod.BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
     diff_policy = cfgmod.diff_policy_from(cfg, projects)
-    bus = EventBus(ddir / "events", allow, diff_policy=diff_policy, diffs_dir=ddir / "diffs")
+    bus = EventBus(ddir / "events", allow, diff_policy=diff_policy,
+                   app_policy=cfgmod.app_policy_from(cfg), diffs_dir=ddir / "diffs")
 
     agent_drop = ddir / "agent_drop"
     agent_archive = agent_drop / "_processed"
@@ -426,8 +500,13 @@ def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
     sources = build_sources(
         cfg, [str(r) for r in roots],
         enable_clipboard=enable_clipboard, enable_agents=enable_agents,
-        agent_drop_dir=agent_drop, agent_archive_dir=agent_archive,
-        exclude_dirs=[ddir, journal_dir], diff_policy=diff_policy)
+        enable_git=enable_git, enable_shell=enable_shell, agent_drop_dir=agent_drop,
+        agent_archive_dir=agent_archive, exclude_dirs=[ddir, journal_dir],
+        state_dir=ddir, diff_policy=diff_policy,
+        # `bus.allowlist` is rebound (never mutated) by `_reload_registry`, so
+        # reading it through the bus is how the clipboard scope stays current with
+        # the same roots the gate is enforcing — one source of truth, not a copy.
+        roots_fn=lambda: list(bus.allowlist.roots))
 
     sup = Supervisor(bus, sources, status_path=ddir / "daemon_status.json",
                      heartbeat_sec=heartbeat_sec)
@@ -441,7 +520,9 @@ def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
 
         def _on_tick() -> None:
             if watcher.changed():
-                _reload_registry(sup, bus, exclude_dirs=[ddir, journal_dir], log=print)
+                _reload_registry(sup, bus, exclude_dirs=[ddir, journal_dir],
+                                 state_dir=ddir, enable_git=enable_git,
+                                 enable_shell=enable_shell, log=print)
 
         sup.on_tick = _on_tick
 
@@ -452,12 +533,15 @@ def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
 # Top-level entry
 # --------------------------------------------------------------------------- #
 def run_capture(*, enable_clipboard: bool = True, enable_agents: bool = True,
-                heartbeat_sec: float = 30.0, hotkeys: bool = True,
-                cfg: dict[str, Any] | None = None,
+                enable_git: bool = True, enable_shell: bool = True,
+                heartbeat_sec: float = 30.0,
+                hotkeys: bool = True, cfg: dict[str, Any] | None = None,
                 projects: list[dict[str, Any]] | None = None) -> Supervisor:
     """Build the bus + sources from config and run the supervisor until stopped."""
     rt = build_runtime(enable_clipboard=enable_clipboard, enable_agents=enable_agents,
-                       heartbeat_sec=heartbeat_sec, cfg=cfg, projects=projects)
+                       enable_git=enable_git, enable_shell=enable_shell,
+                       heartbeat_sec=heartbeat_sec,
+                       cfg=cfg, projects=projects)
     sup, bus, roots = rt.sup, rt.bus, rt.roots
 
     print(f"[tl] capture starting — sources: {[s.name for s in sup.sources]}")

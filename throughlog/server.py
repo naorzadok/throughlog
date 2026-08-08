@@ -298,9 +298,12 @@ border:1px solid var(--bd);border-radius:8px;padding:9px 12px}
 .chart rect{fill:var(--acc)}
 .fld{display:block;margin:.6em 0}
 .fld label{display:block;color:var(--mut);font-size:13px;margin-bottom:4px}
-.fld input[type=text],.fld input[type=password],.fld input[type=number]{width:100%;
+.fld input[type=text],.fld input[type=password],.fld input[type=number],
+.fld textarea{width:100%;
 font:14px inherit;color:var(--fg);background:var(--panel2);border:1px solid var(--bd);
 border-radius:8px;padding:8px 11px}
+.fld textarea{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+font-size:13px;resize:vertical}
 .fld select{appearance:none;-webkit-appearance:none;width:100%;max-width:260px;
 font:14px inherit;color:var(--fg);color-scheme:dark;cursor:pointer;
 background:linear-gradient(180deg,var(--panel2),#191d27);
@@ -320,6 +323,12 @@ border-bottom:1px solid var(--bd)}.proj:last-child{border-bottom:0}
 .proj .meta{color:var(--mut);font-size:12px}
 .note{color:var(--amber);font-size:13px;margin:.3em 0}
 .ok{color:var(--green);font-size:13px;margin:.3em 0}
+.tl-inv{width:100%;border-collapse:collapse;font-size:13px}
+.tl-inv th{text-align:left;color:var(--mut);font-weight:600;font-size:12px;
+padding:4px 10px 6px 0;border-bottom:1px solid var(--bd);white-space:nowrap}
+.tl-inv td{padding:4px 10px 4px 0;border-bottom:1px solid var(--bd);vertical-align:top}
+.tl-inv tr:last-child td{border-bottom:0}
+.tl-inv code{font-size:12px;color:var(--acc)}
 """
 
 
@@ -523,6 +532,62 @@ def untracked_work(data_dir_path: Path, cfg: dict[str, Any],
             known_names=adoptmod.tracked_names(projects))
     except Exception:
         return []
+
+
+def capture_inventory(data_dir_path: Path, *, days: int = 7) -> Any:
+    """What the store actually holds, for the Settings "what's being captured" card.
+
+    Bounded to the most recent ``days`` day-files for the same reason as
+    :func:`untracked_work`: this runs on every Settings render, and a busy day is tens
+    of thousands of events. A week is the right bound because the card is about the
+    *shape* of capture, which saturates after a day or two — scanning the whole corpus
+    would cost seconds to report the same field list. The count on the card names the
+    window it measured, so the number is never presented as a lifetime total.
+
+    Degrades to an empty inventory on any read problem; a disclosure card that can
+    break Settings would teach people to stop opening it."""
+    from throughlog.privacy import inventory as inv_mod
+    try:
+        return inv_mod.scan_events_dir(Path(data_dir_path) / "events", limit_days=days)
+    except Exception:
+        return inv_mod.Inventory()
+
+
+def capture_inventory_html(inv: Any) -> str:
+    """Render the inventory as a table of **key names and frequencies, never values**.
+
+    That property is inherited from :mod:`throughlog.privacy.inventory`, which has no code
+    path that can emit a window title or a path — which is the only reason this is safe to
+    put on a web page at all. Everything is still escaped: a payload *key* comes from an
+    adapter rather than from the world, but "the input is trusted" is exactly the assumption
+    that stops being true the day someone adds an adapter.
+
+    Measured from disk rather than derived from the schema, so it answers "what do you have
+    on me?" with a fact instead of a promise — including the answer nobody wants, which is a
+    key the gate was supposed to strip showing up in the list."""
+    from throughlog.privacy import inventory as inv_mod
+    if not getattr(inv, "events", 0):
+        return ('<p class="empty">Nothing captured yet — this fills in once '
+                'capture has run.</p>')
+    rows = []
+    for etype, key, n, meaning in inv_mod.rows(inv):
+        total = inv.types.get(etype, 0) or 1
+        rows.append(
+            f'<tr><td class="meta">{html.escape(etype)}</td>'
+            f'<td><code>{html.escape(key)}</code></td>'
+            f'<td class="meta">{round(100 * n / total)}%</td>'
+            f'<td>{html.escape(meaning) or "<span class=meta>&mdash;</span>"}</td></tr>')
+    warn = ""
+    if getattr(inv, "unexpected", None):
+        names = ", ".join(sorted(inv.unexpected))
+        warn = (f'<p class="note">Keys the gate should have stripped are present: '
+                f'<b>{html.escape(names)}</b>. Please report this.</p>')
+    return (f'<p class="empty" style="font-size:13px">Measured from the store itself: '
+            f'{inv.events} events over the last {len(inv.days)} day(s). Field '
+            f'<b>names</b> and how often they appear — never their values.</p>' + warn +
+            '<div style="overflow-x:auto"><table class="tl-inv">'
+            '<thead><tr><th>Event</th><th>Field</th><th>Seen</th><th>What it is</th>'
+            '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>')
 
 
 def _project_for_folder(folder: str, projects: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1036,14 +1101,20 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
                   token: str, key_set: bool = False,
                   automation: dict[str, Any] | None = None, saved: str = "",
                   added: str = "", error: str = "", note: str = "",
-                  untracked: list[Any] | None = None, recovered: int = 0) -> str:
+                  untracked: list[Any] | None = None, recovered: int = 0,
+                  inventory: Any | None = None) -> str:
     """The settings screen: LLM, privacy toggles, automation (autostart + nightly
     synthesis), and a merge-only project adder. The API key is write-only — never
-    rendered back, only a "set" hint."""
+    rendered back, only a "set" hint.
+
+    ``inventory`` is an optional :class:`throughlog.privacy.inventory.Inventory` — passed in
+    rather than read here so this stays a pure builder, the same arrangement as
+    ``untracked``."""
     llm = cfg.get("llm") or {}
     priv = cfg.get("privacy") or {}
     syn = cfg.get("synthesis") or {}
     ini = cfg.get("init") or {}
+    ret = cfg.get("retention") or {}
 
     def _t(v: Any) -> str:
         return html.escape("" if v is None else str(v), quote=True)
@@ -1126,14 +1197,50 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
     parts.append(local_settings_card(cfg, token))
 
     # -- Privacy --
+    # The denylist is rendered as free text, one term per line, because that is the
+    # shape of the config key and a term is not always a valid identifier. The `-term`
+    # negation is spelled out here rather than buried in the docs: someone whose real
+    # work happens in Coinbase needs to find that escape at the moment they notice the
+    # journal has gone quiet, not a week later.
+    deny_text = "\n".join(str(x) for x in (priv.get("app_denylist") or []))
     parts.append(
         '<section class="card"><h2 class="sech" style="margin-top:0">Privacy</h2>'
-        '<p class="empty" style="font-size:13px">All default OFF. Diffs/clipboard '
-        'previews are scrubbed and size-capped, and never leave your machine.</p>'
+        '<p class="empty" style="font-size:13px">The sensitive-app denylist is <b>on</b> '
+        'by default, and so is the change summary — it is derived <i>after</i> '
+        'scrubbing, so it can only ever describe text that already survived the '
+        'secret filters. Clipboard previews are on but <b>scoped</b> — only what you '
+        'copy inside a tracked project. Keeping the diff text itself stays off. '
+        'Everything here is scrubbed and size-capped, and none of it leaves your '
+        'machine.</p>'
         '<form method="post" action="/settings/privacy">' + _hidden_token(token) +
-        _checkbox("capture_diffs", "Capture scrubbed file diffs", bool(priv.get("capture_diffs"))) +
-        _checkbox("clipboard_preview", "Keep a scrubbed clipboard preview",
-                  bool(priv.get("clipboard_preview"))) +
+        _checkbox("deny_sensitive_apps",
+                  "Record banking, messaging and password apps as an anonymous time "
+                  "block (duration only — no window title, no app name)",
+                  bool(priv.get("deny_sensitive_apps", True))) +
+        '<span class="fld"><label for="app_denylist">Also hide these '
+        '<span class="empty" style="font-weight:400">(one per line; a line starting '
+        'with <code>-</code> un-hides one of the built-ins, e.g. '
+        '<code>-coinbase</code> if that is your job)</span></label>'
+        f'<textarea id="app_denylist" name="app_denylist" rows="3" '
+        f'placeholder="pokerstars&#10;-paypal">{html.escape(deny_text)}</textarea>'
+        '<span class="hint">A denylist can never be complete — an app nobody listed '
+        'is recorded normally. <code>tl forget --app &lt;name&gt;</code> is how you '
+        'remove what it missed, after the fact.</span></span>'
+        + _checkbox("diff_digest",
+                    "Record what changed in a file: +/- line counts and the names of "
+                    "the functions touched (never a line of code)",
+                    bool(priv.get("diff_digest", True))) +
+        _checkbox("commit_body", "Keep the body of commit messages",
+                  bool(priv.get("commit_body", True))) +
+        _checkbox("capture_diffs",
+                  "Also keep the scrubbed diff text itself (off by default — the "
+                  "summary above is what the journal reads)",
+                  bool(priv.get("capture_diffs"))) +
+        _checkbox("clipboard_preview",
+                  "Keep a scrubbed clipboard preview — only for copies made while a "
+                  "tracked project is in front (a copy from anywhere else is recorded "
+                  "as a kind and a length, never its text)",
+                  bool(priv.get("clipboard_preview", True))) +
         f'<span class="fld"><label for="diff_max_lines">Max diff lines</label>'
         f'<input type="number" id="diff_max_lines" name="diff_max_lines" '
         f'value="{_t(priv.get("diff_max_lines", 400))}"></span>'
@@ -1141,6 +1248,36 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         f'<input type="number" id="diff_max_bytes" name="diff_max_bytes" '
         f'value="{_t(priv.get("diff_max_bytes", 65536))}"></span>'
         '<button class="btn primary">Save privacy settings</button></form></section>'
+    )
+
+    # -- Retention --
+    parts.append(
+        '<section class="card"><h2 class="sech" style="margin-top:0">Retention</h2>'
+        '<p class="empty" style="font-size:13px">The raw capture store '
+        '(<code>data/</code>) is the most sensitive thing here and the least valuable '
+        'to keep — everything durable was already distilled into the journal. So it '
+        'ages out and <b>the journal never does</b>. Nothing is deleted automatically: '
+        'synthesis only tells you what is due, and '
+        '<code>tl retention --purge --yes</code> is what removes it. A day the journal '
+        'has no archive section for is held back rather than purged.</p>'
+        '<form method="post" action="/settings/retention">' + _hidden_token(token) +
+        _checkbox("enabled", "Age out the raw store",
+                  bool(ret.get("enabled", True))) +
+        f'<span class="fld"><label for="raw_days">Keep raw events for (days) '
+        f'<span class="empty" style="font-weight:400">(0 = keep forever)</span></label>'
+        f'<input type="number" min="0" id="raw_days" name="raw_days" '
+        f'value="{_t(ret.get("raw_days", 90))}"></span>'
+        f'<span class="fld"><label for="sidecar_days">Keep diff sidecars for (days)'
+        f'</label>'
+        f'<input type="number" min="0" id="sidecar_days" name="sidecar_days" '
+        f'value="{_t(ret.get("sidecar_days", 90))}"></span>'
+        '<button class="btn primary">Save retention settings</button></form></section>'
+    )
+
+    # -- What's being captured (measured, not claimed) --
+    parts.append(
+        '<section class="card"><h2 class="sech" style="margin-top:0">What\'s being '
+        'captured</h2>' + capture_inventory_html(inventory) + '</section>'
     )
 
     # -- Journal & summaries --
@@ -1602,7 +1739,8 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                                      automation=automation_state(),
                                      saved=saved, added=added, error=error, note=note,
                                      untracked=untracked_work(data_dir_path, cfg, plist),
-                                     recovered=recovered),
+                                     recovered=recovered,
+                                     inventory=capture_inventory(data_dir_path)),
                        active="settings", code=code)
 
         # -- GET ------------------------------------------------------------ #
@@ -1736,7 +1874,17 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                 elif path == "/settings/privacy":
                     patch = {
                         "capture_diffs": "capture_diffs" in form,
+                        "diff_digest": "diff_digest" in form,
+                        "commit_body": "commit_body" in form,
                         "clipboard_preview": "clipboard_preview" in form,
+                        "deny_sensitive_apps": "deny_sensitive_apps" in form,
+                        # One term per line. Blank lines are dropped and the box is
+                        # allowed to be empty — clearing it must mean "just the shipped
+                        # defaults", which is a real thing to want, so an empty textarea
+                        # cannot be treated as "leave unchanged" the way a blank API key
+                        # is (update_config_section skips None, not []).
+                        "app_denylist": [ln.strip() for ln in
+                                         field("app_denylist").splitlines() if ln.strip()],
                     }
                     for k in ("diff_max_lines", "diff_max_bytes"):
                         v = field(k).strip()
@@ -1744,6 +1892,14 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                             patch[k] = int(v)
                     appconfig.update_privacy(patch)
                     self._redirect("/settings?saved=privacy")
+                elif path == "/settings/retention":
+                    patch = {"enabled": "enabled" in form}
+                    for k in ("raw_days", "sidecar_days"):
+                        v = field(k).strip()
+                        if v:
+                            patch[k] = v      # validated in appconfig.update_retention
+                    appconfig.update_retention(patch)
+                    self._redirect("/settings?saved=retention")
                 elif path == "/settings/synthesis":
                     period = field("entry_period").strip().lower()
                     cadence = field("summary_cadence").strip().lower()

@@ -1,0 +1,20 @@
+{
+  "name": "p2_diff_digest_default",
+  "description": "Phase 2.1 — the structural digest is separable from diff retention. With diff_digest on and capture_diffs OFF (the shipped default pair), the persisted event carries what changed (+N/-M and the names of the functions touched) and no diff text at all: no diff_ref, no sidecar, and none of the changed lines. This is the whole point of the digest — the journal gains understanding without the store gaining code.",
+  "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
+  "diff_policy": {"diff_digest": true},
+  "filesystem": {
+    "events": [
+      {"ts": "2026-06-21T16:00:00+03:00", "path": "C:/Users/dev/Desktop/projects/throughlog/throughlog/llm/client.py", "human_active": true,
+       "diff": "diff --git a/throughlog/llm/client.py b/throughlog/llm/client.py\n--- a/throughlog/llm/client.py\n+++ b/throughlog/llm/client.py\n@@ -12,7 +12,9 @@ def _targets(self):\n         hosts = []\n-        return [self.cloud]\n+        hosts = [self.local]\n+        secret_note = \"the raw line must not survive\"\n@@ -40,6 +41,7 @@ def _post(self, payload):\n-        timeout = 30\n+        timeout = self.local_timeout_sec\n"}
+    ]
+  },
+  "expect": {
+    "written": 1,
+    "persisted_present": ["diff_digest", "_targets", "_post"],
+    "persisted_absent": ["diff_ref", "_diff_clean", "the raw line must not survive",
+                         "self.local_timeout_sec", "hosts = [self.local]"],
+    "sidecar_absent": ["the raw line must not survive"],
+    "redactions_any": ["diff_digested"]
+  }
+}

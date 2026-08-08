@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from throughlog.schema import (make_event, NormalizedEvent, FILE_CHANGE, GIT_COMMIT,
                         CLIPBOARD, NARRATION, AGENT_REPORT)
 from throughlog.privacy.allowlist import Allowlist
-from throughlog.privacy.gate import gate, Dropped
+from throughlog.privacy.gate import gate, Dropped, FOCUS_PATH_KEY
 from throughlog.privacy import redactors, egress
 from throughlog.privacy.diff_policy import DiffPolicy
 
@@ -56,6 +56,55 @@ class SecretRedaction(unittest.TestCase):
 
     def test_egress_catches_secret(self):
         self.assertIn("aws_access_key", egress.assert_clean("key AKIA1234567890ABCDEF"))
+
+
+class ScrubbingTwiceReportsOnce(unittest.TestCase):
+    """Re-scanning already-scrubbed text must report clean.
+
+    `gate.py --audit` re-scrubs a store that the gate already scrubbed, and treats
+    any finding as a gate bug. So a scrubber that re-detects its own placeholder
+    doesn't produce a harmless duplicate — it produces a false accusation on the one
+    command whose whole value is being believed.
+    """
+
+    def test_a_placeholder_is_not_a_finding(self):
+        clean, _ = redactors.redact_secrets("token = hunter2SuperSecret")
+        again, found = redactors.redact_secrets(clean)
+        self.assertEqual(again, clean)        # text was always idempotent
+        self.assertEqual(found, [])           # the report now is too
+
+    def test_every_placeholder_name_survives_a_re_scan(self):
+        # Locks in the property for names that don't trip the pattern today either
+        # (the entropy backstop needs a digit, and no placeholder name has one) so a
+        # future secret type named `oauth2_token` can't quietly reintroduce this.
+        for name, _pat in redactors._SECRET_PATTERNS:
+            with self.subTest(name=name):
+                text = f"token = [REDACTED:{name}]"
+                self.assertEqual(redactors.redact_secrets(text), (text, []))
+
+    def test_a_real_secret_beside_a_placeholder_is_still_caught(self):
+        out, found = redactors.redact_secrets(
+            "token = [REDACTED:kv_secret]\npassword = hunter2SuperSecret")
+        self.assertIn("kv_secret", found)
+        self.assertNotIn("hunter2SuperSecret", out)
+
+    def test_a_value_merely_containing_a_placeholder_is_not_exempt(self):
+        out, found = redactors.redact_secrets("token = [REDACTED:kv_secret]andmore")
+        self.assertIn("kv_secret", found)
+        self.assertNotIn("andmore", out)
+
+    def test_a_key_at_end_of_line_does_not_claim_the_next_lines_marker(self):
+        # `\s*` spans the newline, so in a patch `token:` above a removed line used
+        # to capture the bare `-` — a finding, and a mangled diff line.
+        text = "   token:\n-    value = 1\n"
+        self.assertEqual(redactors.redact_secrets(text), (text, []))
+
+    def test_but_a_value_on_the_next_line_is_still_caught(self):
+        # The reason the fix rejects the *value* instead of narrowing `\s*`: this
+        # YAML shape is exactly what spanning the newline exists to catch.
+        out, found = redactors.redact_secrets("password:\n  hunter2SuperSecret\n")
+        self.assertIn("kv_secret", found)
+        self.assertNotIn("hunter2SuperSecret", out)
 
 
 class ClipboardTyping(unittest.TestCase):
@@ -178,24 +227,49 @@ class DiffCapture(unittest.TestCase):
 class ClipboardPreviewGate(unittest.TestCase):
     PREVIEW = DiffPolicy(clipboard_preview=True, clipboard_preview_chars=40)
 
+    @staticmethod
+    def _clip(text: str, focus: str | None = INSIDE):
+        payload = {"content": text}
+        if focus:
+            payload[FOCUS_PATH_KEY] = focus
+        return make_event(CLIPBOARD, kind="intent", adapter="intent_bridge",
+                          payload=payload)
+
     def test_preview_added_when_on(self):
-        e = make_event(CLIPBOARD, kind="intent", adapter="intent_bridge",
-                       payload={"content": "a normal sentence I copied to the clipboard"})
-        r = gate(e, ALLOW, self.PREVIEW)
+        r = gate(self._clip("a normal sentence I copied to the clipboard"),
+                 ALLOW, self.PREVIEW)
         self.assertIn("preview", r.payload)
         self.assertIn("clipboard_preview", r.privacy.redactions)
 
     def test_no_preview_when_off(self):
-        e = make_event(CLIPBOARD, kind="intent", adapter="intent_bridge",
-                       payload={"content": "a normal sentence I copied to the clipboard"})
-        r = gate(e, ALLOW)
+        r = gate(self._clip("a normal sentence I copied to the clipboard"), ALLOW)
         self.assertNotIn("preview", r.payload)
+
+    def test_no_preview_when_copied_outside_a_tracked_project(self):
+        # The whole of Phase 2.5: the preview is scoped, not merely switched on.
+        r = gate(self._clip("my account balance is 12345", focus="C:/Users/dev/bank"),
+                 ALLOW, self.PREVIEW)
+        self.assertNotIn("preview", r.payload)
+        self.assertIn("clipboard_out_of_scope", r.privacy.redactions)
+        # The typed summary still lands: the day keeps the fact that a copy happened.
+        self.assertEqual(r.payload["kind"], "text")
+
+    def test_an_unplaceable_copy_is_out_of_scope_not_unrestricted(self):
+        # No focus probe at all (no `uiautomation`, unsupported desktop, a caller
+        # that never wired it) must cost a preview rather than grant one.
+        r = gate(self._clip("a normal sentence I copied", focus=None), ALLOW, self.PREVIEW)
+        self.assertNotIn("preview", r.payload)
+        self.assertIn("clipboard_out_of_scope", r.privacy.redactions)
+
+    def test_the_scope_marker_is_consumed_and_never_persisted(self):
+        r = gate(self._clip("a normal sentence I copied"), ALLOW, self.PREVIEW)
+        self.assertNotIn(FOCUS_PATH_KEY, r.payload)
+        self.assertNotIn("_focus_path", r.to_json())
 
     def test_credential_clipboard_dropped_not_previewed(self):
         # a credential-bearing clipboard is dropped wholesale at the clipboard step —
         # the preview logic is never even reached, so nothing leaks.
-        e = make_event(CLIPBOARD, kind="intent", adapter="intent_bridge",
-                       payload={"content": "harmless head text padding password=Zk9secret tail"})
+        e = self._clip("harmless head text padding password=Zk9secret tail")
         self.assertIsInstance(gate(e, ALLOW, self.PREVIEW), Dropped)
 
 

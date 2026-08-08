@@ -468,6 +468,16 @@ def idle_seconds() -> float:
     return _idle_seconds()
 
 
+def focused_window() -> Window | None:
+    """Public focus probe (the window in front right now, or None if unreadable).
+
+    The counterpart to :func:`idle_seconds`, and public for the same reason: the
+    clipboard adapter needs to know *where* a copy happened in order to scope its
+    preview, and it should read that from the one platform-dispatched probe rather
+    than growing a second one."""
+    return _focused_window()
+
+
 def capture_live(emitter, *, stop=None, heartbeat_sec: float = 2.0, **cfg) -> None:
     """Live capture loop: sample real focus + idle + keystrokes, drive the
     sessionizer, push every event through ``emitter`` (the bus). Runs until

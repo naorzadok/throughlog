@@ -38,6 +38,38 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 _REDACTED = "[REDACTED:{}]"
 
+# Two captured "values" that cannot be credentials, and the reason it is worth
+# saying so explicitly.
+#
+# `gate.py --audit` re-scrubs a store the gate already scrubbed and treats any
+# finding as a gate bug — so a scrubber that reports something on clean text does
+# not produce a harmless duplicate, it produces a false accusation on the one
+# command whose entire value is being believed. Over a real store it printed
+# "LEAKS PRESENT - gate bug" ten times, and none of them were secrets. That is not
+# the safe direction for a mistake: it teaches the reader to ignore the line that
+# would matter on the day it is real.
+#
+# 1. **Our own placeholder.** The value-group patterns re-capture their own output
+#    (`token = [REDACTED:kv_secret]` matches `token\s*=\s*(...)` all over again).
+#    Skipping it cannot suppress anything, because re-substituting a placeholder is
+#    a no-op — the text is byte-identical either way and only the report changes.
+# 2. **A value with no alphanumeric character.** `\s*` around the separator spans a
+#    newline, so a key at end of line captures the first token of the *next* line:
+#    in a patch, `token:` above a removed line captured the bare `-`. A credential
+#    always contains letters or digits, so this only ever discards punctuation the
+#    pattern reached across a line break to find — and it deliberately does *not*
+#    narrow `\s*` itself, which would give up the real `password:\n  hunter2` case
+#    that same span exists to catch.
+#
+# Both rules describe values that could not be secrets, so neither can hide one. A
+# value that merely *contains* a placeholder ("[REDACTED:kv_secret]extra") is not
+# covered by either, and is redacted as usual.
+_PLACEHOLDER = re.compile(r"\[REDACTED:[a-z_]+\]")
+
+
+def _cannot_be_a_secret(value: str) -> bool:
+    return bool(_PLACEHOLDER.fullmatch(value)) or not any(c.isalnum() for c in value)
+
 # Generic high-entropy token: a run of base64/hex-ish chars. Backstop for unknown
 # secret shapes. The floor was lowered 24 -> 16 to narrow the "medium-length token
 # with no key= prefix" leak band (risk #4); the digit+alpha AND entropy>=3.5 gates
@@ -65,17 +97,25 @@ def redact_secrets(text: str) -> tuple[str, list[str]]:
 
     for name, pat in _SECRET_PATTERNS:
         if pat.search(text):
-            found.add(name)
             # For kv_secret / url_password we only blank the captured value group.
             if name in ("kv_secret", "url_password"):
-                def _sub(m: re.Match[str]) -> str:
+                def _sub(m: re.Match[str], _name: str = name) -> str:
+                    # A value that could not be a secret is not a finding (see
+                    # _cannot_be_a_secret): report nothing and hand the match back
+                    # untouched. The `found` bookkeeping lives in here rather than
+                    # above the loop precisely so a text whose only matches are those
+                    # reports clean.
+                    if _cannot_be_a_secret(m.group(1)):
+                        return m.group(0)
+                    found.add(_name)
                     # Replace the captured value by position, not str.replace, which
                     # could hit an identical short substring inside the key name.
                     s, e = m.start(1) - m.start(), m.end(1) - m.start()
                     g = m.group(0)
-                    return g[:s] + _REDACTED.format(name) + g[e:]
+                    return g[:s] + _REDACTED.format(_name) + g[e:]
                 text = pat.sub(_sub, text)
             else:
+                found.add(name)
                 text = pat.sub(_REDACTED.format(name), text)
 
     # Entropy backstop for unknown high-entropy tokens.

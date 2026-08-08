@@ -1,0 +1,37 @@
+{
+  "name": "p4_watched_commit_digest",
+  "description": "Phase 2.2 — a local commit is now captured live, and captures nothing new. Both repos are polled and both produce a commit event; only the tracked one survives, because GIT_COMMIT is path-gated on `repo` and the watcher goes through the same gate as everything else. The survivor keeps subject and body as text, and its patch is digested into +N/-M plus symbol names and then discarded — no diff, no diff_ref, no sidecar. This is the row that proves turning the watcher on is a *coverage* change, not a privacy change.",
+  "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
+  "diff_policy": {"diff_digest": true, "commit_body": true, "diffstat": true},
+  "git_watch": {
+    "repos": ["C:/Users/dev/Desktop/projects/throughlog",
+              "C:/Users/dev/Desktop/personal/taxes"],
+    "since": "2026-06-21T00:00:00+03:00",
+    "now": "2026-06-21T23:59:00+03:00",
+    "commits": [
+      {"sha": "9f1c2b7d4e6a8c0f2b4d6e8a0c2e4f6a8b0d2e4f",
+       "author": "dev", "email": "dev@example.com",
+       "ts": "2026-06-21T17:40:00+03:00",
+       "subject": "cap a hand-set input budget to the local window",
+       "files": ["throughlog/config.py"]}
+    ],
+    "body": "An override above the server's context window 400s every call, so it can only ever shrink.",
+    "diffstat": " throughlog/config.py | 6 +++++-",
+    "diff": "diff --git a/throughlog/config.py b/throughlog/config.py\n--- a/throughlog/config.py\n+++ b/throughlog/config.py\n@@ -88,6 +88,11 @@ class LLMConfig:\n-    max_input_tokens = raw\n+def cap_to_local_window(requested, window):\n+    passphrase = \"this diff line must not survive anywhere\"\n+    return min(requested, window)\n"
+  },
+  "expect": {
+    "written": 1,
+    "dropped": {"not_in_allowlist": 1},
+    "event_types": {"GIT_COMMIT": 1},
+    "actor_counts": {"human": 1},
+    "persisted_present": ["gitc-9f1c2b7d4e6a8c0f2b4d6e8a0c2e4f6a8b0d2e4f",
+                          "cap a hand-set input budget to the local window",
+                          "diff_digest", "cap_to_local_window",
+                          "400s every call"],
+    "persisted_absent": ["diff_ref", "_diff_clean",
+                         "this diff line must not survive anywhere",
+                         "min(requested, window)"],
+    "sidecar_absent": ["this diff line must not survive anywhere"],
+    "redactions_any": ["diff_digested"]
+  }
+}

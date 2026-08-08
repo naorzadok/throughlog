@@ -42,7 +42,10 @@ ALLOWED_LLM = frozenset({"api_key", "model", "base_url", "model_fallback",
 LLM_MODES = frozenset({"cloud", "local", "hybrid"})
 ALLOWED_PRIVACY = frozenset({"capture_diffs", "clipboard_preview", "diff_max_lines",
                              "diff_max_bytes", "clipboard_preview_chars",
-                             "allowlist_extra", "ignore_globs"})
+                             "allowlist_extra", "ignore_globs",
+                             "deny_sensitive_apps", "app_denylist",
+                             "diff_digest", "commit_body", "diffstat"})
+ALLOWED_RETENTION = frozenset({"enabled", "raw_days", "sidecar_days"})
 ALLOWED_SYNTHESIS = frozenset({"write_entries", "entry_period", "summary_cadence",
                                "entry_max_tokens", "skip_unchanged",
                                "entry_batch", "max_input_tokens", "max_batch_days"})
@@ -118,6 +121,34 @@ def update_llm(patch: dict[str, Any], *,
 def update_privacy(patch: dict[str, Any], *,
                    config_path: str | Path | None = None) -> dict[str, Any]:
     return update_config_section("privacy", patch, allowed=ALLOWED_PRIVACY,
+                                 config_path=config_path)
+
+
+def update_retention(patch: dict[str, Any], *,
+                     config_path: str | Path | None = None) -> dict[str, Any]:
+    """Write the retention window (``config.retention.*``).
+
+    The day counts are validated here rather than left to :func:`throughlog.retention.policy_from`
+    because the two failure modes are not symmetric. ``policy_from`` reads whatever is on
+    disk and resolves junk *toward keeping data* — it has to, since it runs unattended. A
+    settings write is a person stating an intention, and silently storing ``"ninety"`` as a
+    value that disables ageing would leave them believing they had configured something.
+    So a non-integer or negative window is refused with a message; ``0`` is accepted and
+    means off, exactly as it does on disk.
+    """
+    clean = dict(patch)
+    for key in ("raw_days", "sidecar_days"):
+        if clean.get(key) is None:
+            continue
+        try:
+            days = int(clean[key])
+        except (TypeError, ValueError):
+            raise ValueError(f"retention.{key} must be a whole number of days "
+                             f"(0 = keep everything), got {clean[key]!r}")
+        if days < 0:
+            raise ValueError(f"retention.{key} cannot be negative (0 = keep everything)")
+        clean[key] = days
+    return update_config_section("retention", clean, allowed=ALLOWED_RETENTION,
                                  config_path=config_path)
 
 

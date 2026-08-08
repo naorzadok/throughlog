@@ -129,15 +129,82 @@ def _run_filesystem(spec: dict, bus: EventBus) -> None:
                 bus.emit(out)
 
 
+def _run_git_watch(spec: dict, bus: EventBus) -> None:
+    """Drive the LIVE commit watcher's poll through the real bus.
+
+    Uses the adapter's own ``poll_commits_once`` — parse, build, emit — with only
+    ``git`` itself replaced by a canned runner. The point of the row is what a
+    *watched* commit persists as, so everything between the log text and the gate
+    has to be the real code; re-testing subprocess plumbing is not."""
+    from throughlog.gitlog import _FLD, _REC
+    from throughlog.sources.fs_git import CommitTracker, poll_commits_once
+
+    log = "".join(
+        _REC + _FLD.join([c["sha"], c.get("author", ""), c.get("email", ""),
+                          c.get("ts", ""), c.get("subject", "")])
+        + ("\n" + "\n".join(c.get("files", [])) if c.get("files") else "")
+        for c in spec.get("commits", []))
+
+    def runner(argv: list[str]) -> str:
+        if "log" in argv:
+            return log
+        if "--format=%b" in argv:
+            return spec.get("body", "")
+        if "--stat" in argv:
+            return spec.get("diffstat", "")
+        if "--patch" in argv:
+            return spec.get("diff", "")
+        return ""
+
+    repos = spec.get("repos", [])
+    tracker = CommitTracker()
+    # Bootstrapped on purpose: first sight of a repo imports nothing, so a scenario
+    # that skipped this would assert on an empty log and pass for the wrong reason.
+    for r in repos:
+        tracker.bootstrap(r, spec.get("since", "2026-06-21T00:00:00+03:00"))
+    poll_commits_once(bus, repos, tracker, policy=bus.diff_policy, runner=runner,
+                      now=spec.get("now", "2026-06-21T23:59:00+03:00"))
+
+
+def _run_shell(spec: dict, bus: EventBus) -> None:
+    """Drive the terminal adapter's pure core through the real bus.
+
+    The rows here declare *ticks* — what was running when — rather than commands,
+    because that is the thing the adapter actually observes and the thing that
+    decides whether a command was seen at all. The live driver is skipped for the
+    usual reason: it reads psutil, and re-testing psutil proves nothing."""
+    from throughlog.sources.shell import CommandTracker, ProcTick, ShellProc
+
+    tracker = CommandTracker(coalesce_sec=spec.get("coalesce_sec", 120.0))
+    for tick in spec.get("ticks", []):
+        procs = [ShellProc(pid=p.get("pid", 0), parent=p.get("parent", "powershell.exe"),
+                           cmdline=p.get("cmd", ""), cwd=p.get("cwd", ""),
+                           started=p.get("started", tick.get("ts", "")),
+                           argv=tuple(p.get("argv", ()) or ()))
+                 for p in tick.get("procs", [])]
+        for ev in tracker.feed(ProcTick(ts=tick.get("ts", ""), procs=procs)):
+            bus.emit(ev)
+    # Capture always stops eventually; whatever was still running is emitted then.
+    for ev in tracker.close():
+        bus.emit(ev)
+
+
 def _run_agents(spec: dict, bus: EventBus) -> None:
-    """Ingest declarative agent reports (validate -> trust) into the bus."""
+    """Ingest declarative agent reports (validate -> trust) into the bus.
+
+    ``first_party`` (default false) picks the transport: false is the network path
+    (HTTP endpoint / relay), true is the local drop folder. It is a property of the
+    *row*, never of a report, which is what makes the pair of scenarios meaningful —
+    the same report over the two transports must land differently.
+    """
     cfg = AgentIngestConfig(
         trusted_identities=tuple(spec.get("trusted_identities", [])),
         future_tolerance_sec=spec.get("future_tolerance_sec", 120.0),
     )
     now = spec.get("now")
+    first_party = bool(spec.get("first_party", False))
     for raw in spec.get("reports", []):
-        bus.emit(ingest_report(raw, now=now, cfg=cfg))
+        bus.emit(ingest_report(raw, now=now, cfg=cfg, first_party=first_party))
 
 
 def _run_github(spec: dict, bus: EventBus) -> None:
@@ -161,16 +228,24 @@ def _run_narration(spec: dict, bus: EventBus) -> None:
 
 
 def _run_clipboard(spec: dict, bus: EventBus) -> None:
-    """De-dup clipboard captures and let the gate type/redact them."""
+    """De-dup clipboard captures and let the gate type/redact them.
+
+    ``focus_path`` — per capture, or once for the block — is where the copy
+    happened: the transient the live adapter derives from the focused window, and
+    the thing the gate scopes the optional preview to. A row that omits it is
+    modelling a copy the focus probe could not place, which must not earn a preview.
+    """
     cap = ClipboardCapture()
+    default = spec.get("focus_path")
     for clip in spec.get("captures", []):
-        ev = cap.observe(clip["text"], clip["ts"])
+        ev = cap.observe(clip["text"], clip["ts"], clip.get("focus_path", default))
         if ev is not None:
             bus.emit(ev)
 
 
 def run_scenario(scn: dict) -> tuple[bool, list[str]]:
     """Run one scenario dict. Returns (passed, failure_messages)."""
+    from throughlog.privacy.app_policy import AppPolicy, DEFAULT_APP_POLICY, resolve_denylist
     from throughlog.privacy.diff_policy import DiffPolicy
 
     msgs: list[str] = []
@@ -181,8 +256,19 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
         # system-temp root) so sidecars are isolated, cleaned, and visible to the
         # sidecar leak-scan below.
         diff_policy = DiffPolicy(**scn.get("diff_policy", {}))
+        # Resolved the same way `config.app_policy_from` does, so a scenario that only
+        # says `{"enabled": true}` exercises the *shipped* denylist rather than a
+        # hand-written copy of it — the list itself is what needs proving.
+        ap_spec = scn.get("app_policy")
+        if ap_spec is None:
+            app_policy = DEFAULT_APP_POLICY
+        else:
+            procs, titles = resolve_denylist(ap_spec.get("denylist", []))
+            app_policy = AppPolicy(enabled=bool(ap_spec.get("enabled", True)),
+                                   processes=procs, titles=titles)
         diffs_dir = out / "diffs"
-        bus = EventBus(out, allow, diff_policy=diff_policy, diffs_dir=diffs_dir)
+        bus = EventBus(out, allow, diff_policy=diff_policy, app_policy=app_policy,
+                       diffs_dir=diffs_dir)
         for raw in scn.get("events", []):
             rec = dict(raw)
             rec.setdefault("schema_version", 2)
@@ -193,6 +279,10 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
             _run_processes(scn["processes"], bus)
         if "filesystem" in scn:
             _run_filesystem(scn["filesystem"], bus)
+        if "git_watch" in scn:
+            _run_git_watch(scn["git_watch"], bus)
+        if "shell" in scn:
+            _run_shell(scn["shell"], bus)
         if "agents" in scn:
             _run_agents(scn["agents"], bus)
         if "github" in scn:

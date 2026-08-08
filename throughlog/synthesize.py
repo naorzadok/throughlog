@@ -27,10 +27,11 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+from throughlog import activity
 from throughlog.schema import (
     NormalizedEvent,
     FOCUS_SESSION, DEEP_WORK, LONG_RUN, FILE_CHANGE, GIT_COMMIT,
-    NARRATION, CLIPBOARD, IDLE_START, IDLE_END, AGENT_REPORT,
+    NARRATION, CLIPBOARD, IDLE_START, IDLE_END, AGENT_REPORT, SHELL_COMMAND,
 )
 from throughlog.llm.client import LLMError
 from throughlog.llm.prompts import (
@@ -147,8 +148,50 @@ def _basename(path: str) -> str:
     return path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
 
 
+def _span(seconds: float) -> str:
+    """Seconds as the coarsest unit that still says something ("1h 20m", "6m")."""
+    secs = int(max(0.0, float(seconds or 0)))
+    if secs >= 3600:
+        return f"{secs // 3600}h {(secs % 3600) // 60}m"
+    return f"{secs // 60}m" if secs >= 60 else f"{secs}s"
+
+
 def _as_event(ev: Any) -> NormalizedEvent:
     return ev if isinstance(ev, NormalizedEvent) else NormalizedEvent.from_dict(ev)
+
+
+def _digest_by_basename(events: list[NormalizedEvent]) -> dict[str, str]:
+    """``basename -> "+34/-8: _post, _targets"`` folded across a day's events.
+
+    Keyed by basename to match the archive's existing "Files changed" list rather
+    than introduce a second, differently-keyed list of the same files. Counts add
+    up and symbol names union across the day, so a file touched in four commits
+    reads as everything worked on in it. Guarded for the same reason as
+    :func:`_render_digest`.
+    """
+    try:
+        from throughlog.privacy import diff_digest as dd
+        payloads = [(e.payload or {}).get("diff_digest") for e in events]
+        merged = dd.merge_by_basename([p for p in payloads if p])
+        return {base: dd.render_file(fd) for base, fd in merged.items()}
+    except Exception:
+        return {}
+
+
+def _render_digest(payload: Any) -> str:
+    """``+34/-8: _post, _targets; code`` for a stored ``diff_digest``, else ``""``.
+
+    Imported lazily and guarded because synthesis must survive anything a stored
+    payload can be — this reads events off disk, including ones written by older
+    versions, and a malformed digest is not a reason to lose a day's journal.
+    """
+    if not payload:
+        return ""
+    try:
+        from throughlog.privacy import diff_digest as dd
+        return dd.render_digest(payload)
+    except Exception:
+        return ""
 
 
 # --------------------------------------------------------------------------- #
@@ -180,6 +223,12 @@ def summarize_event(ev: NormalizedEvent) -> str:
         mode = p.get("mode", "")
         head = f"[{tm}] {t} {dur}s" + (f" ({mode})" if mode else "")
         parts = [head]
+        # A denylisted app is anonymized, not dropped (privacy/app_policy.py), so the
+        # day still reconstructs to its real hours. Say so explicitly — an unexplained
+        # block is exactly the thing a reader wastes time re-investigating.
+        if p.get("private"):
+            parts.append("  private: app on the denylist — duration only")
+            return "\n".join(parts)
         anchor = p.get("anchor") or p.get("process") or ""
         if anchor:
             proc = p.get("process", "")
@@ -189,6 +238,14 @@ def summarize_event(ev: NormalizedEvent) -> str:
         intent = p.get("intent")
         if isinstance(intent, dict) and intent.get("label"):
             parts.append(f'  intent: "{intent["label"]}"')
+        # What kind of work this was, and where. Derived from the anchor at read
+        # time (throughlog/activity.py) rather than stored, so an hour on a call
+        # stops arriving as an unnamed block — including on days already captured.
+        act = activity.classify(anchor, str(p.get("process", "")))
+        if act.kind:
+            parts.append(f"  kind: {act.kind}")
+        if act.domain:
+            parts.append(f"  site: {act.domain}")
         sats = [s.get("title", "") for s in p.get("satellites", []) or []
                 if isinstance(s, dict) and s.get("title")]
         if sats:
@@ -198,9 +255,13 @@ def summarize_event(ev: NormalizedEvent) -> str:
             parts.append(f"  cmd: {cmd}")
         return "\n".join(parts)
 
-    # A diff lives only in the sidecar (referenced by hash); the marker hints it
-    # exists without ever putting diff text into the line (so it never reaches an LLM).
-    diff_mark = " (+diff)" if p.get("diff_ref") else ""
+    # What changed, structurally. The digest is names + counts derived post-scrub
+    # (privacy/diff_digest.py) — no diff text ever reaches this line, and therefore
+    # none ever reaches an LLM. The bare "(+diff)" marker remains the fallback for
+    # events captured before the digest existed, where all we know is that a
+    # sidecar exists.
+    digest = _render_digest(p.get("diff_digest"))
+    diff_mark = f" ({digest})" if digest else (" (+diff)" if p.get("diff_ref") else "")
 
     if t == FILE_CHANGE:
         return f"[{tm}] file {p.get('action', 'changed')}: {p.get('path', '')}{diff_mark}"
@@ -217,6 +278,13 @@ def summarize_event(ev: NormalizedEvent) -> str:
 
     if t == CLIPBOARD:
         return f"[{tm}] clipboard {p.get('kind', '')} {p.get('host', '')}".rstrip()
+
+    if t == SHELL_COMMAND:
+        dur = _as_int(p.get("duration_sec"))
+        reps = _as_int(p.get("repeats"))
+        tail = f" ×{reps}" if reps > 1 else ""
+        return (f"[{tm}] ran: {p.get('command', '')} ({dur}s{tail})"
+                f" in {p.get('cwd', '')}").rstrip()
 
     if t == AGENT_REPORT:
         import json
@@ -257,6 +325,23 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent]) -> str
             lines.append(f"- {_hhmm(e.ts_wall)} — {anchor} ({meta}){intent_str}{sat_str}")
         lines.append("")
 
+        # The number the day could never produce. Half of most days is not code, and
+        # an hour on a call arrived here as a session on an app with no file and no
+        # intent — captured, and unnameable. Derived from the anchor titles already
+        # in these events (throughlog/activity.py), which is why it applies to every
+        # day already on disk rather than only to days captured from here on.
+        # A denylisted session has no anchor and no process, so it contributes to
+        # nothing — private time stays private and stays uncounted.
+        kinds = activity.rollup([(str((e.payload or {}).get("anchor", "")),
+                                  str((e.payload or {}).get("process", "")),
+                                  _as_int((e.payload or {}).get("duration_sec")))
+                                 for e in sessions])
+        if kinds:
+            lines.append("### Time by activity")
+            for kind, secs in sorted(kinds.items(), key=lambda kv: -kv[1]):
+                lines.append(f"- {kind}: {_span(secs)}")
+            lines.append("")
+
     commits = [e for e in events if e.type == GIT_COMMIT]
     if commits:
         lines.append("### Commits")
@@ -291,8 +376,35 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent]) -> str
             if name and name not in files:
                 files.append(name)
     if files:
+        # Attach the structural digest where one exists. This is the tier that has
+        # to carry it: the archive is the fallback for every LLM failure and, once
+        # retention ages the raw store out, the permanent record. A bare list of
+        # basenames is the least it could say; +N/-M and the symbols worked on is
+        # the difference between "touched client.py" and a record of the work.
+        digests = _digest_by_basename(events)
         lines.append("### Files changed")
-        lines.extend(f"- {n}" for n in files)
+        for n in files:
+            frag = digests.get(n, "")
+            lines.append(f"- {n} ({frag})" if frag else f"- {n}")
+        lines.append("")
+
+    # What was run. Grouped by tool rather than listed one command per line: forty
+    # `pytest` invocations are one activity ("tested, a lot"), and the archive is
+    # the tier that has to stay readable years later. The exact command lines are
+    # still in the timeline for anyone who needs them.
+    cmds = [e for e in events if e.type == SHELL_COMMAND]
+    if cmds:
+        by_tool: dict[str, list[int]] = {}
+        for e in cmds:
+            p = e.payload or {}
+            runs = max(1, _as_int(p.get("repeats")))
+            rec = by_tool.setdefault(str(p.get("tool") or "command"), [0, 0])
+            rec[0] += runs
+            rec[1] += _as_int(p.get("duration_sec"))
+        lines.append("### Commands run")
+        for tool, (runs, secs) in sorted(by_tool.items(), key=lambda kv: -kv[1][1]):
+            span = f", {secs // 60}m" if secs >= 60 else (f", {secs}s" if secs else "")
+            lines.append(f"- {tool} ×{runs}{span}")
         lines.append("")
 
     notes = [e for e in events if e.type == NARRATION]

@@ -13,6 +13,16 @@ thin-log discipline apply uniformly. This adapter is the deterministic intake:
   * ``recv_ts`` is stamped at intake so the timeline can place a late report by
     its real ``ts_wall``, not its arrival — cases A2/A4.
 
+**Trust is split by transport, and only here.** A report read from the local drop
+folder is first-party — the folder is a filesystem path only local processes can
+write, so your own Claude Code hook clears the same bar the commit watcher does,
+and the gate lets it keep a body and a derived digest. A report that arrived over
+the HTTP endpoint below (or the relay, or sync) is an anonymous sender and stays
+fully stripped. The distinction is made by the *caller* passing ``first_party``;
+nothing in the report influences it, because the sender is exactly who must not
+get a vote. Before this split, a local hook was treated identically to a stranger
+on the network, which quietly defeated the product's own agent-oversight goal.
+
 Nothing here calls an LLM. The live driver (drop folder + a stdlib HTTP endpoint)
 lazily uses only the standard library.
 """
@@ -22,6 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from throughlog.privacy.gate import FIRST_PARTY_KEY
 from throughlog.schema import (
     NormalizedEvent, Source, validate, now_iso,
     AGENT_REPORT, SCHEMA_VERSION,
@@ -76,9 +87,20 @@ def _rejected_stub(raw: dict, errors: list[str], now: str) -> NormalizedEvent:
 
 
 def ingest_report(raw: dict, *, now: str | None = None,
-                  cfg: AgentIngestConfig | None = None) -> NormalizedEvent:
+                  cfg: AgentIngestConfig | None = None,
+                  first_party: bool = False) -> NormalizedEvent:
     """Validate + trust-classify one agent report. Always returns an event
-    (never drops): rejected reports become audit stubs."""
+    (never drops): rejected reports become audit stubs.
+
+    ``first_party`` says the report came in over a **local** transport — today that
+    means the drop folder, a filesystem path only local processes can write. It
+    defaults to False so every other caller (the HTTP endpoint here, the relay, a
+    future one nobody has written yet) is untrusted without having to remember to
+    say so. It is a *transport* fact, decided by the caller: nothing in ``raw``
+    influences it, which is the point — the sender is precisely who must not get a
+    vote. The gate turns it into the retention decision (see
+    ``privacy.gate.FIRST_PARTY_KEY``).
+    """
     now = now or now_iso()
     cfg = cfg or AgentIngestConfig()
 
@@ -91,6 +113,8 @@ def ingest_report(raw: dict, *, now: str | None = None,
     if errors:
         return _rejected_stub(raw, errors, now)
 
+    # from_dict drops any `_`-prefixed payload key, so a report that shipped its own
+    # `_first_party` (or `_diff_clean`) loses it here, before we set ours.
     ev = NormalizedEvent.from_dict(rec)
     ev.recv_ts = now
     reasons = _anomalies(ev, now, cfg)
@@ -99,6 +123,12 @@ def ingest_report(raw: dict, *, now: str | None = None,
         ev.payload = {**ev.payload, "trust_reasons": reasons}
     else:
         ev.trust = "validated"
+        if first_party:
+            # Both halves are required: a local transport AND a report we found no
+            # reason to doubt. A demoted report keeps its content stripped even from
+            # the drop folder — the cost of being wrong here is retained content,
+            # and the cost of being cautious is a missing diff digest.
+            ev.payload[FIRST_PARTY_KEY] = True
     return ev
 
 
@@ -106,9 +136,16 @@ def ingest_report(raw: dict, *, now: str | None = None,
 # Live driver — drop folder + stdlib HTTP endpoint (no third-party deps).
 # --------------------------------------------------------------------------- #
 def ingest_drop_folder(emitter, folder, *, cfg: AgentIngestConfig | None = None,
-                       archive=None) -> int:
+                       archive=None, first_party: bool = True) -> int:
     """Ingest every *.json report file in ``folder`` through the gate/bus. Each
-    file may hold one report object or a list of them. Returns the count emitted."""
+    file may hold one report object or a list of them. Returns the count emitted.
+
+    ``first_party`` defaults to True because that is what this function *is*: a
+    local filesystem folder, writable only by processes already running as this
+    user — the same bar the commit watcher and the terminal watcher clear. It stays
+    a parameter, not a constant, because the drop folder is configurable and a user
+    who points it at a network share has changed the transport; pass False there.
+    """
     import json
     from pathlib import Path
 
@@ -124,7 +161,7 @@ def ingest_drop_folder(emitter, folder, *, cfg: AgentIngestConfig | None = None,
             continue
         reports = data if isinstance(data, list) else [data]
         for raw in reports:
-            emitter.emit(ingest_report(raw, cfg=cfg))
+            emitter.emit(ingest_report(raw, cfg=cfg, first_party=first_party))
             count += 1
         if archive is not None:
             from pathlib import Path as _P
@@ -133,7 +170,8 @@ def ingest_drop_folder(emitter, folder, *, cfg: AgentIngestConfig | None = None,
 
 
 def watch_drop_folder_live(emitter, folder, *, stop=None, interval_sec: float = 5.0,
-                           cfg: AgentIngestConfig | None = None, archive=None) -> None:
+                           cfg: AgentIngestConfig | None = None, archive=None,
+                           first_party: bool = True) -> None:
     """Poll a drop folder for agent reports until ``stop`` (a threading.Event)
     is set or KeyboardInterrupt. Each pass ingests and (if ``archive`` is given)
     moves processed report files. A single bad pass never kills the loop."""
@@ -148,7 +186,8 @@ def watch_drop_folder_live(emitter, folder, *, stop=None, interval_sec: float = 
     try:
         while not stop.is_set():
             try:
-                ingest_drop_folder(emitter, folder, cfg=cfg, archive=archive)
+                ingest_drop_folder(emitter, folder, cfg=cfg, archive=archive,
+                                   first_party=first_party)
             except Exception:
                 pass
             stop.wait(interval_sec)
@@ -158,7 +197,11 @@ def watch_drop_folder_live(emitter, folder, *, stop=None, interval_sec: float = 
 
 def serve_http(emitter, *, host: str = "127.0.0.1", port: int = 8787,
                cfg: AgentIngestConfig | None = None):
-    """A tiny stdlib HTTP endpoint: agents POST a JSON report to /report."""
+    """A tiny stdlib HTTP endpoint: agents POST a JSON report to /report.
+
+    Never first-party, even bound to 127.0.0.1: anything that can open a socket can
+    post here, including a page in a browser, so the sender is not identifiable the
+    way a writer to a local folder is."""
     import json
     from http.server import BaseHTTPRequestHandler, HTTPServer
 

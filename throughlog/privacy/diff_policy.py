@@ -43,9 +43,26 @@ DIFF_TRUNCATED = "diff_truncated"
 DIFF_BINARY_SUPPRESSED = "diff_binary_suppressed"
 DIFF_SUPPRESSED_IGNORED = "diff_suppressed_ignored"
 DIFF_ERROR_SUPPRESSED = "diff_error_suppressed"
+DIFF_DIGESTED = "diff_digested"
 COMMIT_BODY_CAPTURED = "commit_body_captured"
 DIFFSTAT_CAPTURED = "diffstat_captured"
 CLIPBOARD_PREVIEW = "clipboard_preview"
+# The preview was switched on, but the copy did not happen inside a tracked
+# project, so none was kept. Stamped rather than left silent because "no preview"
+# has two very different causes — the feature is off, or the feature is on and
+# the scope refused this copy — and only the audit trail can tell them apart.
+CLIPBOARD_OUT_OF_SCOPE = "clipboard_out_of_scope"
+# An agent report arrived carrying gate-derived keys it cannot have earned
+# (`diff_digest`, `diff_ref`, ...). They were discarded; a first-party report has
+# its digest re-derived afterwards from a diff this gate scrubbed itself.
+AGENT_CLAIM_DISCARDED = "agent_claim_discarded"
+# ...and the counterpart: this report came in over a local, first-party transport,
+# so it was eligible for the same body/digest retention a local commit gets. The
+# code is what makes the trust split visible in `--audit` rather than implied.
+# Deliberately NOT named after the `_first_party` transient: that marker must never
+# appear in a persisted event, and a code containing it as a substring would make
+# "grep the store for the marker" answer yes on every upgraded report.
+AGENT_LOCAL_TRANSPORT = "agent_local_transport"
 
 
 @dataclass(frozen=True)
@@ -63,6 +80,35 @@ class DiffPolicy:
     ignore_globs: tuple[str, ...] = ()
     clipboard_preview: bool = False
     clipboard_preview_chars: int = DEFAULT_PREVIEW_CHARS
+    # Retention of *derived structure* rather than of content. Separable from
+    # capture_diffs on purpose: the digest (names + counts, never a code line) is
+    # what the journal can actually read, and it is derived post-scrub, so it can
+    # be on by default while keeping the scrubbed diff itself stays opt-in.
+    diff_digest: bool = False
+    commit_body: bool = False
+    diffstat: bool = False
+
+    @property
+    def wants_body(self) -> bool:
+        """Whether the commit message body may be retained.
+
+        ``capture_diffs`` implies it because it was the *only* switch before these
+        fields existed — an existing config that turned diffs on must keep getting
+        the body it already had, rather than silently losing it to a new default.
+        """
+        return self.capture_diffs or self.commit_body
+
+    @property
+    def wants_diffstat(self) -> bool:
+        return self.capture_diffs or self.diffstat
+
+    @property
+    def diff_aware(self) -> bool:
+        """Whether the gate's opt-in diff step does anything at all. With
+        :data:`DEFAULT_POLICY` this is False, which is what keeps the gate
+        byte-identical to before any of this existed."""
+        return bool(self.capture_diffs or self.diff_digest
+                    or self.commit_body or self.diffstat)
 
 
 DEFAULT_POLICY = DiffPolicy()

@@ -1,0 +1,26 @@
+{
+  "name": "p9_activity_derived_not_captured",
+  "description": "P9 — naming the non-code half of the day costs nothing at capture. An hour on a Zoom call and a stretch of pull-request review persist EXACTLY the keys they always did: the kind of work and the site are derived from the anchor at synthesis time (throughlog/activity.py), so no `work_kind`, no `domain` and no `site` key ever reaches the store. The guard matters because the obvious 'optimization' is to bake the classification into the event at capture time — which would freeze it, stop it improving days already on disk, and quietly turn a read-time refinement into new capture surface.",
+  "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
+  "focus": {
+    "anchor_timeout_sec": 60,
+    "idle_threshold_sec": 600,
+    "ticks": [
+      {"ts": "2026-06-21T09:00:00+03:00", "window": {"title": "Sprint sync - Zoom Meeting", "process": "Zoom.exe"}, "keys": 5},
+      {"ts": "2026-06-21T09:05:00+03:00", "window": {"title": "Sprint sync - Zoom Meeting", "process": "Zoom.exe"}, "keys": 10},
+      {"ts": "2026-06-21T09:10:00+03:00", "window": {"title": "Sprint sync - Zoom Meeting", "process": "Zoom.exe"}, "keys": 15},
+      {"ts": "2026-06-21T09:12:00+03:00", "window": {"title": "Scope the clipboard preview by focus #128 - naor/throughlog - Pull Request - Google Chrome", "process": "chrome.exe"}, "keys": 40},
+      {"ts": "2026-06-21T09:20:00+03:00", "window": {"title": "Scope the clipboard preview by focus #128 - naor/throughlog - Pull Request - Google Chrome", "process": "chrome.exe"}, "keys": 60},
+      {"ts": "2026-06-21T09:28:00+03:00", "window": {"title": "Scope the clipboard preview by focus #128 - naor/throughlog - Pull Request - Google Chrome", "process": "chrome.exe"}, "keys": 90},
+      {"ts": "2026-06-21T09:30:00+03:00", "window": {"title": "gate.py - throughlog - Visual Studio Code", "process": "Code.exe"}, "keys": 400},
+      {"ts": "2026-06-21T09:40:00+03:00", "window": {"title": "gate.py - throughlog - Visual Studio Code", "process": "Code.exe"}, "keys": 800},
+      {"ts": "2026-06-21T09:50:00+03:00", "window": {"title": "gate.py - throughlog - Visual Studio Code", "process": "Code.exe"}, "keys": 1600}
+    ]
+  },
+  "expect": {
+    "written": 3,
+    "event_types": {"FOCUS_SESSION": 3},
+    "persisted_present": ["Zoom Meeting", "Pull Request", "gate.py"],
+    "persisted_absent": ["work_kind", "\"domain\"", "\"site\"", "github.com"]
+  }
+}

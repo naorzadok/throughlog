@@ -245,4 +245,37 @@ def diff_policy_from(config: dict[str, Any] | None = None,
         ignore_globs=tuple(dict.fromkeys(globs)),          # de-dup, preserve order
         clipboard_preview=bool(priv.get("clipboard_preview", False)),
         clipboard_preview_chars=int(priv.get("clipboard_preview_chars", 256)),
+        # Structure, not content. Absent from config these stay off, so a bare
+        # `{}` still yields DEFAULT_POLICY; config.example.json is what opts in.
+        diff_digest=bool(priv.get("diff_digest", False)),
+        commit_body=bool(priv.get("commit_body", False)),
+        diffstat=bool(priv.get("diffstat", False)),
+    )
+
+
+def app_policy_from(config: dict[str, Any] | None = None):
+    """Build the sensitive-app denylist from `config.privacy.*`.
+
+    Note the default here is **on** (`deny_sensitive_apps` defaults True) while the
+    `AppPolicy` dataclass default is off. That asymmetry is deliberate and the
+    opposite way round from `diff_policy_from`: a diff toggle that defaults off is a
+    privacy *guarantee*, whereas a denylist that defaults off is a privacy *hole* —
+    an existing user upgrading would keep recording their banking tabs until they
+    found a setting. The dataclass default stays off purely so `DEFAULT_APP_POLICY`
+    is a no-op and library callers/tests are byte-identical to before the feature.
+    """
+    from throughlog.privacy.app_policy import AppPolicy, resolve_denylist
+
+    if config is None:
+        try:
+            config = load_config()
+        except FileNotFoundError:
+            config = {}
+
+    priv = config.get("privacy", {}) or {}
+    procs, titles = resolve_denylist(priv.get("app_denylist", []) or [])
+    return AppPolicy(
+        enabled=bool(priv.get("deny_sensitive_apps", True)),
+        processes=procs,
+        titles=titles,
     )

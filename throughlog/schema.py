@@ -28,10 +28,11 @@ IDLE_END = "IDLE_END"
 DEEP_WORK = "DEEP_WORK"           # opaque-app deep work (mouse+saves, ~0 keys)
 LONG_RUN = "LONG_RUN"             # long-running compute, no human present
 AGENT_REPORT = "AGENT_REPORT"     # ingested agent/remote report
+SHELL_COMMAND = "SHELL_COMMAND"   # a command run in a tracked project's directory
 
 EVENT_TYPES: frozenset[str] = frozenset({
     FOCUS_SESSION, FILE_CHANGE, GIT_COMMIT, NARRATION, CLIPBOARD,
-    IDLE_START, IDLE_END, DEEP_WORK, LONG_RUN, AGENT_REPORT,
+    IDLE_START, IDLE_END, DEEP_WORK, LONG_RUN, AGENT_REPORT, SHELL_COMMAND,
 })
 
 SOURCE_KINDS: frozenset[str] = frozenset({"os", "fs", "git", "intent", "agent", "remote"})
@@ -147,7 +148,17 @@ class NormalizedEvent:
             type=d.get("type", ""),
             source=Source.from_dict(d.get("source", {})),
             ts_wall=d.get("ts_wall", ""),
-            payload=dict(d.get("payload", {})),
+            # Symmetric with to_dict, and load-bearing: because to_dict never writes
+            # a "_" key, a "_" key in a *deserialized* dict cannot have come from our
+            # own writer — whoever produced the JSON put it there. Dropping it on the
+            # way in is what makes the transient namespace process-local, and that is
+            # the whole reason a transient can be trusted: a remote agent report
+            # cannot inject `_diff_clean` (which the bus would write verbatim to a
+            # sidecar, unscrubbed) nor `_first_party` (which the gate reads as "this
+            # came from a local source"). Both would otherwise be a payload key an
+            # attacker controls, which is exactly what those markers must not be.
+            payload={k: v for k, v in dict(d.get("payload", {})).items()
+                     if not str(k).startswith("_")},
             recv_ts=d.get("recv_ts", ""),
             clock_offset_sec=_coerce_offset(d.get("clock_offset_sec")),
             attribution=Attribution.from_dict(d.get("attribution", {})),
