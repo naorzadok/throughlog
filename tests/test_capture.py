@@ -80,7 +80,7 @@ class BuildSources(unittest.TestCase):
         names = [s.name for s in build_sources(
             {}, ["C:/proj"], agent_drop_dir="drop")]
         self.assertEqual(names, ["os_focus", "proc_monitor", "fs_git", "git",
-                                 "clipboard", "agent_ingest"])
+                                 "shell", "clipboard", "agent_ingest"])
 
     def test_flags_disable_sources(self):
         names = [s.name for s in build_sources(
@@ -103,6 +103,18 @@ class BuildSources(unittest.TestCase):
             {}, ["C:/proj"], enable_git=False)])
         self.assertNotIn("git", [s.name for s in build_sources(
             {"capture": {"enable_git": False}}, ["C:/proj"])])
+
+    def test_shell_watcher_is_bound_to_the_allowlist(self):
+        # Stricter than the others: without roots it would have to read the cwd of
+        # every process on the machine to find out whether it cared, so it does
+        # nothing at all rather than observing everything and discarding it.
+        self.assertNotIn("shell", [s.name for s in build_sources({}, [])])
+
+    def test_shell_watcher_can_be_turned_off_by_flag_or_config(self):
+        self.assertNotIn("shell", [s.name for s in build_sources(
+            {}, ["C:/proj"], enable_shell=False)])
+        self.assertNotIn("shell", [s.name for s in build_sources(
+            {"capture": {"enable_shell": False}}, ["C:/proj"])])
 
 
 class SupervisorLifecycle(unittest.TestCase):

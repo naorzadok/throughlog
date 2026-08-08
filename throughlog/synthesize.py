@@ -30,7 +30,7 @@ from typing import Any
 from throughlog.schema import (
     NormalizedEvent,
     FOCUS_SESSION, DEEP_WORK, LONG_RUN, FILE_CHANGE, GIT_COMMIT,
-    NARRATION, CLIPBOARD, IDLE_START, IDLE_END, AGENT_REPORT,
+    NARRATION, CLIPBOARD, IDLE_START, IDLE_END, AGENT_REPORT, SHELL_COMMAND,
 )
 from throughlog.llm.client import LLMError
 from throughlog.llm.prompts import (
@@ -262,6 +262,13 @@ def summarize_event(ev: NormalizedEvent) -> str:
     if t == CLIPBOARD:
         return f"[{tm}] clipboard {p.get('kind', '')} {p.get('host', '')}".rstrip()
 
+    if t == SHELL_COMMAND:
+        dur = _as_int(p.get("duration_sec"))
+        reps = _as_int(p.get("repeats"))
+        tail = f" ×{reps}" if reps > 1 else ""
+        return (f"[{tm}] ran: {p.get('command', '')} ({dur}s{tail})"
+                f" in {p.get('cwd', '')}").rstrip()
+
     if t == AGENT_REPORT:
         import json
         summary = p.get("summary") or p.get("note") or json.dumps(p, ensure_ascii=False)[:160]
@@ -345,6 +352,25 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent]) -> str
         for n in files:
             frag = digests.get(n, "")
             lines.append(f"- {n} ({frag})" if frag else f"- {n}")
+        lines.append("")
+
+    # What was run. Grouped by tool rather than listed one command per line: forty
+    # `pytest` invocations are one activity ("tested, a lot"), and the archive is
+    # the tier that has to stay readable years later. The exact command lines are
+    # still in the timeline for anyone who needs them.
+    cmds = [e for e in events if e.type == SHELL_COMMAND]
+    if cmds:
+        by_tool: dict[str, list[int]] = {}
+        for e in cmds:
+            p = e.payload or {}
+            runs = max(1, _as_int(p.get("repeats")))
+            rec = by_tool.setdefault(str(p.get("tool") or "command"), [0, 0])
+            rec[0] += runs
+            rec[1] += _as_int(p.get("duration_sec"))
+        lines.append("### Commands run")
+        for tool, (runs, secs) in sorted(by_tool.items(), key=lambda kv: -kv[1][1]):
+            span = f", {secs // 60}m" if secs >= 60 else (f", {secs}s" if secs else "")
+            lines.append(f"- {tool} ×{runs}{span}")
         lines.append("")
 
     notes = [e for e in events if e.type == NARRATION]

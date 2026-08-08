@@ -74,8 +74,12 @@ KEY_MEANING: dict[str, str] = {
     "cpu_peak": "peak CPU use of a long-running process",
     "pid": "process id",
     "unattended": "whether the process ran with nobody at the keyboard",
+    "command": "a command you ran in a tracked project folder (scrubbed)",
+    "cwd": "the directory a command ran in, inside a tracked project only",
+    "shell": "which shell started the command",
+    "repeats": "how many times the same command repeated (a count)",
     "summary": "an AI agent's own summary of what it did",
-    "tool": "which agent/tool reported",
+    "tool": "which agent/tool reported, or the tool a command invoked",
     "status": "how the agent's task finished",
     "session_id": "the agent session this belongs to",
 }

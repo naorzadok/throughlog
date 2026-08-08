@@ -31,7 +31,7 @@ from typing import Any
 from throughlog.schema import (
     NormalizedEvent, Attribution,
     FOCUS_SESSION, DEEP_WORK, FILE_CHANGE, GIT_COMMIT, NARRATION, CLIPBOARD,
-    IDLE_START, IDLE_END, LONG_RUN, AGENT_REPORT,
+    IDLE_START, IDLE_END, LONG_RUN, AGENT_REPORT, SHELL_COMMAND,
 )
 from throughlog.privacy.redactors import normalize_home_paths
 from throughlog.llm.client import LLMError, strip_reasoning
@@ -80,6 +80,16 @@ def _event_signals(ev: NormalizedEvent) -> dict[str, Any]:
             paths.append(str(f))
         if p.get("message"):
             titles.append(str(p["message"]))
+    if ev.type == SHELL_COMMAND:
+        # cwd is the strongest signal there is (a path), and the command text is a
+        # keyword signal in its own right — `alembic upgrade` says which project as
+        # loudly as a filename does.
+        if p.get("cwd"):
+            paths.append(str(p["cwd"]))
+        if p.get("command"):
+            titles.append(str(p["command"]))
+        if p.get("tool"):
+            procs.append(str(p["tool"]).lower())
     if ev.type == NARRATION and p.get("note"):
         note = str(p["note"])
         titles.append(note)
@@ -258,6 +268,8 @@ def event_summary(ev: NormalizedEvent, index: int) -> str:
         lines.append(f'  note="{p.get("note", "")}"')
     elif ev.type == CLIPBOARD:
         lines.append(f'  clipboard kind={p.get("kind", "")} host={p.get("host", "")}')
+    elif ev.type == SHELL_COMMAND:
+        lines.append(f'  cwd={p.get("cwd", "")} cmd="{p.get("command", "")}"')
     else:
         lines.append(f"  {json.dumps(p, ensure_ascii=False)[:120]}")
     return "\n".join(lines)

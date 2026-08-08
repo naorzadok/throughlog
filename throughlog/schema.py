@@ -28,10 +28,11 @@ IDLE_END = "IDLE_END"
 DEEP_WORK = "DEEP_WORK"           # opaque-app deep work (mouse+saves, ~0 keys)
 LONG_RUN = "LONG_RUN"             # long-running compute, no human present
 AGENT_REPORT = "AGENT_REPORT"     # ingested agent/remote report
+SHELL_COMMAND = "SHELL_COMMAND"   # a command run in a tracked project's directory
 
 EVENT_TYPES: frozenset[str] = frozenset({
     FOCUS_SESSION, FILE_CHANGE, GIT_COMMIT, NARRATION, CLIPBOARD,
-    IDLE_START, IDLE_END, DEEP_WORK, LONG_RUN, AGENT_REPORT,
+    IDLE_START, IDLE_END, DEEP_WORK, LONG_RUN, AGENT_REPORT, SHELL_COMMAND,
 })
 
 SOURCE_KINDS: frozenset[str] = frozenset({"os", "fs", "git", "intent", "agent", "remote"})

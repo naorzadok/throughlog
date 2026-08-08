@@ -166,6 +166,29 @@ def _run_git_watch(spec: dict, bus: EventBus) -> None:
                       now=spec.get("now", "2026-06-21T23:59:00+03:00"))
 
 
+def _run_shell(spec: dict, bus: EventBus) -> None:
+    """Drive the terminal adapter's pure core through the real bus.
+
+    The rows here declare *ticks* — what was running when — rather than commands,
+    because that is the thing the adapter actually observes and the thing that
+    decides whether a command was seen at all. The live driver is skipped for the
+    usual reason: it reads psutil, and re-testing psutil proves nothing."""
+    from throughlog.sources.shell import CommandTracker, ProcTick, ShellProc
+
+    tracker = CommandTracker(coalesce_sec=spec.get("coalesce_sec", 120.0))
+    for tick in spec.get("ticks", []):
+        procs = [ShellProc(pid=p.get("pid", 0), parent=p.get("parent", "powershell.exe"),
+                           cmdline=p.get("cmd", ""), cwd=p.get("cwd", ""),
+                           started=p.get("started", tick.get("ts", "")),
+                           argv=tuple(p.get("argv", ()) or ()))
+                 for p in tick.get("procs", [])]
+        for ev in tracker.feed(ProcTick(ts=tick.get("ts", ""), procs=procs)):
+            bus.emit(ev)
+    # Capture always stops eventually; whatever was still running is emitted then.
+    for ev in tracker.close():
+        bus.emit(ev)
+
+
 def _run_agents(spec: dict, bus: EventBus) -> None:
     """Ingest declarative agent reports (validate -> trust) into the bus."""
     cfg = AgentIngestConfig(
@@ -244,6 +267,8 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
             _run_filesystem(scn["filesystem"], bus)
         if "git_watch" in scn:
             _run_git_watch(scn["git_watch"], bus)
+        if "shell" in scn:
+            _run_shell(scn["shell"], bus)
         if "agents" in scn:
             _run_agents(scn["agents"], bus)
         if "github" in scn:

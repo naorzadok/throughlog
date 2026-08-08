@@ -43,7 +43,8 @@ from throughlog.schema import NormalizedEvent, now_iso
 from throughlog.bus import EventBus
 from throughlog.privacy.allowlist import Allowlist
 from throughlog import config as cfgmod
-from throughlog.sources import os_focus, proc_monitor, fs_git, intent_bridge, agent_ingest
+from throughlog.sources import (os_focus, proc_monitor, fs_git, intent_bridge,
+                                agent_ingest, shell)
 
 
 # --------------------------------------------------------------------------- #
@@ -123,9 +124,23 @@ def git_spec(roots: list[str], *, diff_policy: Any = None,
         poll_sec=poll_sec))
 
 
+def shell_spec(roots: list[str], *, poll_sec: float = 2.0,
+               coalesce_sec: float = 120.0) -> SourceSpec | None:
+    """The terminal watcher for `roots`, or None when there is nothing to scope to.
+
+    Bound to the allowlist like the other two, and for a stricter reason: without
+    roots it would have to read the working directory of every process on the
+    machine to find out whether it cared. An empty allowlist means it does nothing
+    at all, rather than observing everything and discarding it at the gate."""
+    if not roots:
+        return None
+    return SourceSpec("shell", lambda e, stop: shell.watch_commands_live(
+        e, roots, stop=stop, poll_sec=poll_sec, coalesce_sec=coalesce_sec))
+
+
 def build_sources(cfg: dict[str, Any], roots: list[str], *,
                   enable_clipboard: bool = True, enable_agents: bool = True,
-                  enable_git: bool = True,
+                  enable_git: bool = True, enable_shell: bool = True,
                   agent_drop_dir: str | Path | None = None,
                   agent_archive_dir: str | Path | None = None,
                   exclude_dirs: list[str | Path] | None = None,
@@ -160,6 +175,12 @@ def build_sources(cfg: dict[str, Any], roots: list[str], *,
                       poll_sec=float(cap.get("git_poll_sec", 30.0)))
         if gs is not None:
             specs.append(gs)
+
+    if enable_shell and cap.get("enable_shell", True):
+        ss = shell_spec(roots, poll_sec=float(cap.get("shell_poll_sec", 2.0)),
+                        coalesce_sec=float(cap.get("shell_coalesce_sec", 120.0)))
+        if ss is not None:
+            specs.append(ss)
 
     if enable_clipboard and cap.get("enable_clipboard", True):
         specs.append(SourceSpec("clipboard", lambda e, stop: intent_bridge.watch_clipboard_live(
@@ -392,6 +413,7 @@ class RegistryWatcher:
 
 def _reload_registry(sup: Supervisor, bus: EventBus, *, exclude_dirs: list[Path],
                      state_dir: Path | None = None, enable_git: bool = True,
+                     enable_shell: bool = True,
                      log: Callable[[str], None] | None = None) -> list[Path]:
     """Re-read config + projects, swap the live allowlist/diff-policy, and cycle the
     filesystem watcher onto the new roots. Returns the new roots.
@@ -420,6 +442,11 @@ def _reload_registry(sup: Supervisor, bus: EventBus, *, exclude_dirs: list[Path]
         sup.cycle_source("git", git_spec(
             [str(r) for r in roots], diff_policy=policy,
             state_path=(state_dir / "git_watermarks.json") if state_dir else None))
+    # Same reasoning for the terminal watcher, and the same idle-until-adopted case:
+    # with no roots there was no spec at startup, and the commands run in the folder
+    # the user just adopted are happening right now.
+    if enable_shell:
+        sup.cycle_source("shell", shell_spec([str(r) for r in roots]))
     if log is not None:
         log(f"[tl] registry reloaded — allowlist roots: {len(roots)}")
     return roots
@@ -440,7 +467,8 @@ class Runtime:
 
 
 def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
-                  enable_git: bool = True, heartbeat_sec: float = 30.0,
+                  enable_git: bool = True, enable_shell: bool = True,
+                  heartbeat_sec: float = 30.0,
                   cfg: dict[str, Any] | None = None,
                   projects: list[dict[str, Any]] | None = None) -> Runtime:
     """Resolve config -> allowlist -> bus -> sources -> Supervisor (not started)."""
@@ -464,7 +492,7 @@ def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
     sources = build_sources(
         cfg, [str(r) for r in roots],
         enable_clipboard=enable_clipboard, enable_agents=enable_agents,
-        enable_git=enable_git, agent_drop_dir=agent_drop,
+        enable_git=enable_git, enable_shell=enable_shell, agent_drop_dir=agent_drop,
         agent_archive_dir=agent_archive, exclude_dirs=[ddir, journal_dir],
         state_dir=ddir, diff_policy=diff_policy)
 
@@ -481,7 +509,8 @@ def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
         def _on_tick() -> None:
             if watcher.changed():
                 _reload_registry(sup, bus, exclude_dirs=[ddir, journal_dir],
-                                 state_dir=ddir, enable_git=enable_git, log=print)
+                                 state_dir=ddir, enable_git=enable_git,
+                                 enable_shell=enable_shell, log=print)
 
         sup.on_tick = _on_tick
 
@@ -492,12 +521,14 @@ def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
 # Top-level entry
 # --------------------------------------------------------------------------- #
 def run_capture(*, enable_clipboard: bool = True, enable_agents: bool = True,
-                enable_git: bool = True, heartbeat_sec: float = 30.0,
+                enable_git: bool = True, enable_shell: bool = True,
+                heartbeat_sec: float = 30.0,
                 hotkeys: bool = True, cfg: dict[str, Any] | None = None,
                 projects: list[dict[str, Any]] | None = None) -> Supervisor:
     """Build the bus + sources from config and run the supervisor until stopped."""
     rt = build_runtime(enable_clipboard=enable_clipboard, enable_agents=enable_agents,
-                       enable_git=enable_git, heartbeat_sec=heartbeat_sec,
+                       enable_git=enable_git, enable_shell=enable_shell,
+                       heartbeat_sec=heartbeat_sec,
                        cfg=cfg, projects=projects)
     sup, bus, roots = rt.sup, rt.bus, rt.roots
 

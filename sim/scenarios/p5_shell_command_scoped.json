@@ -1,0 +1,35 @@
+{
+  "name": "p5_shell_command_scoped",
+  "description": "Phase 2.3 — terminal work reaches the journal, and only from inside a tracked project. Four commands run in the same minute: two in the tracked repo, one in a personal folder, one that is navigation. The personal one is dropped by the gate, not by the adapter — SHELL_COMMAND is path-gated on `cwd` exactly like FILE_CHANGE is on `path`, which is the whole reason this adapter watches processes (which have a cwd) instead of shell history (which does not). `cd ..` never becomes an event at all. The surviving `curl` carries a bearer token in its arguments and lands scrubbed, proving the command text goes *through* the secret redactors rather than around them.",
+  "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
+  "shell": {
+    "coalesce_sec": 120,
+    "ticks": [
+      {"ts": "2026-06-21T14:00:02+03:00",
+       "procs": [
+         {"pid": 11, "cmd": "python -m pytest tests -k gate",
+          "argv": ["python", "-m", "pytest", "tests", "-k", "gate"],
+          "cwd": "C:/Users/dev/Desktop/projects/throughlog",
+          "started": "2026-06-21T14:00:00+03:00"},
+         {"pid": 12, "cmd": "curl -H \"Authorization: Bearer sk-live-9aBcDeF1234567890xyz\" https://api.example.com/v1/ping",
+          "cwd": "C:/Users/dev/Desktop/projects/throughlog",
+          "started": "2026-06-21T14:00:01+03:00"},
+         {"pid": 13, "cmd": "gpg --decrypt statements.gpg",
+          "cwd": "C:/Users/dev/Desktop/personal/taxes",
+          "started": "2026-06-21T14:00:01+03:00"},
+         {"pid": 14, "cmd": "cd ..",
+          "cwd": "C:/Users/dev/Desktop/projects/throughlog",
+          "started": "2026-06-21T14:00:02+03:00"}
+       ]},
+      {"ts": "2026-06-21T14:00:44+03:00", "procs": []}
+    ]
+  },
+  "expect": {
+    "written": 2,
+    "dropped": {"not_in_allowlist": 1},
+    "event_types": {"SHELL_COMMAND": 2},
+    "persisted_present": ["pytest", "duration_sec", "curl"],
+    "persisted_absent": ["sk-live-9aBcDeF1234567890xyz",
+                         "personal/taxes", "statements.gpg", "cd .."]
+  }
+}

@@ -649,6 +649,7 @@ def cmd_up(args: argparse.Namespace) -> int:
                 rt = build_runtime(enable_clipboard=not args.no_clipboard,
                                    enable_agents=not args.no_agents,
                                    enable_git=not args.no_git,
+                                   enable_shell=not args.no_shell,
                                    heartbeat_sec=args.heartbeat, cfg=cfg,
                                    projects=projects)
                 rt.sup.start()
@@ -912,6 +913,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
     run_capture(enable_clipboard=not args.no_clipboard,
                 enable_agents=not args.no_agents,
                 enable_git=not args.no_git,
+                enable_shell=not args.no_shell,
                 hotkeys=not args.no_hotkeys,
                 heartbeat_sec=args.heartbeat)
     return 0
@@ -923,6 +925,7 @@ def cmd_tray(args: argparse.Namespace) -> int:
     run_tray(enable_clipboard=not args.no_clipboard,
              enable_agents=not args.no_agents,
              enable_git=not args.no_git,
+             enable_shell=not args.no_shell,
              heartbeat_sec=args.heartbeat)
     return 0
 
@@ -934,7 +937,7 @@ def cmd_autostart(args: argparse.Namespace) -> int:
     if args.action == "enable":
         ok, out = deploy.enable_autostart(
             tray=args.tray, no_clipboard=args.no_clipboard, no_agents=args.no_agents,
-            no_git=args.no_git)
+            no_git=args.no_git, no_shell=args.no_shell)
         if ok:
             kind = "tray" if args.tray else "headless app"
             run_now = "tray" if args.tray else "up"
@@ -1300,7 +1303,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
         ns = argparse.Namespace(
             host="127.0.0.1", port=None, journal_dir=None, data=None,
             no_capture=False, no_clipboard=False, no_agents=False, no_git=False,
-            no_browser=False, heartbeat=30.0)
+            no_shell=False, no_browser=False, heartbeat=30.0)
         return cmd_up(ns)
     print("[tl] Start the app any time with `tl up`.")
     return 0
@@ -1460,6 +1463,7 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--no-clipboard", action="store_true", help="disable the clipboard source")
     up.add_argument("--no-agents", action="store_true", help="disable the agent drop-folder source")
     up.add_argument("--no-git", action="store_true", help="disable the local commit watcher")
+    up.add_argument("--no-shell", action="store_true", help="disable the terminal-command watcher")
     up.add_argument("--no-browser", action="store_true", help="do not auto-open a browser")
     up.add_argument("--heartbeat", type=float, default=30.0, metavar="SEC",
                     help="status-file heartbeat interval (default 30s)")
@@ -1534,6 +1538,7 @@ def build_parser() -> argparse.ArgumentParser:
     cap.add_argument("--no-clipboard", action="store_true", help="disable the clipboard source")
     cap.add_argument("--no-agents", action="store_true", help="disable the agent drop-folder source")
     cap.add_argument("--no-git", action="store_true", help="disable the local commit watcher")
+    cap.add_argument("--no-shell", action="store_true", help="disable the terminal-command watcher")
     cap.add_argument("--no-hotkeys", action="store_true", help="disable whisper / pause hotkeys")
     cap.add_argument("--heartbeat", type=float, default=30.0, metavar="SEC",
                      help="status-file heartbeat interval (default 30s)")
@@ -1543,6 +1548,7 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--no-clipboard", action="store_true", help="disable the clipboard source")
     tr.add_argument("--no-agents", action="store_true", help="disable the agent drop-folder source")
     tr.add_argument("--no-git", action="store_true", help="disable the local commit watcher")
+    tr.add_argument("--no-shell", action="store_true", help="disable the terminal-command watcher")
     tr.add_argument("--heartbeat", type=float, default=30.0, metavar="SEC",
                     help="status-file heartbeat interval (default 30s)")
     tr.set_defaults(func=cmd_tray)
@@ -1555,6 +1561,7 @@ def build_parser() -> argparse.ArgumentParser:
     au.add_argument("--no-clipboard", action="store_true")
     au.add_argument("--no-agents", action="store_true")
     au.add_argument("--no-git", action="store_true")
+    au.add_argument("--no-shell", action="store_true")
     au.set_defaults(func=cmd_autostart)
 
     sc = sub.add_parser("schedule",

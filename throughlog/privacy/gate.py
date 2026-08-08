@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from throughlog.schema import (NormalizedEvent, Privacy, now_iso, CLIPBOARD, DEEP_WORK,
-                               FILE_CHANGE, FOCUS_SESSION, GIT_COMMIT)
+                               FILE_CHANGE, FOCUS_SESSION, GIT_COMMIT, SHELL_COMMAND)
 from throughlog.privacy.allowlist import Allowlist
 from throughlog.privacy import redactors
 from throughlog.privacy import app_policy as ap
@@ -40,7 +40,12 @@ from throughlog.privacy.diff_policy import DiffPolicy, DEFAULT_POLICY
 GATE_VERSION = "1"
 
 # Event types whose primary path MUST be inside the allowlist to be persisted.
-_PATH_GATED: dict[str, str] = {FILE_CHANGE: "path", GIT_COMMIT: "repo"}
+# SHELL_COMMAND is gated on the directory the command ran in, which is the entire
+# reason the terminal adapter observes processes rather than a shell history file:
+# a history line has no cwd, so it could only ever be gated after the fact, by
+# guessing. Here the boundary is the same one that governs file changes.
+_PATH_GATED: dict[str, str] = {FILE_CHANGE: "path", GIT_COMMIT: "repo",
+                               SHELL_COMMAND: "cwd"}
 
 # Event types carrying a window title/process, i.e. the ones the app denylist can
 # reduce to an anonymous time block. LONG_RUN is deliberately absent: it is an

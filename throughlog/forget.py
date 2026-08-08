@@ -40,7 +40,10 @@ from typing import Any, Iterable, Iterator
 from throughlog.timeline import effective_dt
 
 # Payload keys whose values name an application/executable, for ``--app``.
-_PROCESS_KEYS = ("process", "app", "executable")
+# ``shell``/``tool`` are here because a SHELL_COMMAND names its program in those
+# rather than in ``process`` — and "forget everything I ran in psql" has to reach
+# it, or the command that touched a client database survives the erasure.
+_PROCESS_KEYS = ("process", "app", "executable", "shell", "tool")
 
 _DUR = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd])\s*$", re.I)
 _DUR_UNITS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}

@@ -19,7 +19,10 @@
   },
   "capture": {
     "enable_git": true,
-    "git_poll_sec": 30
+    "git_poll_sec": 30,
+    "enable_shell": true,
+    "shell_poll_sec": 2,
+    "shell_coalesce_sec": 120
   },
   "privacy": {
     "allowlist_extra": [],
