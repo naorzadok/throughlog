@@ -51,6 +51,55 @@ class UpdateConfig(unittest.TestCase):
             self.assertIs(out["privacy"]["capture_diffs"], True)
             self.assertEqual(out["privacy"]["diff_max_lines"], 200)
 
+    def test_privacy_writes_the_denylist_knobs(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfgp = Path(d) / "config.json"
+            appconfig.update_privacy({"deny_sensitive_apps": False,
+                                      "app_denylist": ["pokerstars", "-paypal"]},
+                                     config_path=cfgp)
+            out = json.loads(cfgp.read_text(encoding="utf-8"))
+            self.assertIs(out["privacy"]["deny_sensitive_apps"], False)
+            self.assertEqual(out["privacy"]["app_denylist"], ["pokerstars", "-paypal"])
+
+    def test_clearing_the_denylist_is_a_real_edit_not_a_no_op(self):
+        """An empty list means "just the shipped defaults" — it must not read as
+        "leave unchanged" the way a blank API key does."""
+        with tempfile.TemporaryDirectory() as d:
+            cfgp = Path(d) / "config.json"
+            appconfig.update_privacy({"app_denylist": ["x"]}, config_path=cfgp)
+            appconfig.update_privacy({"app_denylist": []}, config_path=cfgp)
+            out = json.loads(cfgp.read_text(encoding="utf-8"))
+            self.assertEqual(out["privacy"]["app_denylist"], [])
+
+    def test_retention_window_round_trips(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfgp = Path(d) / "config.json"
+            appconfig.update_retention({"enabled": True, "raw_days": "45",
+                                        "sidecar_days": 30}, config_path=cfgp)
+            out = json.loads(cfgp.read_text(encoding="utf-8"))
+            self.assertIs(out["retention"]["enabled"], True)
+            self.assertEqual(out["retention"]["raw_days"], 45)      # coerced from the form
+            self.assertEqual(out["retention"]["sidecar_days"], 30)
+
+    def test_zero_is_accepted_and_means_off(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfgp = Path(d) / "config.json"
+            appconfig.update_retention({"raw_days": 0}, config_path=cfgp)
+            cfg = json.loads(cfgp.read_text(encoding="utf-8"))
+            self.assertEqual(cfg["retention"]["raw_days"], 0)
+            from throughlog.retention import policy_from
+            self.assertFalse(policy_from(cfg).is_active)
+
+    def test_a_junk_or_negative_window_is_refused_not_silently_disabled(self):
+        """policy_from resolves junk toward keeping data because it runs unattended;
+        a settings write is someone stating an intention, so it gets told."""
+        with tempfile.TemporaryDirectory() as d:
+            cfgp = Path(d) / "config.json"
+            for bad in ("ninety", -1, [90], "-30"):
+                with self.assertRaises(ValueError):
+                    appconfig.update_retention({"raw_days": bad}, config_path=cfgp)
+            self.assertFalse(cfgp.exists())        # nothing was written
+
     def test_atomic_write_leaves_no_tmp(self):
         with tempfile.TemporaryDirectory() as d:
             cfgp = Path(d) / "config.json"

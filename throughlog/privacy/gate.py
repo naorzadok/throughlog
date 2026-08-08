@@ -188,13 +188,21 @@ def gate(event: NormalizedEvent, allowlist: Allowlist,
 
 
 def _audit_main(argv: list[str] | None = None) -> int:
-    """Audit a persisted v2 events file: re-run the egress check over every
-    event and prove nothing in the store would leak if sent to a model.
+    """Audit a persisted v2 events file: re-run the egress check over every event to
+    prove nothing in the store would leak if sent to a model, and inventory what the
+    store actually holds — key names and frequencies, never values.
 
         python -m throughlog.privacy.gate --audit data/events_replay/20260506.jsonl
+
+    The inventory is the half that answers "what is collected?", which the leak check
+    never could. Derived from the store rather than from the schema on purpose: a
+    schema-derived list agrees with the documentation by construction, so it would
+    catch neither a key the gate failed to strip nor one the docs promise and nothing
+    ever emits.
     """
     import argparse
     import json
+    from throughlog.privacy import inventory as inv_mod
     from throughlog.privacy import redactors
 
     from pathlib import Path
@@ -215,11 +223,14 @@ def _audit_main(argv: list[str] | None = None) -> int:
     ap.add_argument("--show", type=int, default=5, help="sample N leaks if any")
     ap.add_argument("--diffs", metavar="DIR", default=None,
                     help="also audit every diff sidecar (*.patch) under DIR")
+    ap.add_argument("--no-inventory", action="store_true",
+                    help="skip the what-is-collected inventory")
     args = ap.parse_args(argv)
 
     total = leaks = shown = 0
     leak_types: dict[str, int] = {}
     red_hist: dict[str, int] = {}
+    inv = inv_mod.Inventory()
     with open(args.audit, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -227,6 +238,7 @@ def _audit_main(argv: list[str] | None = None) -> int:
                 continue
             ev = json.loads(line)
             total += 1
+            inv_mod.observe([ev], inv)
             for r in (ev.get("privacy") or {}).get("redactions", []):
                 red_hist[r] = red_hist.get(r, 0) + 1
             # diff_ref is a content-address (sha256), not content — exclude it.
@@ -260,6 +272,8 @@ def _audit_main(argv: list[str] | None = None) -> int:
         print(f"audited diff files : {diff_files}")
     print(f"redaction histogram: {red_hist}")
     print(f"egress leaks found : {leaks}  {leak_types}")
+    if not args.no_inventory:
+        print(inv_mod.render_text(inv))
     print("RESULT: " + ("CLEAN - nothing in the store would leave the machine"
                          if leaks == 0 else "LEAKS PRESENT - gate bug"))
     return 0 if leaks == 0 else 1

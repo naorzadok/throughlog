@@ -1,4 +1,5 @@
 import http.client
+import json
 import os
 import sys
 import tempfile
@@ -323,6 +324,102 @@ class AutomationSettings(unittest.TestCase):
     def test_reasoning_select_defaults_to_provider_default(self):
         out = server.settings_html({}, [], token="t")     # unset -> "Default" selected
         self.assertIn('<option value="" selected>Default</option>', out)
+
+
+# --------------------------------------------------------------------------- #
+# Privacy + retention cards — the controls that make the posture editable
+# --------------------------------------------------------------------------- #
+class PrivacyAndRetentionSettings(unittest.TestCase):
+    def test_denylist_toggle_defaults_on(self):
+        """It defaults ON in config.py, so an unset config must not render it as off —
+        that would tell the user the opposite of what capture is actually doing."""
+        out = server.settings_html({}, [], token="t")
+        self.assertIn('name="deny_sensitive_apps"', out)
+        idx = out.index('name="deny_sensitive_apps"')
+        self.assertIn("checked", out[idx:idx + 60])
+
+    def test_denylist_toggle_reflects_being_turned_off(self):
+        out = server.settings_html({"privacy": {"deny_sensitive_apps": False}}, [],
+                                   token="t")
+        idx = out.index('name="deny_sensitive_apps"')
+        self.assertNotIn("checked", out[idx:idx + 60])
+
+    def test_extra_terms_round_trip_one_per_line(self):
+        out = server.settings_html(
+            {"privacy": {"app_denylist": ["pokerstars", "-paypal"]}}, [], token="t")
+        self.assertIn('name="app_denylist"', out)
+        self.assertIn("pokerstars\n-paypal</textarea>", out)
+
+    def test_the_card_admits_the_denylist_is_incomplete(self):
+        """A denylist fails open by construction; the page must say so where someone
+        is deciding whether to rely on it."""
+        out = server.settings_html({}, [], token="t")
+        self.assertIn("can never be complete", out)
+        self.assertIn("tl forget", out)
+
+    def test_denylist_terms_are_escaped(self):
+        out = server.settings_html(
+            {"privacy": {"app_denylist": ["</textarea><script>x</script>"]}}, [],
+            token="t")
+        self.assertNotIn("<script>", out)
+
+    def test_retention_card_shows_the_window(self):
+        out = server.settings_html({"retention": {"raw_days": 45, "sidecar_days": 30}},
+                                   [], token="t")
+        self.assertIn('action="/settings/retention"', out)
+        self.assertIn('value="45"', out)
+        self.assertIn('value="30"', out)
+
+    def test_retention_defaults_to_ninety_days_on(self):
+        out = server.settings_html({}, [], token="t")
+        self.assertIn('value="90"', out)
+        idx = out.index('name="enabled"')
+        self.assertIn("checked", out[idx:idx + 60])
+
+    def test_retention_card_states_the_journal_is_never_touched(self):
+        out = server.settings_html({}, [], token="t")
+        self.assertIn("the journal never does", out)
+        self.assertIn("Nothing is deleted automatically", out)
+
+
+# --------------------------------------------------------------------------- #
+# "What's being captured" card — the inventory, rendered
+# --------------------------------------------------------------------------- #
+class CaptureInventoryCard(unittest.TestCase):
+    def _ev(self, etype="FOCUS_SESSION", **payload):
+        return {"schema_version": 2, "event_id": "e", "type": etype,
+                "ts_wall": "2026-08-08T10:00:00+03:00", "payload": payload}
+
+    def test_settings_renders_the_card(self):
+        from throughlog.privacy.inventory import observe
+        inv = observe([self._ev(anchor="Some window", process="code.exe")])
+        out = server.settings_html({}, [], token="t", inventory=inv)
+        self.assertIn("What's being captured", out)
+        self.assertIn("anchor", out)
+
+    def test_no_inventory_argument_still_renders(self):
+        out = server.settings_html({}, [], token="t")
+        self.assertIn("Nothing captured yet", out)
+
+    def test_the_card_never_carries_a_captured_value(self):
+        """The one property that makes it safe to put on a page at all."""
+        from throughlog.privacy.inventory import observe
+        inv = observe([self._ev(anchor="Barclays - Statements", process="chrome.exe"),
+                       self._ev("FILE_CHANGE", path="~/secret-project/x.py")])
+        out = server.settings_html({}, [], token="t", inventory=inv)
+        for value in ("Barclays", "chrome", "secret-project"):
+            self.assertNotIn(value, out)
+
+    def test_reader_is_bounded_and_degrades_to_empty(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "events").mkdir()
+            for name in ("20260101.jsonl", "20260807.jsonl", "20260808.jsonl"):
+                (root / "events" / name).write_text(
+                    json.dumps(self._ev(anchor="x")) + "\n", encoding="utf-8")
+            self.assertEqual(server.capture_inventory(root, days=2).events, 2)
+            # A path with no events dir must not be able to break Settings.
+            self.assertEqual(server.capture_inventory(root / "nope").events, 0)
 
 
 # --------------------------------------------------------------------------- #
