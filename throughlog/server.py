@@ -248,6 +248,23 @@ ul.threads li{font-size:13px}
 .board .btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:auto;padding-top:4px}
 .board .btn{padding:6px 12px;font-size:13px}
 .reads{display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:14px}
+/* "Where you left off" — the strip above a project's prose. The day rows are a
+   grid rather than a flex row so the dates and durations line up into columns
+   you can scan down, which is the whole point of five days at once. */
+.leftoff .lo-days{display:flex;flex-direction:column;gap:2px;margin-bottom:4px}
+.lo-day{display:grid;grid-template-columns:96px 62px 1fr auto;gap:10px;
+align-items:baseline;padding:6px 8px;border-radius:8px}
+.lo-day:hover{background:var(--panel2)}
+.lo-when{color:var(--mut);font-size:13px}
+.lo-dur{font-family:var(--display);font-size:14px}
+.lo-what{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lo-chips{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.lo-cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));
+gap:14px 22px;margin-top:6px}
+.lo-col{display:flex;flex-direction:column;gap:8px}
+.pills{display:flex;gap:6px;flex-wrap:wrap}
+@media(max-width:700px){.lo-day{grid-template-columns:1fr auto}
+.lo-what{grid-column:1/-1;white-space:normal}.lo-chips{display:none}}
 .timeline{display:flex;flex-direction:column;gap:2px}
 .ev{display:grid;grid-template-columns:54px 92px 1fr;gap:12px;align-items:baseline;
 padding:7px 10px;border-radius:8px}
@@ -559,7 +576,15 @@ def project_html(journal_dir: Path, pid: str) -> str:
         links.append(f'<a href="/entries/{pid_q}">View detailed entries →</a>')
     links_html = (f'<p class="jump">{" &nbsp;·&nbsp; ".join(links)}</p>'
                   if links else "")
-    return render_overview(overview, extra_html=links_html)
+    # Above the prose, not instead of it: the overview says what the project is,
+    # and this says what state you put it down in. Guarded because a view must
+    # never be the thing that 500s a page whose prose is sitting right there.
+    try:
+        leftoff = journal_view.render_leftoff(
+            journal_view.build_leftoff(_read(pdir / "archive.md"), overview))
+    except Exception:
+        leftoff = ""
+    return leftoff + render_overview(overview, extra_html=links_html)
 
 
 def archive_html(journal_dir: Path, pid: str, *, expand: bool = False) -> str:

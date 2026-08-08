@@ -6,6 +6,7 @@ import tempfile
 import threading
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -231,6 +232,59 @@ class PurgedDayStillDraws(unittest.TestCase):
             out = server.day_shape_html(Path(t) / "data", "20260101", ["20260808"],
                                         projects=[], journal_dir_path=j)
             self.assertIn("No captured events", out)
+
+
+class ProjectLeftOff(unittest.TestCase):
+    """The project page opens on where you left off, then the prose."""
+
+    def _proj(self, root, *, archive="", overview="# Checkout\n\nSome prose.\n"):
+        p = Path(root) / "journal" / "project_checkout"
+        p.mkdir(parents=True, exist_ok=True)
+        if archive:
+            (p / "archive.md").write_text(archive, encoding="utf-8")
+        (p / "overview.md").write_text(overview, encoding="utf-8")
+        return Path(root) / "journal"
+
+    def test_the_panel_comes_before_the_prose(self):
+        # Order is the feature: the overview says what the project is, the panel
+        # says what state you put it down in, and you read the second one first.
+        with tempfile.TemporaryDirectory() as t:
+            j = self._proj(t, archive=("## 2026-07-10\n\n### Narration\n"
+                                       "- chased the flaky test\n"))
+            h = server.project_html(j, "checkout")
+            self.assertLess(h.index("Where you left off"), h.index("Some prose."))
+            self.assertIn("chased the flaky test", h)
+
+    def test_a_project_with_no_archive_still_renders_its_prose(self):
+        with tempfile.TemporaryDirectory() as t:
+            h = server.project_html(self._proj(t), "checkout")
+            self.assertNotIn("Where you left off", h)
+            self.assertIn("Some prose.", h)
+
+    def test_the_threads_are_lifted_out_of_the_overview(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = self._proj(t, overview=("# Checkout\n\nSome prose.\n\n"
+                                        "## Ongoing Threads\n- refunds retry\n"))
+            h = server.project_html(j, "checkout")
+            self.assertIn("Open threads", h)
+            self.assertIn("refunds retry", h)
+
+    def test_the_jump_links_survive_the_new_panel(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = self._proj(t, archive="## 2026-07-10\n")
+            h = server.project_html(j, "checkout")
+            self.assertIn('href="/archive/checkout"', h)
+
+    def test_an_unreadable_archive_costs_the_panel_not_the_page(self):
+        # A view must never be the thing that 500s a page whose prose is sitting
+        # right there.
+        with tempfile.TemporaryDirectory() as t:
+            j = self._proj(t)
+            boom = lambda *a, **k: (_ for _ in ()).throw(ValueError("boom"))
+            with mock.patch.object(server.journal_view, "build_leftoff", boom):
+                h = server.project_html(j, "checkout")
+            self.assertIn("Some prose.", h)
+            self.assertNotIn("Where you left off", h)
 
 
 class BoardDriver(unittest.TestCase):

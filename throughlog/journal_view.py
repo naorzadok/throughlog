@@ -1123,22 +1123,22 @@ _SPARK_W, _SPARK_H, _SPARK_GAP = 8.0, 26.0, 3.0
 _SPARK_MIN = 2.0
 
 
-def parse_threads(overview_md: str, limit: int = MAX_THREADS) -> list[str]:
-    """The open-thread bullets from an ``overview.md``, as plain text.
+def section_bullets(md: str, headings: tuple[str, ...], limit: int) -> list[str]:
+    """Bullets under the first heading whose title contains one of ``headings``.
 
-    Prose, not markdown: these land in a card as one line each, so emphasis and
+    Plain text, not markdown: these land one per line in a card, so emphasis and
     code ticks are stripped rather than rendered. Returns ``[]`` — never a
     guess — when the document has no such section, which is the honest state for
     a project synthesized without an LLM.
     """
     out: list[str] = []
     capturing = False
-    for line in (overview_md or "").splitlines():
+    for line in (md or "").splitlines():
         if line.startswith("#"):
             if capturing:
                 break
             title = line.lstrip("#").strip().lower()
-            capturing = any(h in title for h in THREAD_HEADINGS)
+            capturing = any(h in title for h in headings)
             continue
         stripped = line.strip()
         if not capturing or not stripped:
@@ -1150,6 +1150,16 @@ def parse_threads(overview_md: str, limit: int = MAX_THREADS) -> list[str]:
         if len(out) >= limit:
             break
     return out
+
+
+def parse_threads(overview_md: str, limit: int = MAX_THREADS) -> list[str]:
+    """The open-thread bullets from an ``overview.md``, as plain text.
+
+    Falls back from "open threads" to "next steps" because a board card has room
+    for one list and either one is better than none — the project page, which has
+    room for both, keeps them apart (:func:`build_leftoff`).
+    """
+    return section_bullets(overview_md, THREAD_HEADINGS, limit)
 
 
 def project_day_seconds(shapes: list) -> dict[str, dict[str, int]]:
@@ -1265,3 +1275,238 @@ def render_board(cards: list[BoardCard], *, measured: bool = True) -> str:
             "</section>")
     out.append("</div>")
     return "".join(out)
+
+
+# --------------------------------------------------------------------------- #
+# "Where you left off" — the top of a project page
+#
+# The project page opened straight into the overview prose. That is a good
+# document and the wrong first screen: it describes what the project *is*, not
+# the state you put it down in. This panel is the three things you need before
+# the prose is useful — the last few days one line each, the areas you were
+# actually in, and what is still open — derived from the two files the page
+# already reads, so it needs no new file, no new event key and no re-synthesis.
+# --------------------------------------------------------------------------- #
+# The two lists are kept apart here, unlike on a board card: a page has room for
+# both, and "what is unfinished" and "what is planned next" are different
+# answers. `THREAD_HEADINGS` keeps its fallback for the card.
+OPEN_HEADINGS = ("ongoing threads", "open threads", "in flight")
+NEXT_HEADINGS = ("next steps", "next up", "planned", "todo")
+
+# Enough days to recognize a thread of work, few enough to read without
+# scrolling — a Monday on its own tells you nothing about the Friday before it.
+LEFTOFF_DAYS = 5
+MAX_AREAS = 6
+MAX_LEFTOFF_THREADS = 5
+
+# `- 09:14 — throughlog/gate.py - Cursor (1820s, PRODUCING) — fixing the gate`
+_SESSION_META = re.compile(r"\((\d+)\s*s\b[^)]*\)\s*(?:[—–-]\s*(.*))?$")
+# `a1b2c3d fix the gate` — the sha carries no meaning at this size.
+_SHA_PREFIX = re.compile(r"^[0-9a-f]{6,40}\b\s*")
+# `producing — also: Unknown, Windows PowerShell, …` — the archive appends the
+# other windows a session glimpsed. Useful in the session list, noise in a
+# one-line headline, where it crowds out the thing the day was actually about.
+_ALSO_TAIL = re.compile(r"\s*[—–-]\s*also:.*$", re.IGNORECASE)
+
+
+def session_parts(line: str) -> tuple[str, int, str]:
+    """``(anchor, seconds, intent)`` from one ``### Sessions`` bullet.
+
+    Every field is optional and a miss costs that field, never an exception: this
+    reads an archive written by several versions of the writer, and a line that
+    parses to ``("", 0, "")`` is still a session that happened.
+    """
+    m = _SESSION_META.search(line or "")
+    secs = int(m.group(1)) if m else 0
+    intent = re.sub(r"[*`]", "", (m.group(2) or "").strip()) if m else ""
+    return session_anchor(line), secs, intent
+
+
+@dataclass(frozen=True)
+class DayLine:
+    """One day of the recent strip: when it was, how long, what it was about."""
+    day: date
+    active_sec: int = 0
+    headline: str = ""
+    stats: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def label(self) -> str:
+        return day_label(self.day)
+
+
+def _dated_days(archive_md: str) -> list[tuple[date, Section]]:
+    """Every dated day section, newest first.
+
+    Newest *by date* and never by position: the archive is append-only in run
+    order, so an adopted or re-synthesized day sits wherever the run that wrote
+    it happened to land.
+    """
+    sections = parse_sections(archive_md)
+    # A level-1 title is the page heading, not a group — the same unwrap
+    # `render_day_page` does, so both read the same file the same way.
+    if len(sections) == 1 and sections[0].level == 1 and sections[0].children:
+        sections = sections[0].children
+    weeks, _ = group_days_by_week(sections)
+    out: list[tuple[date, Section]] = []
+    for w in weeks:
+        out.extend(w.days)
+    return out
+
+
+def _first_bullet(sec: Section | None) -> str:
+    for line in (sec.lines if sec is not None else []):
+        s = line.strip()
+        if s[:1] in ("-", "*", "•"):
+            return re.sub(r"[*`]", "", s[1:]).strip()
+    return ""
+
+
+def day_headline(sec: Section) -> str:
+    """The one line that says what a day was about, or ``""``.
+
+    Four rungs, strongest first, and it is allowed to reach none of them — the
+    same posture as :mod:`throughlog.intent.ladder`, and for the same reason: a
+    day that was 179 file saves and nothing else has no headline, and inventing
+    one from the file list would be a sentence the archive never said.
+
+    1. the longest session — anchor and intent together, because the archive
+       writes both and each alone is half the answer (``Claude`` / ``producing``)
+    2. the first commit subject, for a day of saves and commits with no session
+    3. the first narration line — a note you actually typed
+    4. the day's largest file group, which at least names the area
+    """
+    sess = sec.child("Sessions")
+    mine = partition_machine(sess.lines)[0] if sess is not None else []
+    parsed = [session_parts(ln) for ln in mine
+              if ln.strip()[:1] in ("-", "*", "•")]
+    anchor, _, intent = max(parsed, key=lambda p: p[1], default=("", 0, ""))
+    line = " — ".join(p for p in (anchor, _ALSO_TAIL.sub("", intent)) if p)
+    if line:
+        return line
+
+    commit = _SHA_PREFIX.sub("", _first_bullet(sec.child("Commits")))
+    if commit:
+        return commit
+    note = _first_bullet(sec.child("Narration"))
+    if note:
+        return note
+
+    groups = group_files(_work_files(sec))
+    return f"work in {groups[0].label}" if groups else ""
+
+
+def recent_days(archive_md: str, limit: int = LEFTOFF_DAYS) -> list[DayLine]:
+    """The newest ``limit`` days of an ``archive.md``, one line each.
+
+    Machine runs are excluded from the total for the reason they are excluded
+    everywhere else in this module: 151 hours of ``System Idle Process`` are not
+    a day's work.
+    """
+    out: list[DayLine] = []
+    for d, sec in _dated_days(archive_md)[:limit]:
+        sess = sec.child("Sessions")
+        mine = partition_machine(sess.lines)[0] if sess is not None else []
+        total = sum(session_parts(ln)[1] for ln in mine
+                    if ln.strip()[:1] in ("-", "*", "•"))
+        out.append(DayLine(day=d, active_sec=total, headline=day_headline(sec),
+                           stats=tuple(day_stats(sec))))
+    return out
+
+
+def _work_files(sec: Section) -> list[FileEntry]:
+    """One day's "Files changed", minus the churn and the build output."""
+    files = sec.child("Files changed")
+    if files is None:
+        return []
+    real = partition_transient(parse_file_lines(files.lines))[0]
+    return [e for e in real
+            if not generated.is_generated_path(
+                f"{e.folder}/{e.name}" if e.folder else e.name)]
+
+
+def touched_areas(archive_md: str, *, days: int = LEFTOFF_DAYS,
+                  limit: int = MAX_AREAS) -> list[tuple[str, int]]:
+    """``[("throughlog/privacy", 84), …]`` over the most recent ``days``.
+
+    Folders when the archive carries them and extensions when it does not — the
+    same ``group_files(by="auto")`` fallback the file lists use, so a project
+    whose archive predates project-relative paths still answers the question,
+    just in the coarser terms its data supports. Transient churn and build output
+    are excluded: "where was I" is a question about the tree you edit.
+    """
+    entries: list[FileEntry] = []
+    for _, sec in _dated_days(archive_md)[:days]:
+        entries.extend(_work_files(sec))
+    return [(g.label, g.count) for g in group_files(entries)[:limit]]
+
+
+@dataclass(frozen=True)
+class LeftOff:
+    days: tuple[DayLine, ...] = ()
+    areas: tuple[tuple[str, int], ...] = ()
+    threads: tuple[str, ...] = ()
+    next_steps: tuple[str, ...] = ()
+
+    def __bool__(self) -> bool:
+        return bool(self.days or self.areas or self.threads or self.next_steps)
+
+
+def build_leftoff(archive_md: str, overview_md: str, *,
+                  days: int = LEFTOFF_DAYS) -> LeftOff:
+    """Everything the panel shows, from the two files the page already reads."""
+    return LeftOff(
+        days=tuple(recent_days(archive_md, days)),
+        areas=tuple(touched_areas(archive_md, days=days)),
+        threads=tuple(section_bullets(overview_md, OPEN_HEADINGS,
+                                      MAX_LEFTOFF_THREADS)),
+        next_steps=tuple(section_bullets(overview_md, NEXT_HEADINGS,
+                                         MAX_LEFTOFF_THREADS)),
+    )
+
+
+def _leftoff_list(title: str, items: tuple[str, ...]) -> str:
+    if not items:
+        return ""
+    lis = "".join(f"<li>{html.escape(t)}</li>" for t in items)
+    return (f'<div class="lo-col"><div class="tlabel">{html.escape(title)}</div>'
+            f'<ul class="threads">{lis}</ul></div>')
+
+
+def render_leftoff(lo: LeftOff) -> str:
+    """The panel above the overview prose; ``""`` when there is nothing to say.
+
+    An empty panel is worse than no panel — it is a promise the page cannot keep,
+    and the prose below it is still a perfectly good project page.
+    """
+    if not lo:
+        return ""
+    parts = ['<section class="card leftoff">',
+             '<h2 class="sech">Where you left off</h2>']
+
+    if lo.days:
+        rows = []
+        for d in lo.days:
+            dur = fmt_dur(d.active_sec) if d.active_sec else ""
+            rows.append(
+                '<div class="lo-day">'
+                f'<span class="lo-when">{html.escape(d.label)}</span>'
+                f'<span class="lo-dur">{html.escape(dur)}</span>'
+                f'<span class="lo-what">{html.escape(d.headline) or "&mdash;"}</span>'
+                f'<span class="lo-chips">{_chips(list(d.stats[:3]))}</span>'
+                "</div>")
+        parts.append(f'<div class="lo-days">{"".join(rows)}</div>')
+
+    cols = (_leftoff_list("Open threads", lo.threads)
+            + _leftoff_list("Next steps", lo.next_steps))
+    if lo.areas:
+        pills = "".join(
+            f'<span class="chip"><b>{html.escape(name)}</b> {n}</span>'
+            for name, n in lo.areas)
+        cols += ('<div class="lo-col"><div class="tlabel">Recently touched</div>'
+                 f'<div class="pills">{pills}</div></div>')
+    if cols:
+        parts.append(f'<div class="lo-cols">{cols}</div>')
+
+    parts.append("</section>")
+    return "".join(parts)

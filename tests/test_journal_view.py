@@ -964,5 +964,199 @@ class BoardCards(unittest.TestCase):
         self.assertIn("&lt;img src=x&gt;", h)
         self.assertNotIn('href="/project/a"b"', h)
 
+
+# --------------------------------------------------------------------------- #
+# "Where you left off" — the panel above a project's prose
+# --------------------------------------------------------------------------- #
+_ARCHIVE = """# Archive
+
+## 2026-07-10
+
+### Sessions
+- 09:14 — throughlog/gate.py - Cursor (1820s, PRODUCING) — fixing the gate
+- 13:02 — System Idle Process (54000s, IDLE) — idle
+- 15:40 — README.md - Cursor (600s, PRODUCING) — writing docs
+
+### Files changed
+- throughlog/gate.py (+34/-8: _post; code)
+- throughlog/privacy/egress.py (+2/-0)
+- README.md
+- server.py.tmp.19992.27f0a4208a9d
+
+## 2026-07-08
+
+### Commits
+- a1b2c3d4 tighten the allowlist
+- 99ffee1a add a test
+
+### Files changed
+- throughlog/config.py
+
+## 2026-07-02
+
+### Narration
+- chased the flaky test all afternoon
+
+## 2026-06-30
+
+### Files changed
+- build/generated/R.java
+- throughlog/server.py
+"""
+
+_OVERVIEW = """# Checkout
+
+**Status:** active
+
+## Ongoing Threads
+- refunds still double-charge on retry
+- the gate drops agent reports
+
+## Next Steps
+- ship the retry fix
+"""
+
+
+class LeftOffCore(unittest.TestCase):
+    def test_the_longest_session_names_the_day(self):
+        # The 15-hour idle run is longer than either, and is not the day.
+        days = jv.recent_days(_ARCHIVE)
+        self.assertEqual(days[0].day, date(2026, 7, 10))
+        self.assertIn("fixing the gate", days[0].headline)
+        self.assertIn("throughlog/gate.py", days[0].headline)
+
+    def test_the_machine_is_not_in_the_hours(self):
+        # 1820 + 600, not 1820 + 600 + 54000.
+        self.assertEqual(jv.recent_days(_ARCHIVE)[0].active_sec, 2420)
+
+    def test_a_day_of_commits_is_named_by_its_first_commit(self):
+        day = jv.recent_days(_ARCHIVE)[1]
+        self.assertEqual(day.headline, "tighten the allowlist")
+
+    def test_the_sha_is_dropped_from_the_headline(self):
+        self.assertNotIn("a1b2c3d4", jv.recent_days(_ARCHIVE)[1].headline)
+
+    def test_a_day_with_only_a_note_is_named_by_the_note(self):
+        self.assertEqual(jv.recent_days(_ARCHIVE)[2].headline,
+                         "chased the flaky test all afternoon")
+
+    def test_a_day_of_nothing_but_saves_names_the_area_it_touched(self):
+        # The weakest rung, and still better than a blank line: the day happened.
+        self.assertEqual(jv.recent_days(_ARCHIVE)[3].headline,
+                         "work in throughlog")
+
+    def test_a_day_that_reaches_no_rung_says_nothing_rather_than_guessing(self):
+        self.assertEqual(jv.recent_days("## 2026-07-10\n\n### Clipboard captures: 2\n"
+                                        )[0].headline, "")
+
+    def test_the_satellite_tail_is_cut_from_the_headline(self):
+        # `producing — also: Unknown, Windows PowerShell, …` is every other window
+        # the session glimpsed; in one line it crowds out the actual work.
+        md = ("## 2026-07-10\n\n### Sessions\n"
+              "- 11:14 — Claude (545s, PRODUCING) — producing — also: Unknown, "
+              "Windows PowerShell, checkout\n")
+        self.assertEqual(jv.recent_days(md)[0].headline, "Claude — producing")
+
+    def test_days_come_back_newest_first_however_the_archive_was_appended(self):
+        md = "## 2026-06-01\n\n### Narration\n- old\n\n## 2026-07-20\n\n### Narration\n- new\n"
+        self.assertEqual([d.headline for d in jv.recent_days(md)], ["new", "old"])
+
+    def test_only_the_asked_for_number_of_days_comes_back(self):
+        self.assertEqual(len(jv.recent_days(_ARCHIVE, 2)), 2)
+
+    def test_a_day_still_carries_its_at_a_glance_chips(self):
+        self.assertIn(("2", "sessions"), jv.recent_days(_ARCHIVE)[0].stats)
+
+    def test_an_empty_archive_is_no_days_not_an_exception(self):
+        self.assertEqual(jv.recent_days(""), [])
+
+
+class TouchedAreas(unittest.TestCase):
+    def test_folders_when_the_archive_carries_them(self):
+        areas = dict(jv.touched_areas(_ARCHIVE))
+        self.assertEqual(areas["throughlog"], 3)   # gate.py, config.py, server.py
+        self.assertEqual(areas["throughlog/privacy"], 1)
+
+    def test_transient_saves_are_not_an_area(self):
+        self.assertNotIn("server.py.tmp", "".join(
+            k for k, _ in jv.touched_areas(_ARCHIVE)))
+
+    def test_build_output_is_not_an_area(self):
+        # It is where the compiler was, not where you were.
+        self.assertNotIn("build/generated", dict(jv.touched_areas(_ARCHIVE)))
+
+    def test_a_legacy_archive_of_bare_basenames_falls_back_to_extensions(self):
+        # The question still gets an answer, in the coarser terms the data
+        # supports — which is the whole reason `group_files` has an "auto" mode.
+        md = "## 2026-07-10\n\n### Files changed\n- gate.py\n- egress.py\n- notes.md\n"
+        self.assertEqual(jv.touched_areas(md), [("Python", 2), ("Markdown", 1)])
+
+    def test_only_the_recent_window_counts(self):
+        self.assertNotIn("throughlog", dict(jv.touched_areas(_ARCHIVE, days=0)))
+
+    def test_no_files_anywhere_is_an_empty_list(self):
+        self.assertEqual(jv.touched_areas("## 2026-07-10\n"), [])
+
+
+class LeftOffPanel(unittest.TestCase):
+    def test_open_threads_and_next_steps_stay_apart_on_the_page(self):
+        # The board card falls back from one to the other because it has room for
+        # one list; a page has room for both, and they are different answers.
+        lo = jv.build_leftoff(_ARCHIVE, _OVERVIEW)
+        self.assertIn("the gate drops agent reports", lo.threads)
+        self.assertEqual(lo.next_steps, ("ship the retry fix",))
+        self.assertNotIn("ship the retry fix", lo.threads)
+
+    def test_an_overview_with_only_next_steps_does_not_double_print_them(self):
+        lo = jv.build_leftoff("", "## Next Steps\n- ship it\n")
+        self.assertEqual(lo.threads, ())
+        self.assertEqual(lo.next_steps, ("ship it",))
+
+    def test_the_panel_renders_the_days_the_areas_and_both_lists(self):
+        h = jv.render_leftoff(jv.build_leftoff(_ARCHIVE, _OVERVIEW))
+        self.assertIn("Where you left off", h)
+        self.assertIn("Fri Jul 10", h)
+        self.assertIn("40m", h)                       # 2420s
+        self.assertIn("fixing the gate", h)
+        self.assertIn("throughlog/privacy", h)
+        self.assertIn("Open threads", h)
+        self.assertIn("Next steps", h)
+        self.assertIn("Recently touched", h)
+
+    def test_nothing_to_say_is_no_panel_rather_than_an_empty_one(self):
+        # An empty panel is a promise the page cannot keep, and the prose below
+        # it is still a perfectly good project page.
+        self.assertEqual(jv.render_leftoff(jv.build_leftoff("", "")), "")
+
+    def test_a_project_with_only_prose_still_gets_its_threads(self):
+        h = jv.render_leftoff(jv.build_leftoff("", _OVERVIEW))
+        self.assertIn("refunds still double-charge", h)
+        self.assertNotIn("lo-days", h)
+
+    def test_nothing_reaches_the_page_unescaped(self):
+        md = ("## 2026-07-10\n\n### Narration\n- <script>alert(1)</script>\n\n"
+              "### Files changed\n- <img src=x>/a.py\n")
+        h = jv.render_leftoff(jv.build_leftoff(md, "## Open Threads\n- <b>x</b>\n"))
+        self.assertNotIn("<script>", h)
+        self.assertNotIn("<img src=x>", h)
+        self.assertNotIn("<b>x</b>", h)
+        self.assertIn("&lt;script&gt;", h)
+
+
+class SessionParts(unittest.TestCase):
+    def test_the_three_fields_of_a_session_bullet(self):
+        anchor, secs, intent = jv.session_parts(
+            "- 09:14 — throughlog/gate.py - Cursor (1820s, PRODUCING) — fixing the gate")
+        self.assertEqual(anchor, "throughlog/gate.py - Cursor")
+        self.assertEqual(secs, 1820)
+        self.assertEqual(intent, "fixing the gate")
+
+    def test_a_bullet_with_no_intent_keeps_the_rest(self):
+        self.assertEqual(jv.session_parts("- 09:14 — Claude (545s, PRODUCING)"),
+                         ("Claude", 545, ""))
+
+    def test_a_line_from_an_older_writer_costs_a_field_not_an_exception(self):
+        self.assertEqual(jv.session_parts("- something else entirely"), ("", 0, ""))
+
 if __name__ == "__main__":
     unittest.main()
