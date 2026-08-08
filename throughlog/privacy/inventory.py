@@ -67,7 +67,7 @@ KEY_MEANING: dict[str, str] = {
     "note": "narration you typed yourself",
     "kind": "what kind of thing it was (e.g. clipboard content type)",
     "length": "size of the clipboard content (not the content)",
-    "preview": "capped, scrubbed clipboard excerpt (opt-in)",
+    "preview": "capped, scrubbed clipboard excerpt — only for copies made inside a tracked project",
     "host": "app the clipboard copy came from",
     "cmdline": "command line of a long-running process (scrubbed)",
     "cpu_pct": "CPU use of a long-running process",

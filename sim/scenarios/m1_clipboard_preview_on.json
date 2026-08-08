@@ -1,9 +1,10 @@
 {
   "name": "m1_clipboard_preview_on",
-  "description": "Feature D — with clipboard_preview on, a non-credential clipboard capture keeps a capped, scrubbed preview alongside the typed summary. Raw content is still never stored.",
+  "description": "Feature D — with clipboard_preview on AND the copy made inside a tracked project, a non-credential clipboard capture keeps a capped, scrubbed preview alongside the typed summary. Raw content is still never stored. The focus_path is the transient the live adapter derives from the focused window; the gate runs it through the same allowlist that governs file changes (see p8 for the copy that lands outside).",
   "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
   "diff_policy": {"clipboard_preview": true, "clipboard_preview_chars": 40},
   "clipboard": {
+    "focus_path": "C:/Users/dev/Desktop/projects/throughlog/checkout/retry.py",
     "captures": [
       {"text": "remember to refactor the checkout retry loop tomorrow", "ts": "2026-06-21T16:00:00+03:00"}
     ]

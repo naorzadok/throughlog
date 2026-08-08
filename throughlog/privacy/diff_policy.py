@@ -47,6 +47,11 @@ DIFF_DIGESTED = "diff_digested"
 COMMIT_BODY_CAPTURED = "commit_body_captured"
 DIFFSTAT_CAPTURED = "diffstat_captured"
 CLIPBOARD_PREVIEW = "clipboard_preview"
+# The preview was switched on, but the copy did not happen inside a tracked
+# project, so none was kept. Stamped rather than left silent because "no preview"
+# has two very different causes — the feature is off, or the feature is on and
+# the scope refused this copy — and only the audit trail can tell them apart.
+CLIPBOARD_OUT_OF_SCOPE = "clipboard_out_of_scope"
 # An agent report arrived carrying gate-derived keys it cannot have earned
 # (`diff_digest`, `diff_ref`, ...). They were discarded; a first-party report has
 # its digest re-derived afterwards from a diff this gate scrubbed itself.

@@ -4,11 +4,13 @@ gate(event, allowlist, policy=DEFAULT_POLICY, app_policy=DEFAULT_APP_POLICY)
     -> NormalizedEvent (stamped) | Dropped
 
 Deterministic. Runs:
-  0. consume the ``_first_party`` transient (see FIRST_PARTY_KEY),
+  0. consume the ``_first_party`` / ``_focus_path`` transients (see FIRST_PARTY_KEY,
+     FOCUS_PATH_KEY),
   1. allowlist check on path-bearing event types,
   1b. (opt-in, default OFF) sensitive-app denylist — a denied focus/deep-work
       session is anonymized to a duration-only time block rather than dropped,
-  2. clipboard typing (never store raw; drop credential-shaped) + optional preview,
+  2. clipboard typing (never store raw; drop credential-shaped) + an optional
+     preview, kept only when ``_focus_path`` lands inside the same allowlist,
   2b. discard gate-derived claims (``diff_digest``/``diff_ref``/...) from every
       AGENT_REPORT — the gate makes those claims, senders do not,
   3a. (opt-in, default OFF) diff/digest/body/diffstat capture — per-file scrub for
@@ -80,6 +82,20 @@ _DIFF_AWARE_TYPES = frozenset({FILE_CHANGE, GIT_COMMIT})
 # consumes it — it is popped before anything else runs, so it can never be
 # persisted even by a future writer that forgets the transient rule.
 FIRST_PARTY_KEY = "_first_party"
+
+# The transient the clipboard adapter uses to say "the window focused when this was
+# copied resolved to <path>". Same channel and same reasoning as FIRST_PARTY_KEY: it
+# is process-local by construction, so it cannot be forged and cannot be persisted.
+#
+# The gate — not the adapter — decides what it means, by running it through the very
+# same `allowlist` that governs FILE_CHANGE and SHELL_COMMAND. That is the whole
+# design: the adapter answers "where was the user", the allowlist answers "is that a
+# tracked project", and nothing needs a second, weaker copy of the boundary.
+#
+# Absent or unresolvable means OUT of scope, never "unrestricted". A missing focus
+# probe (no `uiautomation`, an unsupported desktop, a test emitter that never set it)
+# must cost a preview, not grant one.
+FOCUS_PATH_KEY = "_focus_path"
 
 # Raw content fields that are stripped entirely (metadata-by-default).
 _CONTENT_DROP_KEYS = ("content", "file_contents", "diff", "body", "text_full", "snippet_full")
@@ -173,11 +189,13 @@ def gate(event: NormalizedEvent, allowlist: Allowlist,
          app_policy: AppPolicy = DEFAULT_APP_POLICY) -> NormalizedEvent | Dropped:
     redactions: set[str] = set()
 
-    # 0. Consume the first-party marker. Popped first and unconditionally: it is a
-    #    transient, so it must not reach step 4's redaction walk or any writer, and
-    #    reading it here (rather than from a parameter) is what keeps the gate's
-    #    signature — and every custom `gate_fn` and test emitter — unchanged.
+    # 0. Consume the transients. Popped first and unconditionally: they must not
+    #    reach step 4's redaction walk or any writer, on any return path including
+    #    an early Dropped — and reading them here (rather than from parameters) is
+    #    what keeps the gate's signature, and every custom `gate_fn` and test
+    #    emitter, unchanged.
     first_party = event.payload.pop(FIRST_PARTY_KEY, False) is True
+    focus_path = event.payload.pop(FOCUS_PATH_KEY, None)
 
     # 1. Allowlist — path-gated event types must resolve to an allowed path.
     path_key = _PATH_GATED.get(event.type)
@@ -214,11 +232,21 @@ def gate(event: NormalizedEvent, allowlist: Allowlist,
         meta = {k: v for k, v in event.payload.items() if k != "content"}
         event.payload = {**meta, **summary}
         redactions.add("clipboard_typed")
+        # The preview is scoped, not just switched on: it is kept only when the copy
+        # happened inside a tracked project. A clipboard is a single global resource
+        # shared by every app on the machine, so an unscoped preview would quietly
+        # reach further than any other signal here — further than the *denylist*
+        # even, which anonymizes a bank window's title while its copied account
+        # number sailed past. Scoping it to the allowlist is what makes it safe
+        # enough to ship on (see `config.example.json`).
         if policy.clipboard_preview:
-            preview, preds = dp.make_clipboard_preview(raw, policy)
-            if preview:
-                event.payload["preview"] = preview
-                redactions.update(preds)
+            if not allowlist.allows(str(focus_path) if focus_path else None):
+                redactions.add(dp.CLIPBOARD_OUT_OF_SCOPE)
+            else:
+                preview, preds = dp.make_clipboard_preview(raw, policy)
+                if preview:
+                    event.payload["preview"] = preview
+                    redactions.update(preds)
 
     # 2b. An agent report never keeps a claim the gate is supposed to make about it.
     #     This runs for EVERY agent report, first-party or not, and before step 3a —

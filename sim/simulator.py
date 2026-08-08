@@ -228,10 +228,17 @@ def _run_narration(spec: dict, bus: EventBus) -> None:
 
 
 def _run_clipboard(spec: dict, bus: EventBus) -> None:
-    """De-dup clipboard captures and let the gate type/redact them."""
+    """De-dup clipboard captures and let the gate type/redact them.
+
+    ``focus_path`` — per capture, or once for the block — is where the copy
+    happened: the transient the live adapter derives from the focused window, and
+    the thing the gate scopes the optional preview to. A row that omits it is
+    modelling a copy the focus probe could not place, which must not earn a preview.
+    """
     cap = ClipboardCapture()
+    default = spec.get("focus_path")
     for clip in spec.get("captures", []):
-        ev = cap.observe(clip["text"], clip["ts"])
+        ev = cap.observe(clip["text"], clip["ts"], clip.get("focus_path", default))
         if ev is not None:
             bus.emit(ev)
 

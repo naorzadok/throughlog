@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from throughlog.schema import (make_event, NormalizedEvent, FILE_CHANGE, GIT_COMMIT,
                         CLIPBOARD, NARRATION, AGENT_REPORT)
 from throughlog.privacy.allowlist import Allowlist
-from throughlog.privacy.gate import gate, Dropped
+from throughlog.privacy.gate import gate, Dropped, FOCUS_PATH_KEY
 from throughlog.privacy import redactors, egress
 from throughlog.privacy.diff_policy import DiffPolicy
 
@@ -178,24 +178,49 @@ class DiffCapture(unittest.TestCase):
 class ClipboardPreviewGate(unittest.TestCase):
     PREVIEW = DiffPolicy(clipboard_preview=True, clipboard_preview_chars=40)
 
+    @staticmethod
+    def _clip(text: str, focus: str | None = INSIDE):
+        payload = {"content": text}
+        if focus:
+            payload[FOCUS_PATH_KEY] = focus
+        return make_event(CLIPBOARD, kind="intent", adapter="intent_bridge",
+                          payload=payload)
+
     def test_preview_added_when_on(self):
-        e = make_event(CLIPBOARD, kind="intent", adapter="intent_bridge",
-                       payload={"content": "a normal sentence I copied to the clipboard"})
-        r = gate(e, ALLOW, self.PREVIEW)
+        r = gate(self._clip("a normal sentence I copied to the clipboard"),
+                 ALLOW, self.PREVIEW)
         self.assertIn("preview", r.payload)
         self.assertIn("clipboard_preview", r.privacy.redactions)
 
     def test_no_preview_when_off(self):
-        e = make_event(CLIPBOARD, kind="intent", adapter="intent_bridge",
-                       payload={"content": "a normal sentence I copied to the clipboard"})
-        r = gate(e, ALLOW)
+        r = gate(self._clip("a normal sentence I copied to the clipboard"), ALLOW)
         self.assertNotIn("preview", r.payload)
+
+    def test_no_preview_when_copied_outside_a_tracked_project(self):
+        # The whole of Phase 2.5: the preview is scoped, not merely switched on.
+        r = gate(self._clip("my account balance is 12345", focus="C:/Users/dev/bank"),
+                 ALLOW, self.PREVIEW)
+        self.assertNotIn("preview", r.payload)
+        self.assertIn("clipboard_out_of_scope", r.privacy.redactions)
+        # The typed summary still lands: the day keeps the fact that a copy happened.
+        self.assertEqual(r.payload["kind"], "text")
+
+    def test_an_unplaceable_copy_is_out_of_scope_not_unrestricted(self):
+        # No focus probe at all (no `uiautomation`, unsupported desktop, a caller
+        # that never wired it) must cost a preview rather than grant one.
+        r = gate(self._clip("a normal sentence I copied", focus=None), ALLOW, self.PREVIEW)
+        self.assertNotIn("preview", r.payload)
+        self.assertIn("clipboard_out_of_scope", r.privacy.redactions)
+
+    def test_the_scope_marker_is_consumed_and_never_persisted(self):
+        r = gate(self._clip("a normal sentence I copied"), ALLOW, self.PREVIEW)
+        self.assertNotIn(FOCUS_PATH_KEY, r.payload)
+        self.assertNotIn("_focus_path", r.to_json())
 
     def test_credential_clipboard_dropped_not_previewed(self):
         # a credential-bearing clipboard is dropped wholesale at the clipboard step —
         # the preview logic is never even reached, so nothing leaks.
-        e = make_event(CLIPBOARD, kind="intent", adapter="intent_bridge",
-                       payload={"content": "harmless head text padding password=Zk9secret tail"})
+        e = self._clip("harmless head text padding password=Zk9secret tail")
         self.assertIsInstance(gate(e, ALLOW, self.PREVIEW), Dropped)
 
 

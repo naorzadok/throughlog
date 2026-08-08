@@ -1208,9 +1208,10 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         '<p class="empty" style="font-size:13px">The sensitive-app denylist is <b>on</b> '
         'by default, and so is the change summary — it is derived <i>after</i> '
         'scrubbing, so it can only ever describe text that already survived the '
-        'secret filters. Keeping the diff text itself, and clipboard previews, stay '
-        'off. Everything here is scrubbed and size-capped, and none of it leaves '
-        'your machine.</p>'
+        'secret filters. Clipboard previews are on but <b>scoped</b> — only what you '
+        'copy inside a tracked project. Keeping the diff text itself stays off. '
+        'Everything here is scrubbed and size-capped, and none of it leaves your '
+        'machine.</p>'
         '<form method="post" action="/settings/privacy">' + _hidden_token(token) +
         _checkbox("deny_sensitive_apps",
                   "Record banking, messaging and password apps as an anonymous time "
@@ -1235,8 +1236,11 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
                   "Also keep the scrubbed diff text itself (off by default — the "
                   "summary above is what the journal reads)",
                   bool(priv.get("capture_diffs"))) +
-        _checkbox("clipboard_preview", "Keep a scrubbed clipboard preview",
-                  bool(priv.get("clipboard_preview"))) +
+        _checkbox("clipboard_preview",
+                  "Keep a scrubbed clipboard preview — only for copies made while a "
+                  "tracked project is in front (a copy from anywhere else is recorded "
+                  "as a kind and a length, never its text)",
+                  bool(priv.get("clipboard_preview", True))) +
         f'<span class="fld"><label for="diff_max_lines">Max diff lines</label>'
         f'<input type="number" id="diff_max_lines" name="diff_max_lines" '
         f'value="{_t(priv.get("diff_max_lines", 400))}"></span>'

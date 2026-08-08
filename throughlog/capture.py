@@ -146,7 +146,8 @@ def build_sources(cfg: dict[str, Any], roots: list[str], *,
                   exclude_dirs: list[str | Path] | None = None,
                   idle_fn: Callable[[], float] | None = None,
                   state_dir: str | Path | None = None,
-                  diff_policy: Any = None) -> list[SourceSpec]:
+                  diff_policy: Any = None,
+                  roots_fn: Callable[[], list[str]] | None = None) -> list[SourceSpec]:
     """Assemble the live source set from config flags. Pure wiring — returns
     specs whose ``run`` closes over the per-source args but receives the shared
     emitter + stop event at spawn time, so this is testable without any OS deps."""
@@ -183,8 +184,15 @@ def build_sources(cfg: dict[str, Any], roots: list[str], *,
             specs.append(ss)
 
     if enable_clipboard and cap.get("enable_clipboard", True):
+        # `roots_fn`, not `roots`: the clipboard preview is scoped to the allowlist,
+        # and unlike its path-watching siblings this source is not *bound* to those
+        # directories — it consults them once per copy. Reading them through a
+        # callable keeps it correct after an adopt without a cycle (and so without
+        # losing the de-dup state), and defaulting to the startup roots keeps every
+        # existing caller working.
+        live_roots = roots_fn or (lambda: list(roots))
         specs.append(SourceSpec("clipboard", lambda e, stop: intent_bridge.watch_clipboard_live(
-            e, stop=stop, interval_sec=clip_interval)))
+            e, stop=stop, interval_sec=clip_interval, roots_fn=live_roots)))
 
     if enable_agents and agent_drop_dir is not None:
         specs.append(SourceSpec("agent_ingest", lambda e, stop: agent_ingest.watch_drop_folder_live(
@@ -494,7 +502,11 @@ def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
         enable_clipboard=enable_clipboard, enable_agents=enable_agents,
         enable_git=enable_git, enable_shell=enable_shell, agent_drop_dir=agent_drop,
         agent_archive_dir=agent_archive, exclude_dirs=[ddir, journal_dir],
-        state_dir=ddir, diff_policy=diff_policy)
+        state_dir=ddir, diff_policy=diff_policy,
+        # `bus.allowlist` is rebound (never mutated) by `_reload_registry`, so
+        # reading it through the bus is how the clipboard scope stays current with
+        # the same roots the gate is enforcing — one source of truth, not a copy.
+        roots_fn=lambda: list(bus.allowlist.roots))
 
     sup = Supervisor(bus, sources, status_path=ddir / "daemon_status.json",
                      heartbeat_sec=heartbeat_sec)
