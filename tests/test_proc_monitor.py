@@ -56,5 +56,46 @@ class LongRun(unittest.TestCase):
         self.assertEqual(evs, [])
 
 
+class SystemProcesses(unittest.TestCase):
+    """The threshold cannot tell a training run from the antivirus; the name can."""
+
+    def _run(self, proc):
+        t = LongRunTracker(cpu_threshold=50, long_run_min_sec=1800)
+        evs = t.feed(ProcSample(_ts(0), [proc], human_present=False))
+        evs += t.feed(ProcSample(_ts(7200), [proc], human_present=False))
+        evs += t.close()
+        return [e for e in evs if e.type == LONG_RUN]
+
+    def test_system_idle_process_is_never_a_run(self):
+        # Its CPU percentage IS the share of the CPU nothing is using: at 99% for
+        # eight hours this used to file eight hours of work for doing nothing.
+        idle = Proc(pid=0, name="System Idle Process", cpu_percent=99)
+        self.assertEqual(self._run(idle), [])
+
+    def test_the_antivirus_is_never_a_run(self):
+        av = Proc(pid=900, name="MsMpEng.exe", cmdline="", cpu_percent=80)
+        self.assertEqual(self._run(av), [])
+
+    def test_a_real_training_run_still_is_one(self):
+        train = Proc(pid=7, name="python.exe", cmdline="src/train.py", cpu_percent=98)
+        runs = self._run(train)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0].payload["duration_sec"], 7200.0)
+
+    def test_a_skipped_process_never_occupies_tracker_state(self):
+        t = LongRunTracker(cpu_threshold=50, long_run_min_sec=1800)
+        t.feed(ProcSample(_ts(0), [Proc(pid=0, name="System Idle Process",
+                                        cpu_percent=99)], human_present=False))
+        self.assertEqual(t._open, {})
+
+    def test_the_rule_is_overridable_on_the_instance_not_by_config(self):
+        t = LongRunTracker(cpu_threshold=50, long_run_min_sec=1800)
+        t.is_system = lambda name: name == "solver.exe"
+        evs = t.feed(ProcSample(_ts(0), [SOLVER], human_present=False))
+        evs += t.feed(ProcSample(_ts(7200), [SOLVER], human_present=False))
+        evs += t.close()
+        self.assertEqual(evs, [])
+
+
 if __name__ == "__main__":
     unittest.main()

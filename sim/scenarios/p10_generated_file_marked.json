@@ -1,0 +1,23 @@
+{
+  "name": "p10_generated_file_marked",
+  "description": "Phase 2.8 — build output is MARKED, never dropped. Gradle wrote 27,922 of the real store's 34,588 file events, and the archive counted every one of them as a file the user touched. The repo's own .gitignore already says which files those are, so the churn filter asks it (throughlog/generated.py) and stamps `generated: true`. Both events survive the gate identically — same type, same allowlist decision, same path — and the flag is the only difference, which is exactly the point: the renderer and the archive bucket on it, and nothing about what is *observed* changes. The source file must come back with no such key at all, so an ordinary payload is byte-identical to before this existed.",
+  "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
+  "filesystem": {
+    "repo": "C:/Users/dev/Desktop/projects/throughlog",
+    "gitignored_paths": ["C:/Users/dev/Desktop/projects/throughlog/app/build"],
+    "events": [
+      {"ts": "2026-06-21T14:00:00+03:00",
+       "path": "C:/Users/dev/Desktop/projects/throughlog/app/build/outputs/app-debug.apk",
+       "action": "modified", "human_active": true},
+      {"ts": "2026-06-21T14:00:05+03:00",
+       "path": "C:/Users/dev/Desktop/projects/throughlog/throughlog/synthesize.py",
+       "action": "modified", "human_active": true}
+    ]
+  },
+  "expect": {
+    "written": 2,
+    "event_types": {"FILE_CHANGE": 2},
+    "persisted_present": ["app-debug.apk", "synthesize.py", "\"generated\": true"],
+    "persisted_absent": ["_first_party", "_diff_clean"]
+  }
+}

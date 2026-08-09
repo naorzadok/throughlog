@@ -6,11 +6,12 @@ import tempfile
 import threading
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from throughlog import server
+from throughlog import blocks, server
 from throughlog.schema import make_event, FOCUS_SESSION, DEEP_WORK, GIT_COMMIT, FILE_CHANGE
 
 
@@ -100,6 +101,268 @@ class DiffRendering(unittest.TestCase):
         self.assertNotIn("<details", server.timeline_html([ev]))
 
 
+# --------------------------------------------------------------------------- #
+# The Timeline day page � the driver half: which day, whose events.
+# --------------------------------------------------------------------------- #
+class TimelineDayPage(unittest.TestCase):
+    def _store(self, d, *keys):
+        ev = make_event(FOCUS_SESSION, kind="os", adapter="os_focus",
+                        payload={"anchor": "gate.py", "process": "code.exe",
+                                 "duration_sec": 1800},
+                        ts_wall="2026-08-09T09:00:00+03:00")
+        (d / "events").mkdir(parents=True, exist_ok=True)
+        for k in keys:
+            (d / "events" / f"{k}.jsonl").write_text(ev.to_json() + "\n",
+                                                     encoding="utf-8")
+        return d
+
+    def test_only_eight_digit_day_files_are_days(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = self._store(Path(t), "20260808", "20260809")
+            (d / "events" / "notes.jsonl").write_text("{}\n", encoding="utf-8")
+            (d / "events" / "2026080.jsonl").write_text("{}\n", encoding="utf-8")
+            self.assertEqual(sorted(server.day_files(d)), ["20260808", "20260809"])
+
+    def test_a_requested_day_that_was_captured_wins(self):
+        self.assertEqual(
+            server.resolve_day(["20260808", "20260809"], "20260808"), "20260808")
+
+    def test_a_day_with_nothing_captured_falls_back_to_the_latest(self):
+        # Opening the dashboard on a quiet Sunday should show the last real day,
+        # not an empty page that reads as "the tool stopped working".
+        self.assertEqual(
+            server.resolve_day(["20260808", "20260809"], "20260810"), "20260809")
+
+    def test_no_days_at_all_resolves_to_what_was_asked_for(self):
+        self.assertEqual(server.resolve_day([], "20260810"), "20260810")
+
+    def test_the_page_draws_a_ribbon_and_a_block(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = self._store(Path(t), "20260809")
+            out = server.day_shape_html(d, "20260809", ["20260809"], projects=[])
+            self.assertIn('class="ribbon"', out)
+            self.assertIn('class="bar k-work"', out)
+            self.assertIn("30m", out)
+
+    def test_it_links_to_the_raw_list_rather_than_replacing_it(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = self._store(Path(t), "20260809")
+            out = server.day_shape_html(d, "20260809", ["20260809"], projects=[])
+            self.assertIn("raw=1", out)
+
+    def test_a_day_with_no_file_renders_empty_instead_of_raising(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = self._store(Path(t), "20260809")
+            out = server.day_shape_html(d, "20260101", ["20260809"], projects=[])
+            self.assertIn("No captured events", out)
+
+    def test_the_raw_list_still_renders_every_row_flat(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = self._store(Path(t), "20260809")
+            evs = server.day_events(d, "20260809", [])
+            self.assertEqual(len(evs), 1)
+            self.assertNotIn('class="ribbon"', server.timeline_html(evs, d))
+
+
+class PurgedDayStillDraws(unittest.TestCase):
+    """Once retention ages `data/events/` out, `journal/shapes/` still has a day."""
+
+    def _journal(self, root, *days):
+        sdir = Path(root) / "shapes"
+        sdir.mkdir(parents=True, exist_ok=True)
+        for day in days:
+            blk = blocks.Block(start="2026-08-08T09:00:00+00:00",
+                               end="2026-08-08T10:00:00+00:00", duration_sec=3600,
+                               active_sec=3600, kind="work", project_id="logger",
+                               events=4)
+            shape = blocks.DayShape(date=day, blocks=(blk,), machine_sec=3600)
+            (sdir / f"{day}.json").write_text(json.dumps(shape.to_dict()),
+                                              encoding="utf-8")
+        return Path(root)
+
+    def test_shape_days_are_named_the_way_the_store_names_days(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = self._journal(t, "2026-08-08")
+            self.assertEqual(server.shape_days(j), ["20260808"])
+
+    def test_a_stray_file_in_the_shapes_folder_is_not_a_day(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = self._journal(t, "2026-08-08")
+            (j / "shapes" / "notes.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(server.shape_days(j), ["20260808"])
+
+    def test_the_day_list_is_the_union_so_the_arrows_cross_the_boundary(self):
+        # Without the union, "previous day" stops at the oldest raw file and the
+        # saved shapes are unreachable — the same as not having kept them.
+        with tempfile.TemporaryDirectory() as t:
+            d, j = Path(t) / "data", Path(t) / "journal"
+            TimelineDayPage()._store(d, "20260809")
+            self._journal(j, "2026-08-08")
+            self.assertEqual(server.all_days(d, j), ["20260808", "20260809"])
+
+    def test_with_no_journal_the_day_list_is_just_the_raw_days(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = TimelineDayPage()._store(Path(t), "20260809")
+            self.assertEqual(server.all_days(d), ["20260809"])
+
+    def test_a_purged_day_draws_its_ribbon_from_the_saved_shape(self):
+        with tempfile.TemporaryDirectory() as t:
+            d, j = Path(t) / "data", Path(t) / "journal"
+            TimelineDayPage()._store(d, "20260809")
+            self._journal(j, "2026-08-08")
+            out = server.day_shape_html(d, "20260808", ["20260808", "20260809"],
+                                        projects=[], journal_dir_path=j)
+            self.assertIn('class="ribbon"', out)
+            self.assertIn('class="bar k-work"', out)
+            self.assertNotIn("No captured events", out)
+
+    def test_it_says_the_rows_aged_out_rather_than_looking_broken(self):
+        # A day thin because nothing was captured and a day thin because the
+        # store aged out look identical; only one means the tool stopped working.
+        with tempfile.TemporaryDirectory() as t:
+            j = self._journal(Path(t) / "journal", "2026-08-08")
+            out = server.day_shape_html(Path(t) / "data", "20260808", ["20260808"],
+                                        projects=[], journal_dir_path=j)
+            self.assertIn("from the saved shape", out)
+            self.assertIn("Raw events aged out; the shape is kept.", out)
+
+    def test_a_day_with_neither_rows_nor_a_shape_still_reads_as_empty(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = self._journal(Path(t) / "journal", "2026-08-08")
+            out = server.day_shape_html(Path(t) / "data", "20260101", ["20260808"],
+                                        projects=[], journal_dir_path=j)
+            self.assertIn("No captured events", out)
+
+
+class ProjectLeftOff(unittest.TestCase):
+    """The project page opens on where you left off, then the prose."""
+
+    def _proj(self, root, *, archive="", overview="# Checkout\n\nSome prose.\n"):
+        p = Path(root) / "journal" / "project_checkout"
+        p.mkdir(parents=True, exist_ok=True)
+        if archive:
+            (p / "archive.md").write_text(archive, encoding="utf-8")
+        (p / "overview.md").write_text(overview, encoding="utf-8")
+        return Path(root) / "journal"
+
+    def test_the_panel_comes_before_the_prose(self):
+        # Order is the feature: the overview says what the project is, the panel
+        # says what state you put it down in, and you read the second one first.
+        with tempfile.TemporaryDirectory() as t:
+            j = self._proj(t, archive=("## 2026-07-10\n\n### Narration\n"
+                                       "- chased the flaky test\n"))
+            h = server.project_html(j, "checkout")
+            self.assertLess(h.index("Where you left off"), h.index("Some prose."))
+            self.assertIn("chased the flaky test", h)
+
+    def test_a_project_with_no_archive_still_renders_its_prose(self):
+        with tempfile.TemporaryDirectory() as t:
+            h = server.project_html(self._proj(t), "checkout")
+            self.assertNotIn("Where you left off", h)
+            self.assertIn("Some prose.", h)
+
+    def test_the_threads_are_lifted_out_of_the_overview(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = self._proj(t, overview=("# Checkout\n\nSome prose.\n\n"
+                                        "## Ongoing Threads\n- refunds retry\n"))
+            h = server.project_html(j, "checkout")
+            self.assertIn("Open threads", h)
+            self.assertIn("refunds retry", h)
+
+    def test_the_jump_links_survive_the_new_panel(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = self._proj(t, archive="## 2026-07-10\n")
+            h = server.project_html(j, "checkout")
+            self.assertIn('href="/archive/checkout"', h)
+
+    def test_an_unreadable_archive_costs_the_panel_not_the_page(self):
+        # A view must never be the thing that 500s a page whose prose is sitting
+        # right there.
+        with tempfile.TemporaryDirectory() as t:
+            j = self._proj(t)
+            boom = lambda *a, **k: (_ for _ in ()).throw(ValueError("boom"))
+            with mock.patch.object(server.journal_view, "build_leftoff", boom):
+                h = server.project_html(j, "checkout")
+            self.assertIn("Some prose.", h)
+            self.assertNotIn("Where you left off", h)
+
+
+class BoardDriver(unittest.TestCase):
+    """`/` reads the saved shapes first and folds a raw day only to cover the gap."""
+
+    def _shape(self, journal, day, pid, secs):
+        sdir = journal / "shapes"
+        sdir.mkdir(parents=True, exist_ok=True)
+        blk = blocks.Block(start=f"{day}T09:00:00+00:00", end=f"{day}T10:00:00+00:00",
+                           duration_sec=secs, active_sec=secs, kind="work",
+                           project_id=pid, events=3)
+        (sdir / f"{day}.json").write_text(
+            json.dumps(blocks.DayShape(date=day, blocks=(blk,)).to_dict()),
+            encoding="utf-8")
+
+    def test_the_axis_is_seven_calendar_days_ending_today(self):
+        # Calendar days, not "days that have a file": that is what makes a gap in
+        # the sparkline mean nothing happened rather than nothing was written.
+        got = server.recent_day_labels("2026-08-09")
+        self.assertEqual(len(got), 7)
+        self.assertEqual(got[0], "2026-08-03")
+        self.assertEqual(got[-1], "2026-08-09")
+
+    def test_a_junk_date_falls_back_to_now_rather_than_raising(self):
+        self.assertEqual(len(server.recent_day_labels("not a date")), 7)
+
+    def test_a_saved_shape_is_used_without_touching_the_raw_day(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = Path(t) / "journal"
+            self._shape(j, "2026-08-08", "logger", 1800)
+            got = server.week_shapes(Path(t) / "nodata", j, ["2026-08-08"], [])
+            self.assertEqual(len(got), 1)
+            self.assertEqual(got[0].blocks[0].project_id, "logger")
+
+    def test_a_day_with_no_shape_yet_is_folded_from_the_raw_store(self):
+        # The read-through that covers the days between the last synthesis and
+        # now; it shrinks to nothing as the nightly run writes them.
+        with tempfile.TemporaryDirectory() as t:
+            d = TimelineDayPage()._store(Path(t) / "data", "20260809")
+            got = server.week_shapes(d, Path(t) / "journal", ["2026-08-09"], [])
+            self.assertEqual(len(got), 1)
+            self.assertTrue(got[0].blocks)
+
+    def test_a_day_with_neither_contributes_nothing(self):
+        with tempfile.TemporaryDirectory() as t:
+            self.assertEqual(
+                server.week_shapes(Path(t) / "d", Path(t) / "j", ["2026-01-01"], []), [])
+
+    def test_the_card_totals_the_week_and_names_the_project(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = Path(t) / "journal"
+            (j / "project_logger").mkdir(parents=True)
+            (j / "project_logger" / "overview.md").write_text(
+                "## Ongoing Threads\n- finish the board\n", encoding="utf-8")
+            self._shape(j, "2026-08-08", "logger", 1800)
+            self._shape(j, "2026-08-09", "logger", 1800)
+            h = server.board_html(j, [("logger", "ThroughLog")],
+                                  data_dir_path=Path(t) / "nodata",
+                                  today="2026-08-09")
+            self.assertIn("ThroughLog", h)
+            self.assertIn("1h", h)                 # 1800 + 1800
+            self.assertIn("finish the board", h)
+
+    def test_a_week_with_no_shape_anywhere_says_so(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = Path(t) / "journal"
+            (j / "project_logger").mkdir(parents=True)
+            h = server.board_html(j, [("logger", "ThroughLog")],
+                                  data_dir_path=Path(t) / "nodata",
+                                  today="2026-08-09")
+            self.assertIn("No day shape written yet", h)
+
+    def test_no_projects_is_the_first_run_message_not_an_empty_board(self):
+        with tempfile.TemporaryDirectory() as t:
+            self.assertIn("synthesize --replay",
+                          server.board_html(Path(t), [], today="2026-08-09"))
+
+
 class StatusBadge(unittest.TestCase):
     def _now(self):
         return datetime(2026, 6, 24, 12, 0, 0, tzinfo=timezone.utc)
@@ -181,12 +444,21 @@ class HttpSmoke(unittest.TestCase):
         conn.close()
         return resp.status, body
 
-    def test_overview_lists_project_and_exec_summary(self):
+    def test_the_home_page_is_a_board_of_projects(self):
         status, body = self._get("/")
         self.assertEqual(status, 200)
         self.assertIn("Demo Project", body)
-        self.assertIn("Shipped the dashboard.", body)
         self.assertIn('href="/project/demo"', body)
+
+    def test_the_home_page_links_to_the_prose_instead_of_printing_it(self):
+        # `/` is a launchpad; the executive summary and the daily feed are the
+        # things you read deliberately, and they moved to /summaries whole.
+        _, home = self._get("/")
+        self.assertNotIn("Shipped the dashboard.", home)
+        self.assertIn('href="/summaries"', home)
+        _, sums = self._get("/summaries")
+        self.assertIn("Shipped the dashboard.", sums)
+        self.assertIn("built the UI", sums)
 
     def test_project_page_renders_overview_and_escapes(self):
         status, body = self._get("/project/demo")
@@ -694,10 +966,10 @@ class PostRoutes(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("2026-W26", body)                  # crafted period -> newest valid file
 
-    def test_overview_shows_latest_summary(self):
-        status, body = self._req("GET", "/")
-        self.assertIn("Latest summary", body)
-        self.assertIn("Shipped a lot this week", body)
+    def test_the_latest_summary_is_a_link_from_home_not_a_wall_on_it(self):
+        _, body = self._req("GET", "/")
+        self.assertNotIn("Shipped a lot this week", body)
+        self.assertIn("Weekly &amp; monthly summaries", body)
 
     def test_add_project_enrich_gated_on_toggle_and_key(self):
         import unittest.mock as mock
