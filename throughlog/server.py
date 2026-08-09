@@ -1196,7 +1196,8 @@ def _reasoning_select(current: Any) -> str:
 
 
 def control_bar_html(token: str, *, has_capture: bool, paused: bool,
-                     can_quit: bool = False, capture_elsewhere: bool = False) -> str:
+                     can_quit: bool = False, capture_elsewhere: bool = False,
+                     synth_status: str = "") -> str:
     """The Overview action bar: Pause/Resume (only when capture is running here),
     Synthesize now (always), and Quit the app (only when ``tl up`` is the running
     process — the fool-proof stop when it was launched detached with no console).
@@ -1204,7 +1205,13 @@ def control_bar_html(token: str, *, has_capture: bool, paused: bool,
     ``capture_elsewhere`` is True when a *different* ThroughLog process (the tray or a
     headless ``tl capture``) owns the live capture: this window can't Pause/Resume it,
     but capture IS running, so the footer must say that rather than the misleading
-    "not running — start it with tl up" (which the user has, in effect, already done)."""
+    "not running — start it with tl up" (which the user has, in effect, already done).
+
+    ``synth_status`` is :func:`throughlog.synthrun.status_line`, rendered right next to
+    the button that produces it. Synthesis is minutes of work in another process, so
+    without this the button was a no-op as far as the page was concerned — press it,
+    watch nothing change, conclude the pipeline is broken. Empty (a machine that has
+    never synthesized) renders nothing rather than reassuring furniture."""
     parts = ['<section class="card controls">']
     if has_capture:
         act = "/action/resume" if paused else "/action/pause"
@@ -1215,6 +1222,9 @@ def control_bar_html(token: str, *, has_capture: bool, paused: bool,
     parts.append('<form method="post" action="/action/synthesize">'
                  f'{_hidden_token(token)}'
                  '<button class="btn">Synthesize now</button></form>')
+    if synth_status:
+        parts.append('<span class="empty" style="font-size:13px">'
+                     f'{html.escape(synth_status)}</span>')
     if can_quit:
         parts.append(
             '<form method="post" action="/action/quit" style="margin-left:auto">'
@@ -1948,17 +1958,24 @@ class Controller:
         except Exception:
             pass
 
-    def synthesize(self) -> None:
+    def synthesize(self) -> str:
+        """Launch a run and return the one line the page should say about it.
+
+        Detached (never blocks the HTTP request) and routed through
+        :mod:`throughlog.synthrun`, so the button is bounded to the configured
+        window, logged, and single-flight. The message is *returned* rather than
+        printed because this is the one trigger with a human watching: pressing
+        Synthesize and getting a page back that says nothing is what made the whole
+        pipeline look broken."""
         if self._on_synthesize is not None:
             self._on_synthesize()
-            return
-        import subprocess
-        import sys
-        try:                               # detached; never blocks the HTTP request
-            subprocess.Popen([sys.executable, "-m", "throughlog.cli", "synthesize"],
-                             cwd=str(BASE_DIR))
-        except Exception:
-            pass
+            return "synthesis started"
+        from throughlog import config as cfgmod, synthrun
+
+        data = cfgmod.data_dir()
+        _started, msg = synthrun.spawn(BASE_DIR, data)
+        synthrun.append_log(data, f"dashboard: {msg}")
+        return msg
 
 
 def csrf_ok(headers: Any, form: dict[str, list[str]], token: str) -> bool:
@@ -2117,13 +2134,24 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
             except Exception:
                 return ""
 
+        def _synth_status(self) -> str:
+            """What the last/current synthesis run did — read fresh per request, since
+            the run happens in a *different* process and shares nothing but this file.
+            Unreadable is silent: a status we cannot render must never fail a page."""
+            try:
+                from throughlog import synthrun
+                return synthrun.status_line(synthrun.read_status(data_dir_path))
+            except Exception:
+                return ""
+
         def _render_overview(self, *, question: str = "", ans_html: str = "") -> None:
             projects_nav = discover_projects(journal_dir, registry)
             controls = control_bar_html(
                 token, has_capture=ctrl.has_capture, paused=ctrl.paused(),
                 can_quit=ctrl.can_quit,
                 capture_elsewhere=(not ctrl.has_capture
-                                   and capture_is_live(data_dir_path)))
+                                   and capture_is_live(data_dir_path)),
+                synth_status=self._synth_status())
             ask = ask_box_html(token, question=question, answer_html=ans_html)
             body = overview_html(journal_dir, projects_nav, controls_html=controls,
                                  chart_svg=self._chart_svg(), ask_html=ask,

@@ -74,6 +74,10 @@ class SynthesisOptions:
     # units under this budget and each unit is one call with RAW event lines (no summary).
     max_input_tokens: int = 0
     max_batch_days: int = 7         # hard span cap (calendar days) per unit for week/adaptive
+    # Ignore the per-day watermark and re-write every day in the batch. The escape
+    # hatch for the two cases where "already written" is the wrong answer: the
+    # prompts improved, or the journal on disk is damaged and needs rebuilding.
+    redo: bool = False
 
 
 DEFAULT_SYNTHESIS = SynthesisOptions()
@@ -127,6 +131,12 @@ class SynthesisRun:
     summary_error: str | None = None
     # ISO dates (e.g. "2026-08-08") whose shapes/<date>.json this run wrote.
     shapes: list[str] = field(default_factory=list)
+    # (project, day) pairs this run sent to the LLM vs. left alone because the
+    # watermark said they were already current. Reported by `tl synthesize` and by
+    # the dashboard, because "it ran and wrote nothing" and "it never ran" are the
+    # two states the user could not previously tell apart.
+    days_written: int = 0
+    days_skipped: int = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -688,20 +698,143 @@ def _entry_hints(project: dict[str, Any]) -> list[str]:
     return out
 
 
+# How many already-written days to carry into the next day's entry prompt. Two,
+# because the question a continuing entry has to answer is "is this the same thread
+# as yesterday?" — and one day is often a Sunday with nothing in it.
+_CONTEXT_PRIOR_DAYS = 2
+
+# Share of the input budget the context block may occupy. Context is the cheap part
+# and the day's events are the expensive, irreplaceable part, so context yields:
+# crowding out real events to make room for background would trade the record for a
+# nicety.
+_CONTEXT_BUDGET_FRACTION = 0.15
+
+# `overview_stub`'s placeholder body. A first run has no history to carry, and saying so
+# in the prompt is worse than saying nothing — it spends budget to assert an absence.
+_STUB_NO_HISTORY = "(No history yet)"
+
+
+def _clip(text: str, budget_tokens: int) -> str:
+    """Trim ``text`` to roughly ``budget_tokens``, cutting at a line boundary. A
+    budget of 0 or less means unbounded (the cloud path)."""
+    if budget_tokens <= 0:
+        return text
+    limit = budget_tokens * 4                      # est_tokens is len//4
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    nl = cut.rfind("\n")
+    return (cut[:nl] if nl > limit // 2 else cut).rstrip() + "\n…"
+
+
+def entry_context(overview_md: str, prior_entries: Sequence[tuple[str, str]], *,
+                  budget: int = 0) -> str:
+    """The project's standing state, as background for writing ONE more day's entry.
+
+    Tier 3 (``overview.md``) has always been written with continuity — its prompt is
+    handed the current overview and told to absorb the new activity. Tier 2, the tier
+    that actually records what happened, was written blind: project name, date, and
+    that day's raw events. So every day re-introduced its own subject, and a thread
+    running Tuesday through Thursday read as three unrelated days of work.
+
+    Two ingredients, both already gated (this reads the journal, never the bus):
+
+    * **Current State** and **Ongoing Threads** from the overview — the standing
+      intent, in the model's own earlier words. Not the Chronological Narrative,
+      which grows without bound and would dominate the budget it shares with the
+      day's events.
+    * the **most recent entries**, newest last, as the near-term thread state.
+
+    Returns ``""`` when there is nothing to say, so the caller's prompt is
+    byte-identical to the context-free one — which is what keeps every existing
+    test and the no-journal first run unchanged.
+    """
+    from throughlog import journal_view
+
+    blocks: list[str] = []
+    try:
+        doc = journal_view.parse_document(overview_md or "")
+    except Exception:                              # a malformed journal costs context, not a run
+        doc = None
+    if doc is not None:
+        for sec in doc.sections:
+            for want in ("Current State", "Ongoing Threads"):
+                child = sec.child(want)
+                body = "\n".join(child.lines).strip() if child else ""
+                if body and body != _STUB_NO_HISTORY:
+                    blocks.append(f"### {want}\n{body}")
+    for label, text in prior_entries:
+        body = (text or "").strip()
+        if body:
+            blocks.append(f"### Entry for {label}\n{body}")
+    if not blocks:
+        return ""
+    return _clip("\n\n".join(blocks), int(budget * _CONTEXT_BUDGET_FRACTION))
+
+
+def read_prior_entries(project_dir: Path | None, before_key: str, options: SynthesisOptions,
+                       *, limit: int = _CONTEXT_PRIOR_DAYS) -> list[tuple[str, str]]:
+    """The last ``limit`` day-entries already on disk before ``before_key``, oldest first.
+
+    Reads the entries file(s) the run would itself write into. Scans the day's own
+    period file and the one before it, since the first day of a month has its
+    predecessor in the previous file — the case where continuity is most likely to
+    be dropped and least likely to be noticed.
+
+    Any failure returns ``[]``: missing continuity is a worse entry, a raised
+    exception is a lost day.
+    """
+    from throughlog import journal_view
+
+    if project_dir is None:
+        return []
+    found: list[tuple[str, str]] = []
+    try:
+        edir = Path(project_dir) / "entries"
+        if not edir.is_dir():
+            return []
+        want = _period_key(before_key, options.entry_period)
+        # Sorted period stems are chronological for both shapes ("2026-07" < "2026-08",
+        # "2026-W26" < "2026-W27"), so "this period and the one before" is a slice.
+        stems = sorted(p.stem for p in edir.glob("*.md"))
+        recent = [s for s in stems if s <= want][-2:]
+        for stem in recent:
+            for sec in journal_view.parse_sections((edir / f"{stem}.md").read_text(
+                    encoding="utf-8", errors="replace")):
+                day = journal_view.parse_day_key(sec.title)
+                if day is None or day.strftime("%Y%m%d") >= before_key:
+                    continue
+                body = "\n".join(sec.lines).strip()
+                if body:
+                    found.append((day.isoformat(), body))
+    except (OSError, ValueError):
+        return []
+    found.sort(key=lambda pair: pair[0])
+    return found[-limit:]
+
+
 def _entry_for_day(project: dict[str, Any], day_events: list[NormalizedEvent],
                      date_label: str, client: Any, options: SynthesisOptions,
-                     ) -> tuple[str, str, int, str | None]:
+                     context: str = "") -> tuple[str, str, int, str | None]:
     """One detailed entry for one day. Returns (section_for_file,
     feed_text_for_living_doc, llm_calls, error). On LLMError the day is NEVER lost — it
     falls back to the deterministic archive section (raw but complete)."""
     block, calls = _activity_block(project, day_events, date_label, client)
-    system, user = build_entry_prompt(project, block, date_label, _entry_hints(project))
+    system, user = build_entry_prompt(project, block, date_label, _entry_hints(project),
+                                      journal_context=context)
+    # The echo check must NOT see the context block. Its whole job is to notice a reply
+    # that reproduces its input, and we have just deliberately put prior journal prose
+    # into that input — so a genuinely continuous entry, which is the thing this feature
+    # exists to produce, would score as an echo and be thrown away as an LLMError. Score
+    # against the task and the day's events only: the parts a real entry still must not
+    # be a copy of.
+    _, echo_ref = build_entry_prompt(project, block, date_label, _entry_hints(project))
     try:
         raw = client.chat(system, user, max_tokens=options.entry_max_tokens, label="entry")
         entry = raw.strip()
         if not entry:                                   # empty reply -> deterministic fallback
             raise LLMError("empty entry reply")
-        if is_echoed_prompt(entry, user):               # regurgitated prompt -> same
+        if is_echoed_prompt(entry, echo_ref):           # regurgitated prompt -> same
             raise LLMError("model echoed the prompt instead of writing an entry")
         return (_entry_section_wrap(date_label, entry),
                 f"## {date_label}\n{entry}", calls + 1, None)
@@ -771,7 +904,7 @@ def pack_days_by_budget(dates: list[str], by_date: dict[str, list[NormalizedEven
     return units
 
 
-def entry_prompt_overhead(project: dict[str, Any]) -> int:
+def entry_prompt_overhead(project: dict[str, Any], context: str = "") -> int:
     """Tokens the entry prompt costs *before* a single event goes in it.
 
     ``max_input_tokens`` is a budget for the whole request, but the packer and the chunker
@@ -785,20 +918,36 @@ def entry_prompt_overhead(project: dict[str, Any]) -> int:
     larger one is that the budget is denominated in ``est_tokens`` (``len//4``), which
     under-counts our path-heavy event lines by ~43%; that bias is absorbed by
     ``config.LOCAL_BUDGET_FRACTION``, not here."""
-    system, user = build_entry_prompt(project, "", "0000-00-00", _entry_hints(project))
+    system, user = build_entry_prompt(project, "", "0000-00-00", _entry_hints(project),
+                                      journal_context=context)
     return est_tokens(system) + est_tokens(user)
 
 
-def budget_for_events(project: dict[str, Any], options: SynthesisOptions) -> SynthesisOptions:
+def context_reserve(options: SynthesisOptions) -> int:
+    """Tokens set aside for the journal-context block (0 when unbounded).
+
+    A fixed *upper bound*, not the measured size of any one day's context — the block
+    grows as a run carries entries forward, and a budget that shrank day by day would
+    make the packing decisions taken on day one wrong by day three. ``entry_context``
+    clips to this same ceiling, so the reserve is never under-stated."""
+    if options.max_input_tokens <= 0:
+        return 0
+    return int(options.max_input_tokens * _CONTEXT_BUDGET_FRACTION)
+
+
+def budget_for_events(project: dict[str, Any], options: SynthesisOptions,
+                      *, reserve: int = 0) -> SynthesisOptions:
     """``options`` with ``max_input_tokens`` reduced to what is actually left for EVENTS.
 
     Returned as options (not a bare int) so the packer and the chunker cannot accidentally
-    be handed different budgets. Unbounded stays unbounded — the cloud path is unchanged."""
+    be handed different budgets. Unbounded stays unbounded — the cloud path is unchanged.
+    ``reserve`` is the journal-context ceiling (see ``context_reserve``); it defaults to 0
+    so a caller that passes no context budgets exactly as it did before."""
     if options.max_input_tokens <= 0:
         return options
     return replace(options,
                    max_input_tokens=max(1, options.max_input_tokens
-                                        - entry_prompt_overhead(project)))
+                                        - entry_prompt_overhead(project) - max(0, reserve)))
 
 
 def chunk_day_by_budget(events: list[NormalizedEvent], budget: int) -> list[list[NormalizedEvent]]:
@@ -918,7 +1067,7 @@ def _split_batched_reply(text: str) -> dict[str, str]:
 
 def _entry_for_unit(project: dict[str, Any], unit: list[str],
                     by_date: dict[str, list[NormalizedEvent]], client: Any,
-                    options: SynthesisOptions,
+                    options: SynthesisOptions, context: str = "",
                     ) -> tuple[dict[str, str], list[str], int, list[str]]:
     """Detailed entries for one packer unit (one-or-more WHOLE days) in a single LLM call,
     RAW (chunk-not-condense). Returns ``(sections_by_datekey, feeds, llm_calls, errors)``.
@@ -937,13 +1086,16 @@ def _entry_for_unit(project: dict[str, Any], unit: list[str],
         for i, chunk in enumerate(chunks):
             block = _raw_day_block(chunk)
             label = labels[d] if len(chunks) == 1 else f"{labels[d]} (part {i + 1}/{len(chunks)})"
-            system, user = build_entry_prompt(project, block, label, _entry_hints(project))
+            system, user = build_entry_prompt(project, block, label, _entry_hints(project),
+                                              journal_context=context)
+            # Echo is scored without the context block — see _entry_for_day.
+            _, echo_ref = build_entry_prompt(project, block, label, _entry_hints(project))
             try:
                 entry = client.chat(system, user, max_tokens=options.entry_max_tokens,
                                      label="entry").strip()
                 if not entry:
                     raise LLMError("empty entry reply")
-                if is_echoed_prompt(entry, user):
+                if is_echoed_prompt(entry, echo_ref):
                     raise LLMError("model echoed the prompt instead of writing an entry")
                 parts.append(entry)
                 calls += 1
@@ -961,7 +1113,7 @@ def _entry_for_unit(project: dict[str, Any], unit: list[str],
     days_block = "\n\n".join(f"## {labels[d]}\n{_raw_day_block(by_date[d])}" for d in unit)
     date_labels = [labels[d] for d in unit]
     system, user = build_batched_entry_prompt(
-        project, days_block, date_labels, _entry_hints(project))
+        project, days_block, date_labels, _entry_hints(project), journal_context=context)
     max_tokens = min(8000, max(options.entry_max_tokens,
                                options.entry_max_tokens * len(unit)))
     try:
@@ -998,12 +1150,17 @@ def _entry_for_unit(project: dict[str, Any], unit: list[str],
 def synthesize_project(project: dict[str, Any], events: list[NormalizedEvent],
                        current_overview: str, *, today: str, client: Any,
                        options: SynthesisOptions | None = None,
-                       entry_only: set[str] | None = None) -> ProjectJournal:
+                       entry_only: set[str] | None = None,
+                       journal_dir: Path | None = None) -> ProjectJournal:
     """Build the deterministic archive (always), the optional tier-2 detailed entries,
     and the LLM living overview (best-effort). On any LLM failure the overview is left
     unchanged and the archive is preserved; an entry-call failure degrades that day to
     its deterministic archive section. ``options`` defaults to entry-writing OFF, so the
-    behavior is byte-identical to before the entries feature when not enabled."""
+    behavior is byte-identical to before the entries feature when not enabled.
+
+    ``journal_dir`` is the project's own journal folder, read (never written) to recover
+    the entries already on disk that precede this run's first day. Omitting it costs
+    continuity across runs, not correctness — the in-run carry still works."""
     options = options or DEFAULT_SYNTHESIS
     pid = project["id"]
     events = sorted(events, key=lambda e: e.ts_wall)
@@ -1029,29 +1186,61 @@ def synthesize_project(project: dict[str, Any], events: list[NormalizedEvent],
     entry_errs: list[str] = []
     if options.write_entries:
         entry_dates = [d for d in dates if entry_only is None or d in entry_only]
+        # Continuity (tier 2 used to be written blind, one disconnected day at a time).
+        # `carried` is the rolling thread state: seeded from the entries already on disk
+        # that precede this run, then extended with each entry as it is written, so a
+        # multi-day backfill builds its own continuity in order instead of reading a
+        # disk state that is stale by construction mid-run.
+        carried = read_prior_entries(journal_dir, entry_dates[0], options) if entry_dates else []
+        # Reserve budget for the context block only when there will BE one: a seeded
+        # context now, or a second day that will inherit the first day's entry. A first
+        # run of a single day has no continuity to carry, and a reserve taken there would
+        # quietly shrink the events budget — turning continuity into a tax on the one
+        # case it cannot help.
+        seeded = bool(entry_context(current_overview, carried,
+                                    budget=options.max_input_tokens))
+        reserve = context_reserve(options) if (seeded or len(entry_dates) > 1) else 0
+
+        def remember(label: str, feed: str, failed: bool) -> None:
+            # Only real entries carry forward. A day that fell back to its archive is raw
+            # event text; handing that to the next day as "the story so far" would teach
+            # the model to write archives.
+            body = feed.split("\n", 1)[1].strip() if "\n" in feed else ""
+            if body and not failed:
+                carried.append((label, body))
+                del carried[:-_CONTEXT_PRIOR_DAYS]
+
         # Legacy per-day path (byte-identical): day-batching AND no input budget set.
         if options.entry_batch == "day" and options.max_input_tokens <= 0:
             for d in entry_dates:
+                label = _date_label(d)
                 section, feed, calls, err = _entry_for_day(
-                    project, by_date[d], _date_label(d), client, options)
+                    project, by_date[d], label, client, options,
+                    entry_context(current_overview, carried, budget=options.max_input_tokens))
                 entry_calls += calls
                 entries_by_period.setdefault(
                     _period_key(d, options.entry_period), []).append(section)
                 entry_feed.append(feed)
+                remember(label, feed, failed=bool(err))
                 if err:
                     entry_errs.append(err)
         else:                                              # F1/F2 — budget-packed batches
-            # The budget has to pay for the prompt scaffolding too, not just the events.
-            ev_options = budget_for_events(project, options)
+            # The budget has to pay for the prompt scaffolding and the context block too,
+            # not just the events.
+            ev_options = budget_for_events(project, options, reserve=reserve)
             for unit in pack_days_by_budget(entry_dates, by_date, ev_options):
                 sections, feeds, calls, errs = _entry_for_unit(
-                    project, unit, by_date, client, ev_options)
+                    project, unit, by_date, client, ev_options,
+                    entry_context(current_overview, carried,
+                                  budget=options.max_input_tokens))
                 entry_calls += calls
                 for d in unit:
                     entries_by_period.setdefault(
                         _period_key(d, options.entry_period), []).append(sections[d])
                 entry_feed.extend(feeds)
                 entry_errs.extend(errs)
+                for d, feed in zip(unit, feeds):
+                    remember(_date_label(d), feed, failed=bool(errs))
 
     # Tier 3 — living overview. When entry-writing is on it ROLLS UP the (already-summarized)
     # entries and is told to stay high-level; otherwise it summarizes raw events.
@@ -1308,6 +1497,46 @@ def _project_fingerprint(events: list[NormalizedEvent]) -> str:
     return h.hexdigest()
 
 
+def _day_fingerprints(events: list[NormalizedEvent]) -> dict[str, str]:
+    """``{"20260808": sha}`` — one content hash per day in a project's batch.
+
+    The per-*project* fingerprint above answers "did anything change?", which is
+    the right question for `skip_unchanged` and the wrong one for deciding what to
+    re-bill: one event arriving today invalidates the whole project, so a daily
+    project re-wrote every day of its history on every run. A per-day hash makes
+    the unit of work the day, which is also the unit the journal is written in.
+
+    Same construction as :func:`_project_fingerprint` (sorted sha256 over the
+    gated dicts) so the two agree about what "unchanged" means.
+    """
+    by_day: dict[str, list[NormalizedEvent]] = {}
+    for e in events:
+        by_day.setdefault(_date_key(e.ts_wall), []).append(e)
+    return {day: _project_fingerprint(evs) for day, evs in by_day.items()}
+
+
+def _days_to_enter(current: dict[str, str], prior: dict[str, Any]) -> set[str]:
+    """Which of this batch's days still need an entry written.
+
+    A day qualifies when the watermark has never seen it, or when its events have
+    changed since it was written — so a late-arriving event for an old day *does*
+    re-enter that day, while an untouched day is never paid for twice.
+
+    ``prior`` accepts both shapes the state file has had: the current
+    ``{"entered_days": {day: sha}}`` and the legacy ``{"synth_days": [day, ...]}``.
+    A legacy day carries no hash, so it is recorded with an empty one and read here
+    as "done, hash unknown" — unknown resolves to **done**, because those days
+    really were written, and re-billing a month of them to learn a hash we will
+    record anyway the next time the day changes is the expensive way to be right.
+    """
+    entered = prior.get("entered_days")
+    if isinstance(entered, dict):
+        return {d for d, sha in current.items()
+                if d not in entered or (entered[d] and entered[d] != sha)}
+    legacy = set(prior.get("synth_days") or [])
+    return {d for d in current if d not in legacy}
+
+
 def _load_synth_state(journal_dir: Path) -> dict[str, dict[str, Any]]:
     p = journal_dir / SYNTH_STATE_FILE
     try:
@@ -1394,15 +1623,14 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     result = SynthesisRun(today=today)
     paragraphs: dict[str, str] = {}
 
-    # Persistent per-project state (journal/.synth_state.json) drives two opt-ins:
-    #   * skip_unchanged — reuse LLM output when a project's events are byte-identical;
-    #   * F3 scheduling  — a per-project weekday + a synth-days watermark so an assigned
-    #                      project only re-bills its NEW days, and only on its day.
-    # State is loaded/saved whenever either is active; both default off -> byte-identical.
+    # Persistent per-project state (journal/.synth_state.json). It is ALWAYS loaded and
+    # saved now, because the per-day watermark below is the pipeline's contract rather
+    # than a feature: a day that has been written is not written again unless its events
+    # changed. Two opt-ins still ride on the same file:
+    #   * skip_unchanged — skip a project wholesale when its batch is byte-identical;
+    #   * F3 scheduling  — a per-project weekday, so a project's tiers run on its day.
     skip = options.skip_unchanged
-    scheduling_on = any(project_synthesis_day(by_id.get(pid, {})) != "daily"
-                        for pid in groups)
-    use_state = skip or scheduling_on
+    use_state = not options.redo
     prior_state = _load_synth_state(journal_dir) if use_state else {}
     new_state: dict[str, dict[str, Any]] = dict(prior_state)
     any_changed = False
@@ -1418,51 +1646,57 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         fp = _project_fingerprint(groups[pid]) if use_state else ""
         prior = prior_state.get(pid) or {}
         scheduled = project_synthesis_day(project) != "daily"
+        day_fps = _day_fingerprints(groups[pid])
+        # `--redo` means "this batch is the answer" — every day in it is rewritten.
+        entry_only = set(day_fps) if options.redo else _days_to_enter(day_fps, prior)
 
-        # Reuse (no LLM): refresh the deterministic archive but keep the existing
-        # overview/entries when EITHER this project isn't due today (F3 scheduling) OR its
-        # events are unchanged (skip_unchanged). A staggered project's last output still
-        # feeds the global daily/exec, so it appears every day. Bootstraps on first
-        # sighting (no overview yet -> synthesize even if it's not the project's day).
+        # The deterministic archive, written BEFORE any LLM work rather than after it.
+        # The old ordering wrote it from the returned ProjectJournal, which is fine for
+        # an `LLMError` (that degrades and still returns) but not for the failure that
+        # actually happened here: a run that hung on the network for 23 minutes and was
+        # killed had captured a month of events and written nothing at all. The section
+        # is byte-identical to the one `synthesize_project` derives, so this is purely a
+        # question of when it reaches disk. Merged idempotently, so re-synthesizing a day
+        # replaces its section rather than appending a second copy.
+        archive_section = _project_archive(groups[pid], project)
+        existing_archive = archive_path.read_text(encoding="utf-8") \
+            if archive_path.exists() else ""
+        archive_path.write_text(
+            _merge_dated_sections(existing_archive, archive_section), encoding="utf-8")
+
+        # Reuse (no LLM) when there is nothing new to say. Three ways that happens:
+        #   * every day in this batch is already at its recorded hash (the default —
+        #     this is what makes a nightly run cost one day instead of the corpus);
+        #   * the project isn't due today (F3 scheduling);
+        #   * its whole batch is byte-identical (skip_unchanged).
+        # The archive above was refreshed regardless, and the stored daily paragraph is
+        # replayed so the project still appears in today's daily/exec. Bootstraps on
+        # first sighting: no overview yet means synthesize, whatever the watermark says.
+        nothing_new = use_state and not entry_only and overview_path.exists()
         not_due = scheduled and not is_due(project, today_date) and overview_path.exists()
         unchanged = skip and prior.get("fingerprint") == fp and overview_path.exists()
-        if not_due or unchanged:
-            archive_section = _project_archive(groups[pid], project)
-            existing_archive = archive_path.read_text(encoding="utf-8") \
-                if archive_path.exists() else ""
-            archive_path.write_text(
-                _merge_dated_sections(existing_archive, archive_section), encoding="utf-8")
+        if nothing_new or not_due or unchanged:
+            result.days_skipped += len(day_fps)
             daily = prior.get("daily", "")
             if daily:
                 paragraphs[pid] = daily
             if use_state:
-                new_state[pid] = prior          # keep the fingerprint/synth_days watermark
+                new_state[pid] = prior          # keep the fingerprint/day watermark
             result.projects.append(ProjectJournal(
                 pid, len(groups[pid]), archive_section,
                 overview_path.read_text(encoding="utf-8"), daily, 0, None))
             continue
         any_changed = True
+        result.days_written += len(entry_only)
+        result.days_skipped += len(day_fps) - len(entry_only)
 
         current = overview_path.read_text(encoding="utf-8") if overview_path.exists() \
             else overview_stub(name, today)
 
-        # A scheduled project entries only its NEW days (past the watermark), so its due-day
-        # run doesn't re-bill its whole history; an unscheduled 'daily' project entries all
-        # days (entry_only=None) -> byte-identical to before F3.
-        entry_only: set[str] | None = None
-        if scheduled:
-            done_days = set(prior.get("synth_days", []) or [])
-            entry_only = {_date_key(e.ts_wall) for e in groups[pid]} - done_days
-
         pd = synthesize_project(project, groups[pid], current, today=today,
-                                client=client, options=options, entry_only=entry_only)
+                                client=client, options=options, entry_only=entry_only,
+                                journal_dir=project_dir)
 
-        # Archive first (deterministic) — never lost to an LLM outage. Merged
-        # idempotently so re-synthesizing a day replaces its section, not appends.
-        existing_archive = archive_path.read_text(encoding="utf-8") \
-            if archive_path.exists() else ""
-        archive_path.write_text(
-            _merge_dated_sections(existing_archive, pd.archive_section), encoding="utf-8")
         overview_path.write_text(pd.overview_md, encoding="utf-8")
 
         # Tier-2 detailed entries: one append-only file per month, same idempotent
@@ -1480,15 +1714,16 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         if pd.daily_paragraph:
             paragraphs[pid] = pd.daily_paragraph
         if use_state:
-            entry: dict[str, Any] = {"fingerprint": fp, "daily": pd.daily_paragraph}
-            if scheduled:                       # advance the synth-days watermark
-                done_days = set(prior.get("synth_days", []) or [])
-                if entry_only:
-                    done_days |= entry_only
-                entry["synth_days"] = sorted(done_days)
-            elif prior.get("synth_days"):       # preserve a watermark if day was un-set
-                entry["synth_days"] = prior["synth_days"]
-            new_state[pid] = entry
+            # Advance the watermark for the days this run actually entried, keeping
+            # every day it has ever recorded — the batch is a window, so a day outside
+            # it is not "not done", it is simply not in front of us.
+            entered = dict(prior.get("entered_days") or {})
+            for legacy_day in (prior.get("synth_days") or []):
+                entered.setdefault(legacy_day, "")   # migrate: done, hash unknown
+            for day in entry_only:
+                entered[day] = day_fps[day]
+            new_state[pid] = {"fingerprint": fp, "daily": pd.daily_paragraph,
+                              "entered_days": entered}
         result.projects.append(pd)
 
     # The day's shape, before anything that can fail. Deliberately outside the

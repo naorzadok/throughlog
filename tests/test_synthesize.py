@@ -411,14 +411,26 @@ class SkipUnchanged(unittest.TestCase):
                 PROJECTS, journal_dir=self.out, client=c2, today="2026-06-21", options=opts)
         self.assertGreater(c2.calls, 0)             # content changed -> re-synthesized
 
-    def test_default_off_rebills_and_writes_no_state(self):
+    def test_unchanged_day_is_never_rebilled_even_without_the_flag(self):
+        # The per-day watermark is the pipeline's contract, not an opt-in: `skip_unchanged`
+        # is only the coarser whole-batch guard layered on top. Before this, every run
+        # re-synthesized the entire corpus, which is what made a nightly run unfinishable.
+        events = [focus("logger editor", pid="logger")]
+        syn.run(events, PROJECTS, journal_dir=self.out,
+                client=FakeClient(_overview_reply()), today="2026-06-21")
+        self.assertTrue((self.out / syn.SYNTH_STATE_FILE).exists())
+        c2 = FakeClient(_overview_reply())
+        syn.run(events, PROJECTS, journal_dir=self.out, client=c2, today="2026-06-21")
+        self.assertEqual(c2.calls, 0)               # same day, same events -> nothing to do
+
+    def test_redo_ignores_the_watermark(self):
         events = [focus("logger editor", pid="logger")]
         syn.run(events, PROJECTS, journal_dir=self.out,
                 client=FakeClient(_overview_reply()), today="2026-06-21")
         c2 = FakeClient(_overview_reply())
-        syn.run(events, PROJECTS, journal_dir=self.out, client=c2, today="2026-06-21")
-        self.assertGreater(c2.calls, 0)             # no guard -> re-billed as before
-        self.assertFalse((self.out / syn.SYNTH_STATE_FILE).exists())   # no new artifact
+        syn.run(events, PROJECTS, journal_dir=self.out, client=c2, today="2026-06-21",
+                options=SynthesisOptions(redo=True))
+        self.assertGreater(c2.calls, 0)             # the escape hatch for improved prompts
 
     def test_state_file_written_when_enabled(self):
         syn.run([focus("x", pid="logger")], PROJECTS, journal_dir=self.out,

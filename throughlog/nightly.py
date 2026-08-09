@@ -12,8 +12,10 @@ This module is that timer, split the repo's usual way:
   * a **pure decision** (:func:`due_for_synthesis` / :func:`parse_hhmm`) that is
     unit-tested with an injected clock, and
   * a thin :class:`NightlyTimer` driver thread that, when the target time passes,
-    shells out to ``tl synthesize`` exactly like the tray's "Synthesize now"
-    (so it inherits the deterministic-without-a-key behavior and never blocks).
+    launches a run through :mod:`throughlog.synthrun` exactly like the tray's
+    "Synthesize now" and the dashboard button (so all three are bounded to the same
+    window, logged to the same file, and cannot stack on top of each other — and it
+    inherits the deterministic-without-a-key behavior and never blocks).
 
 It runs synthesis **at most once per calendar day**: the first tick at/after the
 target time fires it and records the date; a late launch (logging in after the
@@ -23,8 +25,6 @@ the spawned ``synthesize`` process owns that boundary.
 
 from __future__ import annotations
 
-import subprocess
-import sys
 import threading
 from datetime import date, datetime
 from pathlib import Path
@@ -75,11 +75,24 @@ class NightlyTimer:
         self._thread: threading.Thread | None = None
 
     def _default_run(self) -> None:
-        try:                               # detached; never blocks the timer thread
-            subprocess.Popen([sys.executable, "-m", "throughlog.cli", "synthesize"],
-                             cwd=str(self._base) if self._base else None)
+        """Launch the run through :mod:`throughlog.synthrun` (detached; never blocks
+        the timer thread).
+
+        The spawn used to live here, and it was the least observable of the three:
+        a nightly run fires with nobody watching, under ``pythonw`` where stdout is
+        ``None``, from inside a ``except Exception: pass``. Whether last night
+        synthesized, failed, or never started at all was unanswerable the next
+        morning. ``synthrun`` bounds the window, logs both ends, and refuses to
+        stack a second run on one already in flight."""
+        from throughlog import config as cfgmod, synthrun
+
+        base = self._base or cfgmod.BASE_DIR
+        try:
+            data = cfgmod.data_dir()
         except Exception:
-            pass
+            data = Path(base) / "data"
+        _started, msg = synthrun.spawn(base, data)
+        synthrun.append_log(data, f"nightly: {msg}")
 
     def check(self) -> bool:
         """One tick. Runs synthesis if due (recording the date so it fires once a

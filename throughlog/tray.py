@@ -28,8 +28,6 @@ no GUI deps. No LLM is touched here; *Synthesize now* shells out to ``synthesize
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
 import threading
 from typing import Any
 
@@ -70,13 +68,21 @@ def _icon_image(color: tuple[int, int, int, int]):
     return img
 
 
-def _run_synthesis_async() -> None:
-    """Synthesize today's captured events in a subprocess (never blocks the UI)."""
-    try:
-        subprocess.run([sys.executable, "-m", "throughlog.cli", "synthesize"],
-                       cwd=str(cfgmod.BASE_DIR))
-    except Exception:
-        pass
+def _run_synthesis_async(data_dir: Any) -> None:
+    """Synthesize the recent window in a subprocess (never blocks the UI).
+
+    Routed through :mod:`throughlog.synthrun` rather than spawned here, so a tray
+    press is bounded, single-flight and *logged* like every other trigger. This
+    used to be a bare ``tl synthesize`` under ``pythonw``: unbounded (it globbed
+    the whole corpus), and silent in both directions — no output could reach a
+    console that does not exist, and the spawn itself was wrapped in a bare
+    ``except: pass``. Pressing the button and not pressing it looked the same."""
+    from throughlog import synthrun
+
+    started, msg = synthrun.spawn(cfgmod.BASE_DIR, data_dir)
+    synthrun.append_log(data_dir, f"tray: {msg}")
+    if not started:
+        print(f"[tl] {msg}")
 
 
 def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
@@ -102,6 +108,21 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
             hb_stop.wait(heartbeat_sec)
 
     threading.Thread(target=_heartbeat, name="tl-tray-heartbeat", daemon=True).start()
+
+    # In-app nightly synthesis, exactly as ``cmd_up`` runs it. The tray is what
+    # autostart actually launches, so without this the whole no-admin scheduling
+    # story — ``schedule.synthesize_at`` — was dead config on the one process that
+    # is running at 22:30. Nothing fires it but this timer and a manual press.
+    from throughlog import appconfig, nightly as nightlymod
+
+    try:
+        cfg = cfgmod.load_config()
+    except Exception:
+        cfg = {}
+    nightly = nightlymod.NightlyTimer(appconfig.nightly_time(cfg), base_dir=cfgmod.BASE_DIR)
+    nightly.start()
+    if nightly.target:
+        print(f"[tl] nightly synthesis at {nightly.target} (while the tray is open).")
 
     # In-process dashboard, bound to *this* supervisor, so the tray is a complete
     # front-end: Pause/Resume/Synthesize work from the browser (``has_capture`` is
@@ -166,7 +187,8 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
         print(f"[tl] hotkeys unavailable ({exc}); menu items still work by click.")
 
     def on_synthesize(_icon: Any, _item: Any) -> None:
-        threading.Thread(target=_run_synthesis_async, daemon=True).start()
+        threading.Thread(target=_run_synthesis_async, args=(rt.data_dir,),
+                         daemon=True).start()
 
     def on_open(_icon: Any, _item: Any) -> None:
         try:
@@ -183,6 +205,7 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
 
     def on_quit(_icon: Any, _item: Any) -> None:
         hb_stop.set()
+        nightly.stop()
         if httpd is not None:
             try:
                 httpd.shutdown()   # from this (non-serving) thread — unblocks serve_forever
@@ -217,6 +240,7 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
         icon.run()
     finally:
         hb_stop.set()
+        nightly.stop()
         if pause_hk:
             try:
                 import keyboard

@@ -3,7 +3,7 @@
     "provider": "openrouter",
     "base_url": "https://openrouter.ai/api/v1",
     "model": "nvidia/nemotron-3-super-120b-a12b:free",
-    "model_fallback": "qwen/qwen3-next-80b-a3b-instruct:free",
+    "model_fallback": "google/gemma-4-31b-it:free",
     "reasoning_effort": "",
     "api_key_env": "OPENROUTER_API_KEY",
     "api_key": "",
@@ -50,7 +50,8 @@
     "summary_cadence": "weekly",
     "entry_batch": "adaptive",
     "max_input_tokens": "auto",
-    "max_batch_days": 7
+    "max_batch_days": 7,
+    "run_window_days": 3
   },
   "init": {
     "llm_enrich": false
