@@ -37,6 +37,7 @@ as noisy as it is today, which is a known state and not a regression.
 
 from __future__ import annotations
 
+import os
 import re
 
 # The payload key capture stamps and the renderer reads. Deliberately a plain
@@ -148,6 +149,60 @@ def is_noise_event(payload: dict | None) -> bool:
     return is_generated_event(p) or is_transient_name(str(p.get("path") or ""))
 
 
+def mark_generated(events, *, oracle=None) -> int:
+    """Re-ask ``.gitignore`` about file events captured before capture could ask.
+
+    The static :data:`GENERATED_DIRS` fallback is exactly that — a fallback — and it
+    cannot know that *this* repo generates ``graphify-out/``. Only the repo's own
+    ``.gitignore`` knows, and only capture had it in hand. Measured on the real store
+    after the render-side rollup: 809 surviving file events under ``graphify-out/``,
+    the fourth-largest subtree reaching the prompt, every one of them ignored at
+    ``.gitignore:16`` and none of them catchable by any list this module could ship.
+
+    So the read side asks the same question with the same oracle. This is *capture's*
+    predicate applied to days that predate it — not a second, weaker copy of the rule,
+    which is the failure mode the whole module exists to prevent.
+
+    **In memory, never written back.** The same posture as attribution (which
+    ``cli.run_pipeline`` recomputes on every run and never persists): a mark is a
+    derived fact about a file, so the day it stops being true — a path added to
+    ``.gitignore``, a file finally committed — every day already on disk should change
+    its mind with it. That is also why this runs in the pipeline and not on a dashboard
+    GET: it spends subprocesses (measured 10.4s / 416 calls over 14 days of the real
+    store, ~2s at the default 3-day window), and a GET has no budget for that.
+
+    ``~`` is expanded because the gate normalized it away; on a store copied from
+    another machine the expansion simply names nothing, no repo is found, and the
+    verdict is "not generated" — the module's stated failure direction.
+
+    Returns the number of events newly marked.
+    """
+    from throughlog.schema import FILE_CHANGE
+
+    ask = oracle if oracle is not None else GitIgnoreOracle()
+    marked = 0
+    for e in events:
+        if getattr(e, "type", None) != FILE_CHANGE:
+            continue
+        p = getattr(e, "payload", None)
+        if not isinstance(p, dict):
+            continue
+        path = str(p.get("path") or "")
+        # Anything the free rules already settle is skipped, so the returned count
+        # means what it says: events only `.gitignore` could have caught. It also
+        # keeps a subprocess from being spent on save scratch that existed for
+        # milliseconds, or on a `node_modules` the folder list had already named.
+        if not path or is_noise_event(p):
+            continue
+        try:
+            if ask(os.path.expanduser(path)):
+                p[PAYLOAD_KEY] = True
+                marked += 1
+        except Exception:
+            pass                     # a git hiccup costs a mark, never an event
+    return marked
+
+
 class GitIgnoreOracle:
     """``.gitignore`` as a live predicate, cheap enough to run inside capture.
 
@@ -199,7 +254,6 @@ class GitIgnoreOracle:
             repo = None
         if not repo:
             return False             # not in a repo -> the path rule was the whole answer
-        import os
         parent = os.path.dirname(p)
         if parent and parent != repo and self._ask(repo, parent):
             return True

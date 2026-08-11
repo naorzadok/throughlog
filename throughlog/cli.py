@@ -173,7 +173,14 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
                  journal_dir: str | Path, client: Any, today: str | None = None,
                  options: synthesize.SynthesisOptions | None = None
                  ) -> synthesize.SynthesisRun:
-    """Phase 1 (categorize, in place) then Phase 2 (synthesize)."""
+    """Phase 0 (mark build output) then Phase 1 (categorize) then Phase 2 (synthesize).
+
+    All three recompute derived facts from the current configuration and write none
+    of them back to the event store — which is what lets a `.gitignore` edit, an
+    adopted project or an improved rule reach the days already on disk.
+    """
+    from throughlog import generated
+    generated.mark_generated(events)
     categorize_events(events, projects, client=client)
     return synthesize.run(events, projects, journal_dir=journal_dir,
                           client=client, today=today, options=options)
