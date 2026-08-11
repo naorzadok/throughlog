@@ -46,6 +46,13 @@ def focus(anchor, *, pid, process="Code.exe", active_file=None, intent_label="",
                                  payload=payload, ts_wall=ts), pid)
 
 
+def filechange(path, *, pid="logger", action="modified", ts=TS, **extra):
+    payload = {"path": path, "action": action}
+    payload.update(extra)
+    return attributed(make_event(FILE_CHANGE, kind="fs", adapter="fs_git",
+                                 payload=payload, ts_wall=ts), pid)
+
+
 # --------------------------------------------------------------------------- #
 class FakeClient:
     """Returns a canned reply (or raises) for every chat() call; records count."""
@@ -934,6 +941,129 @@ class PeriodSummary(unittest.TestCase):
         body, err = syn.summarize_period(self.out, "2026-W01", "week", client=None)
         self.assertEqual(body, "")
         self.assertIsNone(err)
+
+
+class RolledFileRuns(unittest.TestCase):
+    """The day block the entry prompt sees, once file saves are rolled up per run.
+
+    Measured on the real store: 2,186 ``FILE_CHANGE`` events behind 163 distinct paths —
+    13.4 saves per file — were 97.9% of that day's prompt. The rollup keeps which files,
+    how many times, in which folder, over what span; ``archive.md`` and the raw store are
+    untouched, so this is one consumer getting a denser view, not data leaving the system.
+    """
+
+    ROOTS = ("~/proj/app",)
+
+    def _at(self, hhmm):
+        return f"2026-06-21T{hhmm}:00+03:00"
+
+    # -- A: noise never reaches the prompt ---------------------------------- #
+    def test_generated_output_is_not_a_line(self):
+        block = syn._raw_day_block([filechange("~/proj/app/build/x.class")], self.ROOTS)
+        self.assertEqual(block, "")
+
+    def test_save_scratch_is_not_a_line(self):
+        block = syn._raw_day_block(
+            [filechange("~/proj/app/src/client.py.tmp.19992.27f0a4208")], self.ROOTS)
+        self.assertEqual(block, "")
+
+    def test_marked_generated_payload_is_not_a_line(self):
+        # The capture-time mark, not the path rule — a file under no known build folder.
+        block = syn._raw_day_block(
+            [filechange("~/proj/app/gen/out.txt", generated=True)], self.ROOTS)
+        self.assertEqual(block, "")
+
+    def test_single_summarize_event_drops_noise_too(self):
+        p = {"path": "~/proj/app/build/x.class", "action": "modified"}
+        self.assertEqual(syn.summarize_event(
+            make_event(FILE_CHANGE, kind="fs", adapter="fs_git", ts_wall=TS, payload=p)), "")
+
+    # -- B: project-relative paths ------------------------------------------ #
+    def test_paths_render_project_relative_and_group_by_folder(self):
+        evs = [filechange("~/proj/app/throughlog/gate.py"),
+               filechange("~/proj/app/tests/gate.py")]
+        block = syn._raw_day_block(evs, self.ROOTS)
+        self.assertIn("throughlog/: gate.py", block)
+        self.assertIn("tests/: gate.py", block)
+        self.assertNotIn("proj/app", block)          # the root prefix is not repeated
+
+    def test_without_roots_paths_fall_back_to_basenames(self):
+        block = syn._raw_day_block([filechange("~/proj/app/throughlog/gate.py")])
+        self.assertIn("gate.py", block)
+        self.assertNotIn("throughlog", block)
+
+    # -- C: the rollup itself ----------------------------------------------- #
+    def test_repeated_saves_collapse_to_one_counted_entry(self):
+        evs = [filechange("~/proj/app/throughlog/a.py", ts=self._at(f"10:{m:02d}"))
+               for m in range(12)]
+        block = syn._raw_day_block(evs, self.ROOTS)
+        self.assertEqual(block.count("a.py"), 1)
+        self.assertIn("a.py x12", block)
+        self.assertIn("[10:00-10:11] 12 file changes:", block)
+
+    def test_a_non_modify_action_is_flagged_not_flattened(self):
+        evs = [filechange("~/proj/app/a.py"),
+               filechange("~/proj/app/a.py", action="deleted", ts=self._at("10:01"))]
+        block = syn._raw_day_block(evs, self.ROOTS)
+        self.assertIn("a.py x2 (deleted)", block)
+
+    def test_most_touched_file_is_named_first(self):
+        evs = ([filechange("~/proj/app/quiet.py")]
+               + [filechange("~/proj/app/busy.py", ts=self._at(f"10:{m:02d}"))
+                  for m in range(5)])
+        line = [l for l in syn._raw_day_block(evs, self.ROOTS).splitlines()
+                if l.startswith("  ./")][0]
+        self.assertLess(line.index("busy.py"), line.index("quiet.py"))
+
+    def test_a_run_breaks_on_an_intervening_event(self):
+        evs = [filechange("~/proj/app/a.py", ts=self._at("10:00")),
+               attributed(make_event(GIT_COMMIT, kind="git", adapter="fs_git",
+                                     ts_wall=self._at("10:05"),
+                                     payload={"repo": "app", "actor": "human",
+                                              "message": "feat: land it"}), "logger"),
+               filechange("~/proj/app/a.py", ts=self._at("10:10"))]
+        block = syn._raw_day_block(evs, self.ROOTS)
+        self.assertEqual(block.count("1 file change:"), 2)   # two runs, not one
+        self.assertIn("feat: land it", block)
+        self.assertLess(block.index("feat: land it"), block.rindex("1 file change:"))
+
+    def test_a_run_breaks_on_a_long_gap(self):
+        evs = [filechange("~/proj/app/a.py", ts=self._at("10:00")),
+               filechange("~/proj/app/a.py", ts=self._at("11:00"))]   # > 15 min
+        self.assertEqual(syn._raw_day_block(evs, self.ROOTS).count("1 file change:"), 2)
+
+    def test_a_short_gap_keeps_one_run(self):
+        evs = [filechange("~/proj/app/a.py", ts=self._at("10:00")),
+               filechange("~/proj/app/a.py", ts=self._at("10:10"))]   # < 15 min
+        self.assertEqual(syn._raw_day_block(evs, self.ROOTS).count("file change"), 1)
+
+    def test_an_unreadable_timestamp_does_not_split_a_run(self):
+        evs = [filechange("~/proj/app/a.py", ts="not-a-time"),
+               filechange("~/proj/app/a.py", ts="also-not-a-time")]
+        self.assertEqual(syn._raw_day_block(evs, self.ROOTS).count("file change"), 1)
+
+    # -- C5: nothing is ever dropped ---------------------------------------- #
+    def test_segments_partition_the_day_exactly(self):
+        evs = [filechange("~/proj/app/build/x.class"),          # renders to nothing
+               make_event(IDLE_START, kind="os", adapter="os_focus", ts_wall=TS,
+                          payload={"away_sec": 600}),           # renders to nothing
+               filechange("~/proj/app/a.py"),
+               focus("editing a.py", pid="logger"),
+               filechange("~/proj/app/b.py.tmp.1.ff")]          # trailing carry
+        segs = syn._day_segments(evs, self.ROOTS)
+        self.assertEqual([e for s, _ in segs for e in s], evs)
+
+    def test_chunking_still_partitions_and_respects_the_budget(self):
+        evs = []
+        for h in range(9, 18):                                  # 9 runs, hourly
+            evs += [filechange(f"~/proj/app/mod_{h}/file_{i}.py", ts=self._at(f"{h}:{i:02d}"))
+                    for i in range(6)]
+        budget = max(1, syn.est_tokens(syn._raw_day_block(evs, self.ROOTS)) // 3)
+        chunks = syn.chunk_day_by_budget(evs, budget, self.ROOTS)
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual([e for c in chunks for e in c], evs)   # C5 — nothing dropped
+        for c in chunks[:-1]:
+            self.assertLessEqual(syn.est_tokens(syn._raw_day_block(c, self.ROOTS)), budget)
 
 
 class Helpers(unittest.TestCase):

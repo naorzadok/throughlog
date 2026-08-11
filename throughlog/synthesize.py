@@ -346,7 +346,13 @@ def summarize_event(ev: NormalizedEvent) -> str:
         # prompt on them crowds out the forty files the day was actually about,
         # and the model has no way to tell that `app/build/intermediates/...` is
         # not something a person chose to open (throughlog/generated.py).
-        if generated.is_generated_event(p):
+        #
+        # ``is_noise_event``, not ``is_generated_event``: the other half of the
+        # question is the save scratch, whose *name* is the only thing that can
+        # identify it. Capture drops those on sight now, but every day captured
+        # before it did still holds them, and they reached the prompt looking
+        # exactly like work — `sim/scenarios/<hex>.json x34` in a single day.
+        if generated.is_noise_event(p):
             return ""
         return f"[{tm}] file {p.get('action', 'changed')}: {p.get('path', '')}{diff_mark}"
 
@@ -640,17 +646,21 @@ def overview_stub(project_name: str, today: str) -> str:
 def _activity_block(project: dict[str, Any], events: list[NormalizedEvent],
                     range_label: str, client: Any) -> tuple[str, int]:
     """Render events to the text block fed to the overview prompt. Under CHUNK_SIZE
-    (or with no client) returns raw compact summaries; above it, condenses each
-    chunk via one LLM call (falling back to raw summaries if a chunk call fails)."""
-    summaries = [s for s in (summarize_event(e) for e in events) if s]
+    (or with no client) returns the rolled-up day block; above it, condenses each
+    chunk via one LLM call (falling back to the raw block if a chunk call fails).
+
+    The same block the entry tier gets (``_raw_day_block``), for the same reason: the
+    overview is the tier that has to see across a whole project batch, so it is the one
+    that could least afford 2,186 lines of file save."""
+    roots = project_roots(project)
     if len(events) <= CHUNK_SIZE or client is None:
-        return "\n\n".join(summaries), 0
+        return _raw_day_block(events, roots), 0
 
     chunks = [events[i:i + CHUNK_SIZE] for i in range(0, len(events), CHUNK_SIZE)]
     narratives: list[str] = []
     calls = 0
     for idx, chunk in enumerate(chunks):
-        block = "\n\n".join(s for s in (summarize_event(e) for e in chunk) if s)
+        block = _raw_day_block(chunk, roots)
         system, user = build_chunk_summary_prompt(
             project, block, f"chunk {idx + 1}/{len(chunks)} of {range_label}")
         try:
@@ -853,11 +863,141 @@ def _entry_for_day(project: dict[str, Any], day_events: list[NormalizedEvent],
 # --------------------------------------------------------------------------- #
 # F1/F2 — whole-day budget packer + batched entry (chunk-not-condense)
 # --------------------------------------------------------------------------- #
-def _raw_day_block(events: list[NormalizedEvent]) -> str:
-    """Raw compact event summaries for a day — NO condensing. This is the chunk-not-condense
-    input: detail is preserved and, if too large for one call, split across calls at day
-    boundaries by the packer (never within a day)."""
-    return "\n\n".join(s for s in (summarize_event(e) for e in events) if s)
+#: A run of file saves ends when the next one is more than this much later. Same number as
+#: ``blocks.GAP_SEC`` and for the same reason: past a quarter hour, "still going" has stopped
+#: being a believable description of the same sitting.
+_FILE_RUN_GAP_SEC = 900.0
+
+
+def _file_run_lines(run: list[NormalizedEvent], roots: Sequence[str]) -> str:
+    """One contiguous run of file changes, as a time-stamped header plus one line per folder.
+
+    The reduction this function exists for, measured on the real store's worst day: 2,186
+    ``FILE_CHANGE`` events, 163 distinct paths — **13.4 saves per file** — rendered as 2,186
+    lines of ``[02:08] file modified: ~\\Desktop\\naor_projects\\...\\throughlog\\synthesize.py``,
+    97.9% of everything the model was given for that day. Two costs, and the second is the
+    one that matters: it is expensive, and it is *worse input*. A hundred and fifteen
+    identical lines bias the model toward "a lot of file editing" and bury the one commit
+    that says why.
+
+    What survives: which files, how many times each, in which folder, over what span, and
+    what happened to them (a delete and a rename are not a save). What is given up: the
+    individual timestamp of each save within the run. Nothing is given up *anywhere else* —
+    ``archive.md`` still lists every file and the raw store still holds every event, so this
+    is one consumer getting a denser view, not information leaving the system.
+    """
+    if not run:
+        return ""
+    folders: dict[str, dict[str, dict[str, int]]] = {}
+    for e in run:
+        p = e.payload or {}
+        name = _rel_display(p.get("path", ""), roots)
+        if not name:
+            continue
+        norm = name.replace("\\", "/")
+        folder, _, base = norm.rpartition("/")
+        acts = folders.setdefault(folder or ".", {}).setdefault(base or norm, {})
+        act = str(p.get("action", "") or "changed")
+        acts[act] = acts.get(act, 0) + 1
+    if not folders:
+        return ""
+
+    first, last = _hhmm(run[0].ts_wall), _hhmm(run[-1].ts_wall)
+    span = first if first == last else f"{first}-{last}"
+    total = sum(sum(a.values()) for f in folders.values() for a in f.values())
+    head = f"[{span}] {total} file change{'s' if total != 1 else ''}:"
+
+    lines = [head]
+    for folder in sorted(folders):
+        items = []
+        # Most-touched first: the file a run was really about should not be the
+        # twentieth name on the line.
+        for base, acts in sorted(folders[folder].items(),
+                                 key=lambda kv: (-sum(kv[1].values()), kv[0])):
+            n = sum(acts.values())
+            # "modified" is the overwhelming default and says nothing; the others
+            # are events in their own right and must not be flattened into a count.
+            flags = sorted(a for a in acts if a not in ("modified", "changed"))
+            item = base + (f" x{n}" if n > 1 else "")
+            items.append(item + (f" ({', '.join(flags)})" if flags else ""))
+        lines.append(f"  {folder}/: {', '.join(items)}")
+    return "\n".join(lines)
+
+
+def _day_segments(events: list[NormalizedEvent],
+                  roots: Sequence[str] = ()) -> list[tuple[list[NormalizedEvent], str]]:
+    """The day as ``(events, rendered_text)`` segments, in time order.
+
+    A segment is either one non-file event rendered verbatim, or one run of file changes
+    rolled up by :func:`_file_run_lines`. Runs break on an intervening event of any other
+    type and on a ``_FILE_RUN_GAP_SEC`` gap, which is what keeps the day's narrative intact
+    at the only granularity that carries it: *edited these files, ran the tests, edited
+    these others* survives, and only the second-by-second save order is lost.
+
+    Segments rather than a bare string because the chunker packs by rendered size and must
+    still be able to hand back the events it packed — and because a rolled run's size is a
+    property of the group, not a sum over its members.
+
+    The segments **partition the input exactly**. An event that renders to nothing (idle, a
+    machine session, build output, save scratch) is carried into the next segment rather
+    than dropped, because :func:`chunk_day_by_budget` reassembles its chunks from this and
+    events are never lost (C5) — even the ones the prompt does not mention.
+    """
+    segs: list[tuple[list[NormalizedEvent], str]] = []
+    run: list[NormalizedEvent] = []
+    carry: list[NormalizedEvent] = []
+
+    def flush() -> None:
+        if run:
+            segs.append((carry + list(run), _file_run_lines(run, roots)))
+            carry.clear()
+            run.clear()
+
+    for e in events:
+        if e.type == FILE_CHANGE:
+            if generated.is_noise_event(e.payload or {}):
+                carry.append(e)                 # never opens or extends a run
+                continue
+            if run and _gap_sec(run[-1].ts_wall, e.ts_wall) > _FILE_RUN_GAP_SEC:
+                flush()
+            run.append(e)
+            continue
+        rendered = summarize_event(e)
+        if not rendered:
+            carry.append(e)                     # idle/machine — not a break, not a line
+            continue
+        flush()
+        segs.append((carry + [e], rendered))
+        carry.clear()
+    flush()
+    if carry:
+        segs.append((list(carry), ""))
+    return segs
+
+
+def _gap_sec(a: str, b: str) -> float:
+    """Seconds between two wall timestamps; unparseable means "no gap".
+
+    Refusing to guess is the same call ``blocks.py`` and ``forget.py`` make about a
+    timestamp they cannot read — but here the safe answer is 0, because splitting a run
+    on an unknown gap would scatter a day into fragments on the strength of nothing.
+    """
+    try:
+        return abs((datetime.fromisoformat(str(b)) - datetime.fromisoformat(str(a)))
+                   .total_seconds())
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _raw_day_block(events: list[NormalizedEvent], roots: Sequence[str] = ()) -> str:
+    """A day's events as the text fed to the entry prompt.
+
+    Every event that narrates anything is here — commits, commands, focus sessions,
+    narration and agent reports verbatim, file saves rolled up per run and folder (see
+    :func:`_file_run_lines`). ``roots`` renders paths project-relative, the same option
+    ``build_archive_section`` already takes; omitted, paths fall back to bare basenames.
+    """
+    return "\n\n".join(text for _, text in _day_segments(events, roots) if text)
 
 
 def _span_days(first_key: str, last_key: str) -> int:
@@ -871,7 +1011,8 @@ def _span_days(first_key: str, last_key: str) -> int:
 
 
 def pack_days_by_budget(dates: list[str], by_date: dict[str, list[NormalizedEvent]],
-                        options: SynthesisOptions) -> list[list[str]]:
+                        options: SynthesisOptions,
+                        roots: Sequence[str] = ()) -> list[list[str]]:
     """Group WHOLE days (date keys, ascending) into batched-call "units". A day is atomic —
     the packer only ever cuts BETWEEN days, never within one:
 
@@ -889,7 +1030,7 @@ def pack_days_by_budget(dates: list[str], by_date: dict[str, list[NormalizedEven
 
     budget = options.max_input_tokens
     span_cap = max(1, options.max_batch_days)
-    tok = {d: est_tokens(_raw_day_block(by_date[d])) for d in dates}
+    tok = {d: est_tokens(_raw_day_block(by_date[d], roots)) for d in dates}
 
     units: list[list[str]] = []
     unit: list[str] = []
@@ -956,7 +1097,8 @@ def budget_for_events(project: dict[str, Any], options: SynthesisOptions,
                                         - entry_prompt_overhead(project) - max(0, reserve)))
 
 
-def chunk_day_by_budget(events: list[NormalizedEvent], budget: int) -> list[list[NormalizedEvent]]:
+def chunk_day_by_budget(events: list[NormalizedEvent], budget: int,
+                        roots: Sequence[str] = ()) -> list[list[NormalizedEvent]]:
     """Split ONE day's events into chunks whose rendered raw block fits ``budget`` tokens.
 
     The packer treats a day as atomic and lets an over-budget day form its own oversized
@@ -972,26 +1114,27 @@ def chunk_day_by_budget(events: list[NormalizedEvent], budget: int) -> list[list
     """
     if budget <= 0 or not events:
         return [list(events)]
-    if est_tokens(_raw_day_block(events)) <= budget:
+    if est_tokens(_raw_day_block(events, roots)) <= budget:
         return [list(events)]
 
-    # Count CHARACTERS and convert once, exactly as ``est_tokens(_raw_day_block(chunk))``
-    # does. Summing per-event token estimates instead under-counts (it loses both the
-    # "\n\n" joiner and every floor division), which is how a chunk lands one token over
-    # the budget it was built to respect.
+    # Pack SEGMENTS, not events. A rolled run's rendered size is a property of the group
+    # (163 paths behind 2,186 saves), so a per-event sum would over-count it several-fold
+    # and split days that comfortably fit. Count CHARACTERS and convert once, exactly as
+    # ``est_tokens`` does — summing per-segment token estimates instead under-counts (it
+    # loses both the "\n\n" joiner and every floor division), which is how a chunk lands
+    # one token over the budget it was built to respect.
     chunks: list[list[NormalizedEvent]] = []
     cur: list[NormalizedEvent] = []
     cur_chars = 0
-    for e in events:
-        rendered = summarize_event(e) or ""
+    for seg_events, rendered in _day_segments(events, roots):
         add = len(rendered) + (2 if cur_chars and rendered else 0)   # the "\n\n" joiner
-        # An event bigger than the whole budget still has to go somewhere: give it its own
+        # A segment bigger than the whole budget still has to go somewhere: give it its own
         # chunk rather than dropping it (C5 — events are never lost).
         if cur and rendered and max(1, (cur_chars + add) // 4) > budget:   # == est_tokens
             chunks.append(cur)
             cur, cur_chars = [], 0
             add = len(rendered)
-        cur.append(e)
+        cur.extend(seg_events)
         cur_chars += add
     if cur:
         chunks.append(cur)
@@ -1080,17 +1223,18 @@ def _entry_for_unit(project: dict[str, Any], unit: list[str],
     On LLMError/empty (or a day the model drops) that day falls back to its deterministic
     archive section — never lost (C5)."""
     labels = {d: _date_label(d) for d in unit}
+    roots = project_roots(project)
 
     if len(unit) == 1:                                     # single day — raw, no condense
         d = unit[0]
         # One call per chunk. A day that fits the budget yields exactly one chunk, so this
         # is the same single call it always was; only an over-budget day splits further.
-        chunks = chunk_day_by_budget(by_date[d], options.max_input_tokens)
+        chunks = chunk_day_by_budget(by_date[d], options.max_input_tokens, roots)
         parts: list[str] = []
         calls = 0
         errs: list[str] = []
         for i, chunk in enumerate(chunks):
-            block = _raw_day_block(chunk)
+            block = _raw_day_block(chunk, roots)
             label = labels[d] if len(chunks) == 1 else f"{labels[d]} (part {i + 1}/{len(chunks)})"
             system, user = build_entry_prompt(project, block, label, _entry_hints(project),
                                               journal_context=context)
@@ -1116,7 +1260,7 @@ def _entry_for_unit(project: dict[str, Any], unit: list[str],
                 [f"## {labels[d]}\n{entry}"], calls, errs)
 
     # Multi-day batch — one call emitting per-day sections.
-    days_block = "\n\n".join(f"## {labels[d]}\n{_raw_day_block(by_date[d])}" for d in unit)
+    days_block = "\n\n".join(f"## {labels[d]}\n{_raw_day_block(by_date[d], roots)}" for d in unit)
     date_labels = [labels[d] for d in unit]
     system, user = build_batched_entry_prompt(
         project, days_block, date_labels, _entry_hints(project), journal_context=context)
@@ -1237,7 +1381,8 @@ def synthesize_project(project: dict[str, Any], events: list[NormalizedEvent],
             # The budget has to pay for the prompt scaffolding and the context block too,
             # not just the events.
             ev_options = budget_for_events(project, options, reserve=reserve)
-            for unit in pack_days_by_budget(entry_dates, by_date, ev_options):
+            for unit in pack_days_by_budget(entry_dates, by_date, ev_options,
+                                            project_roots(project)):
                 sections, feeds, calls, errs = _entry_for_unit(
                     project, unit, by_date, client, ev_options,
                     entry_context(current_overview, carried,
