@@ -118,6 +118,12 @@ class ProjectJournal:
     entries_by_period: dict[str, str] = field(default_factory=dict)
     entry_calls: int = 0
     entry_error: str | None = None
+    # Days this run wrote a REAL entry for — the only days the watermark may record.
+    # Positive framing on purpose: a path that forgets to add a day costs one retry,
+    # whereas a "degraded days" list that forgets one silently locks the fallback in
+    # as if it were the finished article. Empty is therefore always the safe answer,
+    # which is what a keyless run (no client -> no entries at all) returns.
+    entered_days: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -1184,6 +1190,7 @@ def synthesize_project(project: dict[str, Any], events: list[NormalizedEvent],
     entry_feed: list[str] = []
     entry_calls = 0
     entry_errs: list[str] = []
+    entered: set[str] = set()
     if options.write_entries:
         entry_dates = [d for d in dates if entry_only is None or d in entry_only]
         # Continuity (tier 2 used to be written blind, one disconnected day at a time).
@@ -1224,6 +1231,8 @@ def synthesize_project(project: dict[str, Any], events: list[NormalizedEvent],
                 remember(label, feed, failed=bool(err))
                 if err:
                     entry_errs.append(err)
+                else:
+                    entered.add(d)
         else:                                              # F1/F2 — budget-packed batches
             # The budget has to pay for the prompt scaffolding and the context block too,
             # not just the events.
@@ -1239,8 +1248,15 @@ def synthesize_project(project: dict[str, Any], events: list[NormalizedEvent],
                         _period_key(d, options.entry_period), []).append(sections[d])
                 entry_feed.extend(feeds)
                 entry_errs.extend(errs)
+                if not errs:
+                    entered.update(unit)      # unit-wide, like `remember` below
                 for d, feed in zip(unit, feeds):
                     remember(_date_label(d), feed, failed=bool(errs))
+    else:
+        # Entries are switched off, so there is no per-day artifact to owe: the day is
+        # as done as this configuration will ever make it, and the watermark goes on
+        # guarding the one tier that does run (the overview) exactly as before.
+        entered = {d for d in dates if entry_only is None or d in entry_only}
 
     # Tier 3 — living overview. When entry-writing is on it ROLLS UP the (already-summarized)
     # entries and is told to stay high-level; otherwise it summarizes raw events.
@@ -1269,7 +1285,8 @@ def synthesize_project(project: dict[str, Any], events: list[NormalizedEvent],
         pid, len(events), archive_section, overview_md, daily_paragraph, llm_calls, error,
         entries_by_period={m: "".join(parts) for m, parts in entries_by_period.items()},
         entry_calls=entry_calls,
-        entry_error="; ".join(entry_errs) if entry_errs else None)
+        entry_error="; ".join(entry_errs) if entry_errs else None,
+        entered_days=entered)
 
 
 # --------------------------------------------------------------------------- #
@@ -1674,7 +1691,12 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         # first sighting: no overview yet means synthesize, whatever the watermark says.
         nothing_new = use_state and not entry_only and overview_path.exists()
         not_due = scheduled and not is_due(project, today_date) and overview_path.exists()
-        unchanged = skip and prior.get("fingerprint") == fp and overview_path.exists()
+        # `skip_unchanged` may not swallow a day that is still owed an entry. The batch
+        # fingerprint answers "did anything arrive?", and after a run that degraded (no
+        # key, or the provider's daily cap) the answer is no while the prose is still
+        # missing — so the cheapest run and the one that never recovers were the same run.
+        unchanged = (skip and prior.get("fingerprint") == fp
+                     and overview_path.exists() and not entry_only)
         if nothing_new or not_due or unchanged:
             result.days_skipped += len(day_fps)
             daily = prior.get("daily", "")
@@ -1717,10 +1739,18 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
             # Advance the watermark for the days this run actually entried, keeping
             # every day it has ever recorded — the batch is a window, so a day outside
             # it is not "not done", it is simply not in front of us.
+            #
+            # "Actually entried" is `pd.entered_days`, NOT the days we set out to write.
+            # A day whose entry call failed still lands in the journal — it degrades to
+            # its deterministic archive section (C5) — and recording that as done would
+            # make the degrade permanent: the fallback satisfies the watermark forever
+            # and the day can never be written properly without `--redo`. Which is
+            # exactly what a keyless sweep, or a night against a spent free-tier quota,
+            # would have quietly done to a month of history.
             entered = dict(prior.get("entered_days") or {})
             for legacy_day in (prior.get("synth_days") or []):
                 entered.setdefault(legacy_day, "")   # migrate: done, hash unknown
-            for day in entry_only:
+            for day in entry_only & pd.entered_days:
                 entered[day] = day_fps[day]
             new_state[pid] = {"fingerprint": fp, "daily": pd.daily_paragraph,
                               "entered_days": entered}

@@ -415,6 +415,71 @@ class ReplyHygieneAndRetry(unittest.TestCase):
         self.assertEqual(strip_reasoning("<think>cut off mid-thou"), "cut off mid-thou")
         self.assertEqual(strip_reasoning("plain"), "plain")
 
+    def test_a_finished_reasoning_only_reply_is_still_the_answer(self):
+        """The gpt-oss shape: nothing in `content`, the whole answer in `reasoning`, and the
+        model stopped because it was done. That tolerance is why this fallback exists."""
+        from throughlog.llm.client import _extract_content
+        self.assertEqual(
+            _extract_content({"choices": [{"finish_reason": "stop",
+                                           "message": {"content": "",
+                                                       "reasoning": "Shipped auth."}}]}),
+            "Shipped auth.")
+
+    def test_a_truncated_reasoning_only_reply_is_not_treated_as_the_answer(self):
+        """A reasoning model on a long prompt with a small max_tokens burns the budget
+        thinking and never starts the answer. Handing that back put "We need to write a
+        detailed entry for 2026-08-09" into five days of entries/ — worse than the
+        deterministic archive, which is at least honest about being raw."""
+        from throughlog.llm.client import _extract_content, _Retryable
+        with self.assertRaises(_Retryable):
+            _extract_content({"choices": [{
+                "finish_reason": "length",
+                "message": {"content": "",
+                            "reasoning": "We need to write a detailed entry for 2026-08-09"
+                                         " based on the activity log provided. Let's st"}}]})
+
+    def test_truncation_is_read_from_either_finish_reason_field(self):
+        """OpenRouter normalizes `finish_reason` but also passes the upstream provider's
+        verdict through as `native_finish_reason`; either one saying so is enough."""
+        from throughlog.llm.client import _was_truncated
+        self.assertTrue(_was_truncated({"finish_reason": "length"}))
+        self.assertTrue(_was_truncated({"native_finish_reason": "MAX_TOKENS"}))
+        self.assertFalse(_was_truncated({"finish_reason": "stop"}))
+        self.assertFalse(_was_truncated({}))             # absent -> assume it finished
+        self.assertFalse(_was_truncated(None))
+
+    def test_truncation_never_discards_real_content(self):
+        """The guard is about the *reasoning* fallback only. A truncated reply that did
+        write prose is a short entry, not a failed one — dropping it would delete work the
+        model actually did, and the caller has no way to get it back."""
+        from throughlog.llm.client import _extract_content
+        self.assertEqual(
+            _extract_content({"choices": [{"finish_reason": "length",
+                                           "message": {"content": "Refactored the gate and",
+                                                       "reasoning": "thinking..."}}]}),
+            "Refactored the gate and")
+
+    def test_a_truncated_reply_fails_over_to_the_next_model(self):
+        """End to end: the retry path treats it exactly like an empty completion, so the
+        fallback model gets its turn and only then does the caller's C5 path degrade."""
+        seen: list[str] = []
+
+        def opener(req, timeout=None):
+            model = json.loads(req.data.decode())["model"]
+            seen.append(model)
+            if model == "primary":
+                return _Resp(json.dumps({"choices": [{
+                    "finish_reason": "length",
+                    "message": {"content": "", "reasoning": "We need to write"}}]}).encode())
+            return _Resp(json.dumps(
+                {"choices": [{"message": {"content": "Shipped auth."}}]}).encode())
+
+        c = LLMClient(LLMConfig.from_config(_cfg(model="primary", model_fallback="backup",
+                                                 api_key="k", max_retries=2)),
+                      opener=opener, sleep=lambda _: None)
+        self.assertEqual(c.chat("s", "u"), "Shipped auth.")
+        self.assertEqual(seen[-1], "backup")
+
     def test_local_gets_a_far_longer_timeout_than_cloud(self):
         """A cloud model silent for 10 minutes is dead; a CPU-bound local model is just slow.
         Measured on this machine, one 2.3k-token entry prompt + 1.5k reply needs ~13 minutes

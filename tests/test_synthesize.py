@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -437,6 +438,91 @@ class SkipUnchanged(unittest.TestCase):
                 client=FakeClient(_overview_reply()), today="2026-06-21",
                 options=SynthesisOptions(skip_unchanged=True))
         self.assertTrue((self.out / syn.SYNTH_STATE_FILE).exists())
+
+
+# --------------------------------------------------------------------------- #
+class WatermarkRecordsOnlyRealEntries(unittest.TestCase):
+    """A day is recorded as entried only when an entry was really written for it.
+
+    The watermark's whole value is that it is never revisited, which is exactly why
+    it must not accept a degrade. An entry that falls back to its archive section
+    (no key, or the provider's daily cap spent) still lands in the journal — and the
+    old code recorded that as done, so the fallback became permanent and the day
+    could only be rescued with `--redo` over the whole window. Every test here is the
+    same shape: degrade, then come back with a working model and check the day is
+    still owed."""
+
+    def setUp(self):
+        self.out = Path(tempfile.mkdtemp(prefix="tl_watermark_test_"))
+        self.opts = SynthesisOptions(write_entries=True)
+        self.events = [focus("logger editor", pid="logger",
+                             active_file="throughlog/synthesize.py")]
+
+    def tearDown(self):
+        shutil.rmtree(self.out, ignore_errors=True)
+
+    def _entries(self):
+        p = self.out / "project_logger" / "entries" / "2026-06.md"
+        return p.read_text(encoding="utf-8") if p.exists() else ""
+
+    def _entered_days(self):
+        state = json.loads((self.out / syn.SYNTH_STATE_FILE).read_text(encoding="utf-8"))
+        return (state.get("logger") or {}).get("entered_days") or {}
+
+    def _run(self, client, **kw):
+        return syn.run(self.events, PROJECTS, journal_dir=self.out, client=client,
+                       today="2026-06-21", options=replace(self.opts, **kw))
+
+    def test_a_keyless_run_never_claims_the_day_was_entried(self):
+        # The one that actually bit: a `--no-llm` sweep to rebuild the archives marked a
+        # month of days done, so the prose could never arrive once a key was available.
+        self._run(None)
+        self.assertEqual(self._entered_days(), {})
+        fake = TieredFake("Worked on the packer; the budget maths was the problem.")
+        self._run(fake)
+        self.assertGreater(fake.entry_calls, 0)
+        self.assertIn("budget maths", self._entries())
+
+    def test_a_degraded_entry_is_retried_rather_than_locked_in(self):
+        down = TieredFake("unused", fail_entry=True)
+        self._run(down)
+        self.assertGreater(down.entry_calls, 0)         # it tried
+        self.assertEqual(self._entered_days(), {})      # and does not claim success
+        back = TieredFake("Real prose about the day.")
+        self._run(back)
+        self.assertGreater(back.entry_calls, 0)
+        self.assertIn("Real prose about the day.", self._entries())
+
+    def test_skip_unchanged_cannot_swallow_a_day_still_owed_an_entry(self):
+        # The batch fingerprint says "nothing arrived", which is true and beside the
+        # point: the cheapest run and the one that never recovers were the same run.
+        self._run(TieredFake("unused", fail_entry=True), skip_unchanged=True)
+        back = TieredFake("Recovered prose.")
+        self._run(back, skip_unchanged=True)
+        self.assertGreater(back.entry_calls, 0)
+        self.assertIn("Recovered prose.", self._entries())
+
+    def test_a_day_written_properly_is_still_never_written_twice(self):
+        # The other half of the contract — the retry must not become a re-run.
+        first = TieredFake("The day, written once.")
+        self._run(first)
+        self.assertEqual(list(self._entered_days()), ["20260621"])
+        second = TieredFake("SHOULD NOT APPEAR")
+        self._run(second)
+        self.assertEqual(second.entry_calls, 0)
+        self.assertNotIn("SHOULD NOT APPEAR", self._entries())
+
+    def test_entries_off_still_watermarks_the_day(self):
+        # Nothing is owed per-day when there are no entries, so the watermark goes on
+        # guarding the tier that does run. Without this the overview is re-billed nightly.
+        first = FakeClient(_overview_reply())
+        syn.run(self.events, PROJECTS, journal_dir=self.out, client=first,
+                today="2026-06-21", options=SynthesisOptions(write_entries=False))
+        self.assertEqual(list(self._entered_days()), ["20260621"])
+        second = FakeClient(_overview_reply())
+        syn.run(self.events, PROJECTS, journal_dir=self.out, client=second,
+                today="2026-06-21", options=SynthesisOptions(write_entries=False))
+        self.assertEqual(second.calls, 0)
 
 
 # --------------------------------------------------------------------------- #

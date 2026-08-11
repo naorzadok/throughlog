@@ -208,7 +208,13 @@ def synthesis_options_from(config: dict[str, Any] | None = None):
         entry_max_tokens=int(syn.get("entry_max_tokens", 1500)),
         entry_period=period if period in ("month", "week") else "month",
         summary_cadence=cadence if cadence in ("off", "weekly", "monthly") else "off",
-        skip_unchanged=bool(syn.get("skip_unchanged", False)),
+        # Also a PRODUCT default of ON (library default stays OFF, as above): a project
+        # whose whole batch is byte-identical has nothing new to say, and re-billing its
+        # overview every night is the difference between a nightly run that fits inside a
+        # free tier's daily request cap and one that spends it on repetition. Safe to turn
+        # on only because it no longer outranks a day still owed an entry — see the
+        # `unchanged` short-circuit in synthesize.run.
+        skip_unchanged=bool(syn.get("skip_unchanged", True)),
         entry_batch=batch if batch in ("day", "week", "adaptive") else "day",
         max_input_tokens=_resolve_input_budget(syn.get("max_input_tokens", 0), config),
         max_batch_days=max(1, int(syn.get("max_batch_days", 7) or 7)),

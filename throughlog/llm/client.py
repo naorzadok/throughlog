@@ -269,13 +269,25 @@ def _extract_content(data: dict[str, Any]) -> str:
     Tolerates: a top-level provider `error`; `content` as a list of parts; and
     the reasoning/content split some models (e.g. gpt-oss) emit, where `content`
     is empty but the answer is in a `reasoning` field.
+
+    That last tolerance is only correct when the model *finished*. A reasoning model
+    handed a long prompt and a small `max_tokens` spends the whole budget thinking and
+    is cut off before it writes a word of the answer — and then `reasoning` is not the
+    answer, it is an unfinished thought about how to produce one. Returning it anyway
+    is how five days of `entries/` came to open with "We need to write a detailed entry
+    for 2026-08-09" and end mid-word, which is strictly worse than the deterministic
+    archive: the archive is at least honest about being raw. `finish_reason == "length"`
+    is the provider-agnostic way to tell the two apart, so a truncated reasoning-only
+    reply is treated exactly like an empty one — retried, then failed over, then
+    degraded by the caller's C5 path.
     """
     if isinstance(data, dict) and data.get("error"):
         err = data["error"]
         msg = err.get("message") if isinstance(err, dict) else str(err)
         raise LLMError(f"provider error: {msg}")
     try:
-        msg = data["choices"][0]["message"]
+        choice = data["choices"][0]
+        msg = choice["message"]
     except (KeyError, IndexError, TypeError) as exc:
         raise _Retryable(f"no choices in response: {str(data)[:200]}") from exc
 
@@ -283,10 +295,21 @@ def _extract_content(data: dict[str, Any]) -> str:
     if isinstance(content, list):                      # parts -> concatenate text
         content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
     if not content and isinstance(msg, dict):          # gpt-oss reasoning fallback
+        if _was_truncated(choice):
+            raise _Retryable("reply truncated before the answer began "
+                             "(reasoning-only, finish_reason=length)")
         content = msg.get("reasoning") or ""
     if not content or not str(content).strip():
         raise _Retryable("empty completion")
     return strip_reasoning(str(content))
+
+
+def _was_truncated(choice: Any) -> bool:
+    """True when the provider says it stopped on the token cap rather than at the end."""
+    if not isinstance(choice, dict):
+        return False
+    reason = choice.get("finish_reason") or choice.get("native_finish_reason") or ""
+    return str(reason).strip().lower() in ("length", "max_tokens")
 
 
 # --------------------------------------------------------------------------- #
