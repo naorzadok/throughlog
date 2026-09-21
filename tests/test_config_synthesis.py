@@ -6,6 +6,7 @@ per-day, condense-on-overflow behavior (entry_batch=day, max_input_tokens=0).
 """
 import os
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -35,11 +36,14 @@ class OptionsFrom(unittest.TestCase):
         self.assertEqual(o.max_batch_days, 7)
 
     def test_auto_resolves_from_model(self):
-        cfg = {"llm": {"model": "x:free"},
-               "synthesis": {"entry_batch": "adaptive", "max_input_tokens": "auto"}}
-        self.assertEqual(synthesis_options_from(cfg).max_input_tokens, 6000)
-        cfg["llm"]["model"] = "anthropic/claude-sonnet-5"
-        self.assertEqual(synthesis_options_from(cfg).max_input_tokens, 200000)
+        # An empty data dir: with no provider catalog cached, "auto" falls to the tier guess.
+        # Left at the repo's own `data/`, a live run's model_catalog.json would change this.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {"llm": {"model": "x:free"}, "paths": {"data_dir": tmp},
+                   "synthesis": {"entry_batch": "adaptive", "max_input_tokens": "auto"}}
+            self.assertEqual(synthesis_options_from(cfg).max_input_tokens, 6000)
+            cfg["llm"]["model"] = "anthropic/claude-sonnet-5"
+            self.assertEqual(synthesis_options_from(cfg).max_input_tokens, 200000)
 
     def test_explicit_int_and_numeric_string(self):
         self.assertEqual(
