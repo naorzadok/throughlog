@@ -608,7 +608,8 @@ def _git_diff_worktree(repo: str, rel: str, max_bytes: int, timeout: float = 5.0
     try:
         proc = subprocess.Popen(
             ["git", "-C", repo, "--no-pager", "diff", "--no-color", "--", rel],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # no console flash under pythonw
     except Exception:
         return None
     try:

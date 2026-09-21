@@ -189,7 +189,10 @@ def run_git(argv: list[str], *, max_bytes: int = 8_000_000,
             timeout: float = 30.0) -> str:
     """Bounded, shell-free ``git`` read. See the module docstring for the contract."""
     try:
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        # pythonw (the tray) has no console, so a console child like git.exe would
+        # otherwise get its own visible window. CREATE_NO_WINDOW is 0 off Windows.
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:
         return ""
     try:

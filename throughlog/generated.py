@@ -278,7 +278,8 @@ def _default_check(repo: str, path: str) -> bool:
     try:
         r = subprocess.run(["git", "-C", repo, "check-ignore", "-q", "--", path],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=5.0)
+                           timeout=5.0,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # no console flash under pythonw
     except Exception:
         return False
     return r.returncode == 0
