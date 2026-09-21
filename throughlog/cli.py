@@ -95,7 +95,36 @@ def build_client(cfg: dict[str, Any], *, enable: bool):
               "(set llm.api_key in config.json or $OPENROUTER_API_KEY, or use a local "
               "model — see `tl local`).")
         return None
+    else:
+        _warn_cloud_window(cfg)
     return LLMClient(llm_cfg)
+
+
+def _warn_cloud_window(cfg: dict[str, Any]) -> None:
+    """Name the cloud model's window and where the number came from.
+
+    The same argument ``_warn_local_preflight`` makes about an *assumed* 2048: a budget
+    guessed from the model id is invisible, and the only symptom is thin entries. This is
+    also the one deliberate point where the provider catalog is refreshed — before options
+    are resolved, so this run gets the benefit — because budget resolution itself must never
+    open a socket. A failed fetch prints nothing and changes nothing.
+    """
+    raw = (cfg.get("synthesis", {}) or {}).get("max_input_tokens", "auto")
+    if not (isinstance(raw, str) and raw.strip().lower() == "auto"):
+        return                                  # an explicit number is not derived from this
+    from throughlog.config import ensure_model_catalog
+    try:
+        budget, source = ensure_model_catalog(cfg)
+    except Exception:
+        return
+    model = ((cfg.get("llm", {}) or {}).get("model") or "?")
+    if source == "tier":
+        print(f"[tl] {model}: could not read the provider's context window — budgeting "
+              f"{budget} tokens per call from the model id alone. Set llm.context_window "
+              f"if that is wrong (a too-small budget splits days that would have fit).")
+    else:
+        print(f"[tl] {model}: budgeting {budget} input tokens per call "
+              f"(half the window, from {source}).")
 
 
 def _warn_local_preflight(llm_cfg: Any, cfg: dict[str, Any] | None = None) -> None:

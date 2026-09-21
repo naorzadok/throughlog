@@ -79,13 +79,16 @@ def data_dir(config: dict[str, Any] | None = None) -> Path:
 
 
 def budget_for_model(model: str) -> int:
-    """Resolve the ``"auto"`` per-call input budget from the configured model's tier.
-    Chunking is a fidelity tax paid only to protect a WEAK model — a strong long-context
-    model should be fed raw detail — so the budget scales with model capability:
+    """The ``"auto"`` input budget guessed from the model *id string* — the last resort.
 
-    * free tier (``:free``, the default Nemotron/Qwen) -> 6000 (conservative);
-    * a known frontier long-context family -> ~200000 (effectively "never chunk");
-    * anything else (a capable paid/local model) -> 16000.
+    Chunking is a fidelity tax paid only to protect a WEAK model, so the budget scales with
+    what the id suggests: ``:free`` -> 6000 (conservative), a known frontier long-context
+    family -> ~200000 (effectively "never chunk"), anything else -> 16000.
+
+    Every one of those is a guess about a *capability* made from a *name*, and the shipped
+    default proves how badly that can go: ``nvidia/nemotron-3-super-120b-a12b:free`` is a
+    262,144-token model filed under 6,000 because its id ends in a billing suffix. So this
+    is now the fallback and :func:`cloud_input_budget` asks the provider first.
     """
     m = (model or "").lower()
     if ":free" in m:
@@ -95,6 +98,63 @@ def budget_for_model(model: str) -> int:
     if any(k in m for k in frontier):
         return 200000
     return 16000
+
+
+def ensure_model_catalog(config: dict[str, Any], *, opener: Any = None) -> tuple[int, str]:
+    """Refresh the cached provider catalog if it is stale, and report what this model got.
+
+    Split out from :func:`cloud_input_budget_detail` because budget resolution is a hot,
+    synchronous path called from everywhere including tests, and a path that *might* open a
+    socket is not one. Only a command that has already decided to talk to a provider calls
+    this — once, up front, before options are resolved so the same run gets the benefit.
+    """
+    return cloud_input_budget_detail(config, allow_fetch=True, opener=opener)
+
+
+def cloud_input_budget_detail(config: dict[str, Any], *, allow_fetch: bool = False,
+                              opener: Any = None) -> tuple[int, str]:
+    """``(budget, source)`` for a cloud model, preferring what the provider actually says.
+
+    Three rungs, each strictly better informed than the one below it:
+
+    1. ``llm.context_window`` — an explicit number the user set, honoured verbatim;
+    2. the provider's own ``/models`` catalog (``llm/catalog.py``, cached for a week),
+       times :data:`LOCAL_BUDGET_FRACTION`;
+    3. :func:`budget_for_model`, the id-string guess, unchanged and byte-identical.
+
+    ``allow_fetch`` defaults **off** here: this is reached from ``"auto"`` budget resolution,
+    which happens on every run and in every test, and it must never open a socket. The
+    refresh is :func:`ensure_model_catalog`, called deliberately by the commands that were
+    going to talk to a provider anyway.
+
+    The same fraction as the local path, for the same reason: ``est_tokens`` is calibrated
+    on prose and under-counts our path-heavy event lines by a measured 1.43x, so half a
+    window is what actually lands inside it once the reply and the chat template are paid
+    for. On a 262k window that costs nothing anyone will notice; on a small one it is the
+    difference between an entry and an HTTP 400.
+    """
+    llm = (config.get("llm", {}) or {})
+    override = 0
+    try:
+        override = int(llm.get("context_window", 0) or 0)
+    except (TypeError, ValueError):
+        override = 0
+    if override > 0:
+        return max(512, int(override * LOCAL_BUDGET_FRACTION)), "config"
+
+    from throughlog.llm import catalog
+    from throughlog.llm.client import _derive_mode
+    mode = _derive_mode(llm.get("mode"), str(llm.get("provider", "") or ""))
+    window, source = catalog.context_window(
+        str(llm.get("model", "") or ""), str(llm.get("endpoint", "") or ""),
+        data_dir=data_dir(config), mode=mode, opener=opener, allow_fetch=allow_fetch)
+    if window > 0:
+        return max(512, int(window * LOCAL_BUDGET_FRACTION)), source
+    return budget_for_model(llm.get("model", "")), "tier"
+
+
+def cloud_input_budget(config: dict[str, Any]) -> int:
+    return cloud_input_budget_detail(config)[0]
 
 
 #: Fraction of a local window the ``"auto"`` budget hands to the prompt. Deliberately *half*,
@@ -168,7 +228,7 @@ def _resolve_input_budget(raw: Any, config: dict[str, Any]) -> int:
             from throughlog.llm.client import _derive_mode
             if _derive_mode(llm.get("mode"), str(llm.get("provider", "") or "")) != "cloud":
                 return local_input_budget(config)
-            return budget_for_model(llm.get("model", ""))
+            return cloud_input_budget(config)
         try:
             explicit = int(raw.strip())
         except ValueError:
