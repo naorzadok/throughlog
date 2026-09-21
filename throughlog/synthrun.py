@@ -38,6 +38,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
 
+from throughlog.proc import NO_WINDOW
+
 #: Written under ``data/``, alongside ``daemon_status.json`` and for the same
 #: reason: the dashboard and the next spawn both need to know what happened, and
 #: neither of them shares memory with the process that did it.
@@ -310,7 +312,7 @@ def spawn(base_dir: str | Path, data_dir: str | Path, *,
         proc = subprocess.Popen(
             argv, cwd=str(base_dir),
             stdout=fh or subprocess.DEVNULL, stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL)
+            stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
     except Exception as exc:                     # noqa: BLE001 — recorded, not hidden
         if fh is not None:
             fh.close()

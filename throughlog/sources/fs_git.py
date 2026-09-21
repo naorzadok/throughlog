@@ -476,13 +476,14 @@ def _save_tracker_state(path, state: dict) -> None:
 def poll_commits_once(emitter, repos, tracker: CommitTracker, *, policy=None,
                       actor_config: ActorConfig | None = None,
                       runner=None, now: str | None = None,
-                      max_commits: int = 200) -> int:
+                      max_commits: int = 200, fingerprints: dict | None = None) -> int:
     """One sweep over `repos`. Returns how many commit events were emitted.
 
     Separate from the loop so the whole behaviour is testable with a fake runner and
     no threads. One unreadable repo never aborts the others — the same discipline as
     ``adopt.backfill_commits``, for the same reason."""
-    from throughlog.gitlog import read_commits, read_commit_detail, since_arg
+    from throughlog.gitlog import (read_commits, read_commit_detail, repo_fingerprint,
+                                   since_arg)
     from throughlog.schema import now_iso
 
     ts = now or now_iso()
@@ -494,6 +495,11 @@ def poll_commits_once(emitter, repos, tracker: CommitTracker, *, policy=None,
         if not tracker.knows(repo):
             tracker.bootstrap(repo, ts)        # first sight: start at now, import nothing
             continue
+        # Nothing moved in .git since the last sweep -> no commit can be new, so
+        # skip the ``git log`` spawn. An unreadable fingerprint (None) never skips.
+        fp = repo_fingerprint(repo) if fingerprints is not None else None
+        if fp is not None and fingerprints.get(repo) == fp:
+            continue
         window = since_arg(tracker.last_seen(repo), ts,
                            overlap_sec=COMMIT_POLL_OVERLAP_SEC,
                            cap_days=COMMIT_BACKLOG_CAP_DAYS)
@@ -502,6 +508,8 @@ def poll_commits_once(emitter, repos, tracker: CommitTracker, *, policy=None,
                                    runner=runner)
         except Exception:
             continue
+        if fingerprints is not None and fp is not None:
+            fingerprints[repo] = fp
         for c in tracker.new_commits(repo, commits, ts):
             detail = {}
             for what, wanted in (("body", want_body), ("diffstat", want_stat),
@@ -539,11 +547,13 @@ def watch_commits_live(emitter, roots, *, stop=None, poll_sec: float = 30.0,
     if not repos:
         return
     tracker = CommitTracker(_load_tracker_state(state_path) if state_path else None)
+    fingerprints: dict = {}
     try:
         while not stop.is_set():
             try:
                 poll_commits_once(emitter, repos, tracker, policy=policy,
-                                  actor_config=actor_config, runner=runner)
+                                  actor_config=actor_config, runner=runner,
+                                  fingerprints=fingerprints)
             except Exception:
                 pass
             if state_path:
@@ -605,11 +615,12 @@ def _git_diff_worktree(repo: str, rel: str, max_bytes: int, timeout: float = 5.0
     injection, flag-like paths treated as pathspec. Any failure (no git, non-repo,
     decode error) degrades to None."""
     import subprocess
+    from throughlog.proc import NO_WINDOW
     try:
         proc = subprocess.Popen(
             ["git", "-C", repo, "--no-pager", "diff", "--no-color", "--", rel],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # no console flash under pythonw
+            creationflags=NO_WINDOW)
     except Exception:
         return None
     try:

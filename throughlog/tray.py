@@ -33,6 +33,7 @@ from typing import Any
 
 from throughlog import config as cfgmod
 from throughlog.capture import build_runtime
+from throughlog.proc import NO_WINDOW
 from throughlog.sources import intent_bridge
 
 _GREEN = (46, 160, 67, 255)     # recording
@@ -83,6 +84,23 @@ def _run_synthesis_async(data_dir: Any) -> None:
     synthrun.append_log(data_dir, f"tray: {msg}")
     if not started:
         print(f"[tl] {msg}")
+
+
+def _relaunch() -> None:
+    """Start a fresh detached tray with the same arguments. Called only once the old
+    one has released its port and watches; a failure is logged, never raised."""
+    import subprocess
+    import sys
+
+    flags = NO_WINDOW | (0x00000008 | 0x00000200 if os.name == "nt" else 0)  # DETACHED|NEW_GROUP
+    try:
+        subprocess.Popen([sys.executable, "-m", "throughlog.cli", *sys.argv[1:]],
+                         cwd=str(cfgmod.BASE_DIR), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=flags)
+        print("[tl] tray restarting.")
+    except Exception as exc:                       # noqa: BLE001
+        print(f"[tl] tray restart failed: {exc}")
 
 
 def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
@@ -203,6 +221,14 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
         except Exception:
             pass
 
+    restart = threading.Event()
+
+    def on_restart(_icon: Any, _item: Any) -> None:
+        # Relaunch happens *after* teardown (below): the new tray must not race this
+        # one for the dashboard port or the capture watches.
+        restart.set()
+        on_quit(_icon, _item)
+
     def on_quit(_icon: Any, _item: Any) -> None:
         hb_stop.set()
         nightly.stop()
@@ -225,6 +251,7 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
         pystray.MenuItem("Open dashboard", on_open_dashboard, default=True),
         pystray.MenuItem("Open journal folder", on_open),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Restart", on_restart),
         pystray.MenuItem("Quit", on_quit),
     )
 
@@ -261,3 +288,5 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
         sup.write_status(alive=False)
         bus.close()
         print(f"[tl] tray stopped. {bus.stats()}")
+        if restart.is_set():
+            _relaunch()

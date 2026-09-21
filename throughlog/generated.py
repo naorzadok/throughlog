@@ -275,11 +275,12 @@ def _default_check(repo: str, path: str) -> bool:
     ``--`` keeps a flag-shaped path a pathspec; argv list means no shell.
     """
     import subprocess
+    from throughlog.proc import NO_WINDOW
     try:
         r = subprocess.run(["git", "-C", repo, "check-ignore", "-q", "--", path],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=5.0,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # no console flash under pythonw
+                           creationflags=NO_WINDOW)
     except Exception:
         return False
     return r.returncode == 0
