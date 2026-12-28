@@ -25,7 +25,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from throughlog import daystatus, synthesize
+from throughlog import catchup, daystatus, synthesize
 from throughlog.safejson import UnreadableFile
 from throughlog.schema import GIT_COMMIT, NormalizedEvent
 from throughlog.categorize import categorize_events
@@ -208,7 +208,8 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
                  journal_dir: str | Path, client: Any, today: str | None = None,
                  options: synthesize.SynthesisOptions | None = None,
                  use_commit_bodies: bool = True,
-                 day_sizes: dict[str, int] | None = None
+                 day_sizes: dict[str, int] | None = None,
+                 catch_up: bool = False
                  ) -> synthesize.SynthesisRun:
     """Phase 0 (mark build output) then Phase 1 (categorize) then Phase 2 (synthesize).
 
@@ -229,7 +230,7 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
     categorize_events(events, projects, client=client)
     return synthesize.run(events, projects, journal_dir=journal_dir,
                           client=client, today=today, options=options,
-                          day_sizes=day_sizes)
+                          day_sizes=day_sizes, catch_up=catch_up)
 
 
 def _attribution_counts(events: list[NormalizedEvent]) -> dict[str, int]:
@@ -238,6 +239,43 @@ def _attribution_counts(events: list[NormalizedEvent]) -> dict[str, int]:
         method = (ev.attribution.method if ev.attribution else None) or "unattributed"
         counts[method] = counts.get(method, 0) + 1
     return counts
+
+
+def _catch_up(cfg: dict[str, Any], ddir: Path, projects: list[dict[str, Any]],
+              done: list[Path], res: synthesize.SynthesisRun, client: Any, say: Any, *,
+              journal_dir: Path, today: str, options: Any) -> None:
+    """After the default run's window, go back for older days that still owe something.
+
+    Never fails the run it follows: that run's days are already written."""
+    from throughlog import synthrun
+    limit = synthrun.catch_up_days(cfg)
+    if not limit:
+        return
+    ran = {p.stem for p in done}
+    files = {p.stem: p for p in sorted((data_dir(cfg) / "events").glob("*.jsonl"))
+             if p.stem not in ran and len(p.stem) == 8 and p.stem.isdigit()}
+    if not files:
+        return
+
+    def run_day(path: Path, sizes: dict[str, int], day_client: Any) -> synthesize.SynthesisRun:
+        return run_pipeline(gather_events([path]), projects, journal_dir=journal_dir,
+                            client=day_client, today=today, options=options,
+                            use_commit_bodies=diff_policy_from(cfg, projects).wants_body,
+                            day_sizes=sizes, catch_up=True)
+
+    try:
+        report = catchup.run(
+            files, journal_dir=journal_dir, client=client, options=options, limit=limit,
+            model_ok=not synthrun.model_problems(res, client)[0], run_day=run_day, total=res)
+    except Exception as exc:                    # noqa: BLE001
+        import traceback
+        synthrun.append_log(ddir, traceback.format_exc())
+        say(f"[tl] going back for missed days stopped: {exc.__class__.__name__}: {exc}")
+        res.problems.append(f"missed days: {exc.__class__.__name__}: {exc}")
+        return
+    if report.days or report.waiting:
+        say(f"[tl] missed days: went back for {len(report.days)}, "
+            f"{report.waiting} still waiting")
 
 
 def cmd_synthesize(args: argparse.Namespace) -> int:
@@ -346,6 +384,10 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         jcalls = f" + {pd.entry_calls} entries" if pd.entry_calls else ""
         say(f"  {pd.project_id}: {pd.event_count} events, "
             f"{pd.llm_calls} llm call(s){jcalls}{flag}")
+    if not (args.events or args.replay or args.date or options.redo
+            or getattr(args, "all", False) or getattr(args, "days", None) is not None):
+        _catch_up(cfg, ddir, projects, sources, res, client, say, journal_dir=journal_dir,
+                  today=today, options=options)
     say(f"[tl] days: {res.days_written} written, {res.days_facts_only} saved as facts only, "
         f"{res.days_failed} failed, {res.days_skipped} already current")
     if res.summaries:

@@ -52,6 +52,7 @@
     "max_input_tokens": "auto",
     "max_batch_days": 7,
     "run_window_days": 3,
+    "catch_up_days": 3,
     "skip_unchanged": true
   },
   "init": {

@@ -49,7 +49,7 @@ ALLOWED_RETENTION = frozenset({"enabled", "raw_days", "sidecar_days"})
 ALLOWED_SYNTHESIS = frozenset({"write_entries", "entry_period", "summary_cadence",
                                "entry_max_tokens", "skip_unchanged",
                                "entry_batch", "max_input_tokens", "max_batch_days",
-                               "run_window_days"})
+                               "run_window_days", "catch_up_days"})
 # Weekdays a project may be scheduled on (plus "daily" = every run), for the per-project
 # synthesis-day picker. Enforced by update_project_synthesis so a bad value can't land.
 SYNTHESIS_DAYS = frozenset({"daily", "mon", "tue", "wed", "thu", "fri", "sat", "sun"})

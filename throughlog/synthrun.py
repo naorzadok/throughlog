@@ -61,6 +61,7 @@ STALE_AFTER_SEC = 6 * 60 * 60
 #: the *automatic* run is cheap enough to actually finish; a backfill is an
 #: explicit ``--days N`` / ``--all`` / ``--date``.
 DEFAULT_WINDOW_DAYS = 3
+DEFAULT_CATCH_UP_DAYS = 3
 
 _DAY_RE = re.compile(r"^\d{8}$")
 
@@ -82,6 +83,17 @@ def window_days(config: dict[str, Any] | None = None) -> int:
     except (TypeError, ValueError):
         return DEFAULT_WINDOW_DAYS
     return n if n >= 0 else DEFAULT_WINDOW_DAYS
+
+
+def catch_up_days(config: dict[str, Any] | None = None) -> int:
+    """Configured ``synthesis.catch_up_days``: how many older, unfinished days a default
+    run goes back for. ``0`` turns it off; junk and negatives take the default."""
+    syn = ((config or {}).get("synthesis") or {})
+    try:
+        n = int(syn.get("catch_up_days", DEFAULT_CATCH_UP_DAYS))
+    except (TypeError, ValueError):
+        return DEFAULT_CATCH_UP_DAYS
+    return n if n >= 0 else DEFAULT_CATCH_UP_DAYS
 
 
 def select_window(paths: Sequence[Path], days: int) -> list[Path]:

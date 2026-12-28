@@ -22,7 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
@@ -658,6 +658,33 @@ def _merge_dated_sections(existing: str, incoming: str) -> str:
     for label, chunk in _iter_dated_sections(incoming):
         merged[label] = chunk           # later same-label wins (replace, not append)
     return "".join(merged.values())
+
+
+_FIRST_HEADING = re.compile(r"^### +(.+?)\s*$", re.M)
+# How the deterministic archive section titles its lists (some carry ": N").
+_RAW_HEADING = re.compile(
+    r"^(Sessions|Files changed|Commits|Commands run|Machine activity|Time by activity|"
+    r"Generated files|Narration|Agent activity|Clipboard)\b(: *\d+)?", re.I)
+
+
+def is_raw_entry(chunk: str) -> bool:
+    """Is this entry the deterministic stand-in rather than prose?"""
+    first = _FIRST_HEADING.search(chunk)
+    return bool(first and _RAW_HEADING.match(first.group(1)))
+
+
+def _keep_written_prose(existing: str, incoming: str, failed_days: Iterable[str]) -> str:
+    """``incoming`` without the raw stand-ins that would replace prose already on disk.
+
+    A retry that fails has nothing better to offer than what an earlier run wrote. The new
+    events are still in the archive, and the day stays "failed" so it is tried again."""
+    failed = {_date_label(d) for d in failed_days}
+    prose = {label for label, chunk in _iter_dated_sections(existing)
+             if label in failed and not is_raw_entry(chunk)}
+    if not prose:
+        return incoming
+    return "".join(chunk for label, chunk in _iter_dated_sections(incoming)
+                   if label not in prose)
 
 
 def overview_stub(project_name: str, today: str) -> str:
@@ -1332,7 +1359,8 @@ def synthesize_project(project: dict[str, Any], events: list[NormalizedEvent],
                        current_overview: str, *, today: str, client: Any,
                        options: SynthesisOptions | None = None,
                        entry_only: set[str] | None = None,
-                       journal_dir: Path | None = None) -> ProjectJournal:
+                       journal_dir: Path | None = None,
+                       entries_only: bool = False) -> ProjectJournal:
     """Build the deterministic archive (always), the optional tier-2 detailed entries,
     and the LLM living overview (best-effort). On any LLM failure the overview is left
     unchanged and the archive is preserved; an entry-call failure degrades that day to
@@ -1436,6 +1464,15 @@ def synthesize_project(project: dict[str, Any], events: list[NormalizedEvent],
         # as done as this configuration will ever make it, and the watermark goes on
         # guarding the one tier that does run (the overview) exactly as before.
         entered = {d for d in dates if entry_only is None or d in entry_only}
+
+    if entries_only:
+        # A day caught up on later: the overview says where the project is *now*.
+        return ProjectJournal(
+            pid, len(events), archive_section, current_overview, "", 0, None,
+            entries_by_period={m: "".join(parts) for m, parts in entries_by_period.items()},
+            entry_calls=entry_calls,
+            entry_error="; ".join(entry_errs) if entry_errs else None,
+            entered_days=entered, day_errors=day_errors, problems=list(entry_errs))
 
     # Tier 3 — living overview. When entry-writing is on it ROLLS UP the (already-summarized)
     # entries and is told to stay high-level; otherwise it summarizes raw events.
@@ -1842,7 +1879,8 @@ def is_due(project: dict[str, Any], today: date) -> bool:
 def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str | Path,
         client: Any = None, today: str | None = None,
         options: SynthesisOptions | None = None,
-        day_sizes: dict[str, int] | None = None) -> SynthesisRun:
+        day_sizes: dict[str, int] | None = None,
+        catch_up: bool = False) -> SynthesisRun:
     """Synthesize a batch of CATEGORIZED events into overview/archive/entries/daily/exec
     files.
 
@@ -1933,8 +1971,10 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         # The archive above was refreshed regardless, and the stored daily paragraph is
         # replayed so the project still appears in today's daily/exec. Bootstraps on
         # first sighting: no overview yet means synthesize, whatever the watermark says.
-        nothing_new = use_state and not entry_only and overview_path.exists()
-        not_due = scheduled and not is_due(project, today_date) and overview_path.exists()
+        nothing_new = (use_state and not entry_only
+                       and (catch_up or overview_path.exists()))
+        not_due = (scheduled and not catch_up and not is_due(project, today_date)
+                   and overview_path.exists())
         # `skip_unchanged` may not swallow a day that is still owed an entry. The batch
         # fingerprint answers "did anything arrive?", and after a run that degraded (no
         # key, or the provider's daily cap) the answer is no while the prose is still
@@ -1951,18 +1991,21 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
                 new_state[pid] = prior          # keep the fingerprint/day watermark
             result.projects.append(ProjectJournal(
                 pid, len(groups[pid]), archive_section,
-                overview_path.read_text(encoding="utf-8"), daily, 0, None))
+                overview_path.read_text(encoding="utf-8") if overview_path.exists() else "",
+                daily, 0, None))
             continue
         any_changed = True
 
-        current = overview_path.read_text(encoding="utf-8") if overview_path.exists() \
-            else overview_stub(name, today)
+        # A caught-up day is older than the overview, which must not colour its entry.
+        current = overview_path.read_text(encoding="utf-8") \
+            if overview_path.exists() and not catch_up else overview_stub(name, today)
 
         pd = synthesize_project(project, groups[pid], current, today=today,
                                 client=client, options=options, entry_only=entry_only,
-                                journal_dir=project_dir)
+                                journal_dir=project_dir, entries_only=catch_up)
 
-        overview_path.write_text(pd.overview_md, encoding="utf-8")
+        if not catch_up:
+            overview_path.write_text(pd.overview_md, encoding="utf-8")
 
         result.problems.extend(pd.problems)
         worked |= entry_only
@@ -1991,6 +2034,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
                 epath = entries_dir / f"{month}.md"
                 existing_entries = epath.read_text(encoding="utf-8") \
                     if epath.exists() else ""
+                section = _keep_written_prose(existing_entries, section, pd.day_errors)
                 epath.write_text(
                     _merge_dated_sections(existing_entries, section), encoding="utf-8")
 
@@ -2013,8 +2057,11 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
                 entered.setdefault(legacy_day, "")   # migrate: done, hash unknown
             for day in entry_only & pd.entered_days:
                 entered[day] = day_fps[day]
-            new_state[pid] = {"fingerprint": fp, "daily": pd.daily_paragraph,
-                              "entered_days": entered}
+            # A caught-up day is not the batch the fingerprint and paragraph describe.
+            new_state[pid] = {
+                "fingerprint": prior.get("fingerprint") if catch_up else fp,
+                "daily": prior.get("daily", "") if catch_up else pd.daily_paragraph,
+                "entered_days": entered}
         result.projects.append(pd)
 
     # The day's shape, before anything that can fail. Deliberately outside the
@@ -2031,7 +2078,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     # Nothing changed this run (all projects reused/not-due): the daily/exec/period files
     # on disk are still correct, so don't re-bill the model rebuilding them (and don't
     # prepend a duplicate daily).
-    if use_state and not any_changed:
+    if catch_up or (use_state and not any_changed):
         return result
 
     _prepend_daily(journal_dir, today, paragraphs)
