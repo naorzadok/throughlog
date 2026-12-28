@@ -18,6 +18,7 @@ content-parse retries don't entangle.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -689,8 +690,10 @@ class LLMClient:
             if exc.code == 429 or 500 <= exc.code < 600:
                 raise _Retryable(f"HTTP {exc.code}: {detail}") from exc
             raise LLMError(f"HTTP {exc.code}: {detail}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise _Retryable(f"network: {exc}") from exc
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+            # HTTPException covers a reply cut off part way (IncompleteRead), which is
+            # neither a URLError nor an OSError and used to end the whole run.
+            raise _Retryable(f"network: {str(exc) or type(exc).__name__}") from exc
 
         try:
             data = json.loads(raw)
