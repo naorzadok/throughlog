@@ -34,12 +34,13 @@ no ``datetime.now`` inside the decision) + a thin apply driver.
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+from throughlog.store import referenced_diffs
 
 _DAY_FILE = re.compile(r"^\d{8}$")
 # `## YYYY-MM-DD` — the dated section header build_archive_section writes.
@@ -164,30 +165,13 @@ def _count_events(path: Path) -> tuple[int, int]:
         raw = path.read_bytes()
     except OSError:
         return 0, 0
-    return sum(1 for line in raw.splitlines() if line.strip()), len(raw)
+    return sum(1 for line in raw.split(b"\n") if line.strip()), len(raw)
 
 
 def _referenced_diffs(events_dir: Path) -> set[str] | None:
-    """Every ``diff_ref`` named by a surviving event. ``None`` = unknown (a day file
-    could not be read), which suppresses orphan collection — same fail-toward-keeping
-    contract as ``forget._referenced_diffs``."""
-    refs: set[str] = set()
-    for path in sorted(events_dir.glob("*.jsonl")):
-        try:
-            text = path.read_text(encoding="utf-8")
-        except OSError:
-            return None
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                ref = (json.loads(line).get("payload") or {}).get("diff_ref")
-            except json.JSONDecodeError:
-                continue
-            if isinstance(ref, str) and ref:
-                refs.add(ref)
-    return refs
+    """Shared with forget through ``store.referenced_diffs``. ``None`` means "unknown",
+    never "nothing is referenced": the caller skips the sidecar sweep."""
+    return referenced_diffs(events_dir)
 
 
 def plan_retention(data_dir: Path | str, journal_dir: Path | str,

@@ -39,11 +39,16 @@ from throughlog.config import (
 def gather_events(paths: list[Path]) -> list[NormalizedEvent]:
     """Load one or more thin-log JSONL files and reconcile to a single ordered,
     de-duplicated timeline of NormalizedEvents."""
-    from throughlog.timeline import load_jsonl, reconcile
+    from throughlog.store import read_day
+    from throughlog.timeline import reconcile
     raw: list[dict] = []
     for p in paths:
         if p.exists():
-            raw.extend(load_jsonl(p))
+            events, damaged = read_day(p)
+            raw.extend(events)
+            if damaged:
+                print(f"[tl] {p.name}: skipped {damaged} damaged line(s); "
+                      f"the other {len(events)} event(s) were read.")
     return [NormalizedEvent.from_dict(d) for d in reconcile(raw)]
 
 

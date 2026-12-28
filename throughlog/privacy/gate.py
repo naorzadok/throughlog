@@ -48,6 +48,7 @@ from throughlog.privacy import diff_digest as dd
 from throughlog.privacy import diff_policy as dp
 from throughlog.privacy.app_policy import AppPolicy, DEFAULT_APP_POLICY
 from throughlog.privacy.diff_policy import DiffPolicy, DEFAULT_POLICY
+from throughlog.store import iter_lines
 
 GATE_VERSION = "1"
 
@@ -346,37 +347,46 @@ def _audit_main(argv: list[str] | None = None) -> int:
                     help="skip the what-is-collected inventory")
     args = ap.parse_args(argv)
 
-    total = leaks = shown = 0
+    total = leaks = shown = damaged = 0
     leak_types: dict[str, int] = {}
     red_hist: dict[str, int] = {}
     inv = inv_mod.Inventory()
-    with open(args.audit, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            ev = json.loads(line)
-            total += 1
-            inv_mod.observe([ev], inv)
-            for r in (ev.get("privacy") or {}).get("redactions", []):
-                red_hist[r] = red_hist.get(r, 0) + 1
-            # diff_ref is a content-address (sha256), not content — exclude it.
-            payload = {k: v for k, v in (ev.get("payload") or {}).items() if k != "diff_ref"}
-            blob = json.dumps(payload, ensure_ascii=False)
-            found = _residual(blob)
+    for raw, ev in iter_lines(Path(args.audit).read_bytes()):
+        if ev is None:
+            # Unreadable as an event, still readable as text by whoever opens the
+            # file, so it is scanned like everything else.
+            damaged += 1
+            text = raw.decode("utf-8", errors="replace")
+            found = _residual(text)
             if found:
                 leaks += 1
                 for t in found:
                     leak_types[t] = leak_types.get(t, 0) + 1
                 if shown < args.show:
-                    print(f"LEAK {ev.get('event_id')}: {found} :: {blob[:160]}")
+                    print(f"LEAK damaged line: {found} :: {text[:160]}")
                     shown += 1
+            continue
+        total += 1
+        inv_mod.observe([ev], inv)
+        for r in (ev.get("privacy") or {}).get("redactions", []):
+            red_hist[r] = red_hist.get(r, 0) + 1
+        # diff_ref is a content-address (sha256), not content — exclude it.
+        payload = {k: v for k, v in (ev.get("payload") or {}).items() if k != "diff_ref"}
+        blob = json.dumps(payload, ensure_ascii=False)
+        found = _residual(blob)
+        if found:
+            leaks += 1
+            for t in found:
+                leak_types[t] = leak_types.get(t, 0) + 1
+            if shown < args.show:
+                print(f"LEAK {ev.get('event_id')}: {found} :: {blob[:160]}")
+                shown += 1
 
     diff_files = 0
     if args.diffs:
         for patch in sorted(Path(args.diffs).glob("*.patch")):
             diff_files += 1
-            body = patch.read_text(encoding="utf-8")
+            body = patch.read_text(encoding="utf-8", errors="replace")
             found = _residual(body)
             if found:
                 leaks += 1
@@ -387,6 +397,8 @@ def _audit_main(argv: list[str] | None = None) -> int:
                     shown += 1
 
     print(f"audited events     : {total}")
+    if damaged:
+        print(f"damaged lines      : {damaged} (scanned as plain text)")
     if args.diffs:
         print(f"audited diff files : {diff_files}")
     print(f"redaction histogram: {red_hist}")

@@ -24,10 +24,11 @@ anywhere, including into a web page:
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
+
+from throughlog.store import read_day
 
 # Plain-English gloss per payload key. Anything unlisted still gets counted and
 # shown — an unexplained key is far better than a silently omitted one.
@@ -140,18 +141,9 @@ def scan_events(paths: Iterable[Path | str], inv: Inventory | None = None) -> In
     inv = inv if inv is not None else Inventory()
     for path in paths:
         try:
-            text = Path(path).read_text(encoding="utf-8")
+            rows, _ = read_day(path)
         except OSError:
             continue
-        rows: list[dict] = []
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rows.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
         observe(rows, inv)
     return inv
 
