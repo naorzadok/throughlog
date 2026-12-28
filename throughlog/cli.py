@@ -25,7 +25,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from throughlog import synthesize
+from throughlog import daystatus, synthesize
 from throughlog.safejson import UnreadableFile
 from throughlog.schema import GIT_COMMIT, NormalizedEvent
 from throughlog.categorize import categorize_events
@@ -207,7 +207,8 @@ def _host_port(endpoint: str) -> tuple[str, int]:
 def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], *,
                  journal_dir: str | Path, client: Any, today: str | None = None,
                  options: synthesize.SynthesisOptions | None = None,
-                 use_commit_bodies: bool = True
+                 use_commit_bodies: bool = True,
+                 day_sizes: dict[str, int] | None = None
                  ) -> synthesize.SynthesisRun:
     """Phase 0 (mark build output) then Phase 1 (categorize) then Phase 2 (synthesize).
 
@@ -227,7 +228,8 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
     generated.mark_generated(events)
     categorize_events(events, projects, client=client)
     return synthesize.run(events, projects, journal_dir=journal_dir,
-                          client=client, today=today, options=options)
+                          client=client, today=today, options=options,
+                          day_sizes=day_sizes)
 
 
 def _attribution_counts(events: list[NormalizedEvent]) -> dict[str, int]:
@@ -260,15 +262,20 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
               else f"last {synthrun.window_days(cfg)} day(s)")
     synthrun.write_status(ddir, state="running", started=started_at, finished=None,
                           window=window, pid=os.getpid(), last_error=None,
-                          days_written=None, days_skipped=None)
+                          days_written=None, days_skipped=None, days_failed=None,
+                          days_facts_only=None, failed_calls=None, last_reason=None)
 
-    def finish(code: int, error: str | None = None, run: Any = None) -> int:
+    def finish(code: int, error: str | None = None, run: Any = None,
+               failed_calls: int = 0, reason: str | None = None) -> int:
         synthrun.write_status(
-            ddir, state="error" if error else "done",
+            ddir, state="error" if error else "incomplete" if failed_calls else "done",
             finished=datetime.now().isoformat(timespec="seconds"),
             last_error=error,
             days_written=getattr(run, "days_written", None),
-            days_skipped=getattr(run, "days_skipped", None))
+            days_skipped=getattr(run, "days_skipped", None),
+            days_failed=getattr(run, "days_failed", None),
+            days_facts_only=getattr(run, "days_facts_only", None),
+            failed_calls=failed_calls, last_reason=reason)
         return code
 
     projects = load_projects()
@@ -277,6 +284,7 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
     # Fresh-clone fallback: `--replay` with no captured corpus on disk (the
     # data/ thin-log is gitignored runtime output) falls back to the built-in
     # demo day, so the documented first command always produces something.
+    sizes: dict[str, int] = {}
     if args.replay and not sources:
         from throughlog import demo as demomod
         say("[tl] no corpus in data/events_replay — using the built-in demo "
@@ -287,6 +295,9 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         if not sources:
             say("[tl] no event files found for the requested source.")
             return finish(1, "no event files found")
+        # Measured before reading: an event landing in between then shows as "outdated",
+        # never as a day that silently looks complete.
+        sizes = daystatus.day_sizes(sources)
         events = gather_events(sources)
 
     if not events:
@@ -321,7 +332,8 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
     try:
         res = run_pipeline(events, projects, journal_dir=journal_dir,
                            client=client, today=today, options=options,
-                           use_commit_bodies=diff_policy_from(cfg, projects).wants_body)
+                           use_commit_bodies=diff_policy_from(cfg, projects).wants_body,
+                           day_sizes=sizes or None)
     except Exception as exc:                    # noqa: BLE001 — must not vanish silently
         import traceback
         say(f"[tl] FAILED: {exc.__class__.__name__}: {exc}")
@@ -334,7 +346,8 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         jcalls = f" + {pd.entry_calls} entries" if pd.entry_calls else ""
         say(f"  {pd.project_id}: {pd.event_count} events, "
             f"{pd.llm_calls} llm call(s){jcalls}{flag}")
-    say(f"[tl] days: {res.days_written} written, {res.days_skipped} already current")
+    say(f"[tl] days: {res.days_written} written, {res.days_facts_only} saved as facts only, "
+        f"{res.days_failed} failed, {res.days_skipped} already current")
     if res.summaries:
         say(f"[tl] period summaries: {', '.join(res.summaries)}")
     if res.summary_error:
@@ -367,8 +380,13 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
     except Exception:
         pass                                # a retention report must never fail a run
 
-    say(f"[tl] done ({res.today}).")
-    return finish(0, run=res)
+    failed_calls, reason = synthrun.model_problems(res, client)
+    if failed_calls:
+        say(f"[tl] INCOMPLETE ({res.today}): {failed_calls} failed model call(s), "
+            f"last reason: {reason}")
+    else:
+        say(f"[tl] done ({res.today}).")
+    return finish(0, run=res, failed_calls=failed_calls, reason=reason)
 
 
 def cmd_summarize(args: argparse.Namespace) -> int:

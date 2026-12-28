@@ -86,6 +86,17 @@ def _run_synthesis_async(data_dir: Any) -> None:
         print(f"[tl] {msg}")
 
 
+def journal_line(data_dir: Any) -> str:
+    """The last synthesis result, for the menu. Capture running is not the same fact as
+    the journal being written, and only the first used to be shown here."""
+    from throughlog import synthrun
+
+    line = synthrun.status_line(synthrun.read_status(data_dir))
+    if len(line) > 120:
+        line = line[:119] + "…"
+    return f"Journal: {line or 'never written yet'}"
+
+
 def _relaunch() -> None:
     """Start a fresh detached tray with the same arguments. Called only once the old
     one has released its port and watches; a failure is logged, never raised."""
@@ -242,6 +253,7 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
 
     icon.menu = pystray.Menu(
         pystray.MenuItem(lambda _i: status_line(sup.status()), None, enabled=False),
+        pystray.MenuItem(lambda _i: journal_line(rt.data_dir), None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(lambda _i: menu_label(
             "Resume capture" if sup.paused.is_set() else "Pause capture", pause_hk),

@@ -243,6 +243,30 @@ def append_log(data_dir: str | Path, message: str) -> None:
 # --------------------------------------------------------------------------- #
 # Rendering (pure)
 # --------------------------------------------------------------------------- #
+def model_problems(run: Any, client: Any) -> tuple[int, str | None]:
+    """``(failed model calls, last reason)`` for a finished run; ``(0, None)`` if clean.
+
+    Two sources, because neither sees everything: the client counts calls the provider
+    never answered, and only the writer knows about an answer that arrived unusable
+    (empty, an echo of the prompt, a day left out). They overlap, so the larger of the
+    two is reported rather than a sum that counts one failure twice."""
+    from throughlog.daystatus import clean_reason
+    if client is None:
+        return 0, None                      # no model is a choice, not a failure
+    problems = list(getattr(run, "problems", None) or [])
+    try:
+        degraded = int(client.metrics_summary()["degraded"])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        degraded = 0
+    count = max(degraded, len(problems))
+    if not count:
+        return 0, None
+    reason = problems[-1] if problems else next(
+        (r.error for r in reversed(getattr(client, "calls", None) or [])
+         if getattr(r, "error", "")), "")
+    return count, clean_reason(reason) or "the model did not answer"
+
+
 def status_line(status: dict[str, Any], *, now: datetime | None = None) -> str:
     """One human sentence about the last/current run, for the dashboard and the log.
 
@@ -272,9 +296,20 @@ def status_line(status: dict[str, Any], *, now: datetime | None = None) -> str:
     bits = []
     if isinstance(written, int):
         bits.append(f"{written} day{'s' if written != 1 else ''} written")
+    facts = st.get("days_facts_only")
+    if isinstance(facts, int) and facts:
+        bits.append(f"{facts} saved as facts only")
+    failed = st.get("days_failed")
+    if isinstance(failed, int) and failed:
+        bits.append(f"{failed} day{'s' if failed != 1 else ''} failed")
     if isinstance(skipped, int) and skipped:
         bits.append(f"{skipped} unchanged")
     detail = f" — {', '.join(bits)}" if bits else ""
+    if state == "incomplete":
+        n = st.get("failed_calls")
+        calls = f"{n} failed model call{'s' if n != 1 else ''}" if n else "model calls failed"
+        return (f"last run {at}{scope} incomplete{detail}{', ' if detail else ' — '}{calls}: "
+                f"{st.get('last_reason') or 'unknown reason'}")
     return f"last run {at}{scope}{detail}"
 
 
@@ -324,7 +359,8 @@ def spawn(base_dir: str | Path, data_dir: str | Path, *,
 
     write_status(data_dir, state="running", started=started, finished=None,
                  window=window, pid=proc.pid, last_error=None,
-                 days_written=None, days_skipped=None)
+                 days_written=None, days_skipped=None, days_failed=None,
+                 days_facts_only=None, failed_calls=None, last_reason=None)
 
     def _reap() -> None:
         try:

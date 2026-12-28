@@ -28,7 +28,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from throughlog import activity, generated, sysproc
+from throughlog import activity, daystatus, generated, sysproc
 from throughlog.schema import (
     NormalizedEvent,
     FOCUS_SESSION, DEEP_WORK, LONG_RUN, FILE_CHANGE, GIT_COMMIT,
@@ -124,6 +124,8 @@ class ProjectJournal:
     # as if it were the finished article. Empty is therefore always the safe answer,
     # which is what a keyless run (no client -> no entries at all) returns.
     entered_days: set[str] = field(default_factory=set)
+    day_errors: dict[str, str] = field(default_factory=dict)   # day -> why it has no entry
+    problems: list[str] = field(default_factory=list)          # every failed model step
 
 
 @dataclass
@@ -143,6 +145,9 @@ class SynthesisRun:
     # two states the user could not previously tell apart.
     days_written: int = 0
     days_skipped: int = 0
+    days_failed: int = 0
+    days_facts_only: int = 0
+    problems: list[str] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- #
@@ -1361,6 +1366,7 @@ def synthesize_project(project: dict[str, Any], events: list[NormalizedEvent],
     entry_calls = 0
     entry_errs: list[str] = []
     entered: set[str] = set()
+    day_errors: dict[str, str] = {}
     if options.write_entries:
         entry_dates = [d for d in dates if entry_only is None or d in entry_only]
         # Continuity (tier 2 used to be written blind, one disconnected day at a time).
@@ -1401,6 +1407,7 @@ def synthesize_project(project: dict[str, Any], events: list[NormalizedEvent],
                 remember(label, feed, failed=bool(err))
                 if err:
                     entry_errs.append(err)
+                    day_errors[d] = err
                 else:
                     entered.add(d)
         else:                                              # F1/F2 — budget-packed batches
@@ -1419,10 +1426,11 @@ def synthesize_project(project: dict[str, Any], events: list[NormalizedEvent],
                         _period_key(d, options.entry_period), []).append(sections[d])
                 entry_feed.extend(feeds)
                 entry_errs.extend(errs)
-                if not errs:
-                    entered.update(unit)      # unit-wide, like `remember` below
+                failed_here = _unit_day_errors(unit, errs)
+                day_errors.update(failed_here)
+                entered.update(d for d in unit if d not in failed_here)
                 for d, feed in zip(unit, feeds):
-                    remember(_date_label(d), feed, failed=bool(errs))
+                    remember(_date_label(d), feed, failed=d in failed_here)
     else:
         # Entries are switched off, so there is no per-day artifact to owe: the day is
         # as done as this configuration will ever make it, and the watermark goes on
@@ -1457,7 +1465,8 @@ def synthesize_project(project: dict[str, Any], events: list[NormalizedEvent],
         entries_by_period={m: "".join(parts) for m, parts in entries_by_period.items()},
         entry_calls=entry_calls,
         entry_error="; ".join(entry_errs) if entry_errs else None,
-        entered_days=entered)
+        entered_days=entered, day_errors=day_errors,
+        problems=entry_errs + ([error] if error else []))
 
 
 # --------------------------------------------------------------------------- #
@@ -1703,6 +1712,53 @@ def _day_fingerprints(events: list[NormalizedEvent]) -> dict[str, str]:
     return {day: _project_fingerprint(evs) for day, evs in by_day.items()}
 
 
+def _unit_day_errors(unit: list[str], errs: list[str]) -> dict[str, str]:
+    """Which days of one model call have no entry, and why.
+
+    A call covering several days can lose one of them; the others were written and must
+    not be paid for again. Anything not recognised as "this one day is missing" is
+    charged to the whole unit — a needless retry is cheaper than a lost day."""
+    if not errs:
+        return {}
+    by_day = {d: e for d in unit for e in errs
+              if e == f"batched entry missing day {_date_label(d)}"}
+    if len(set(by_day.values())) == len(set(errs)):
+        return by_day
+    return {d: by_day.get(d) or errs[0] for d in unit}
+
+
+def _record_day_statuses(journal_dir: Path, prior: dict[str, dict[str, Any]],
+                         outcomes: dict[str, dict[str, tuple[str, str]]],
+                         worked: set[str], tried: set[str], seen: set[str],
+                         sizes: dict[str, int] | None, result: "SynthesisRun") -> None:
+    """Save what became of each day, and count the run from those records.
+
+    With ``sizes`` (a run over real day files) only those days are recorded: a stray
+    event timestamped the day before must not make that whole day look handled."""
+    records = dict(prior)
+    for day in sorted(seen if sizes is None else seen | set(sizes)):
+        if sizes is not None and day not in sizes:
+            continue
+        old = prior.get(day)
+        rec = daystatus.updated(old, outcomes.get(day, {}), tried=day in tried,
+                                size=(sizes or {}).get(day))
+        if old and all(old.get(k) == rec.get(k) for k in rec if k != "updated"):
+            rec = old
+        records[day] = rec
+    daystatus.save(journal_dir, records)
+
+    for day, got in outcomes.items():
+        states = {s for s, _ in got.values()}
+        if day not in worked:
+            result.days_skipped += 1
+        elif daystatus.FAILED in states:
+            result.days_failed += 1
+        elif daystatus.WRITTEN in states:
+            result.days_written += 1
+        else:
+            result.days_facts_only += 1
+
+
 def _days_to_enter(current: dict[str, str], prior: dict[str, Any]) -> set[str]:
     """Which of this batch's days still need an entry written.
 
@@ -1785,7 +1841,8 @@ def is_due(project: dict[str, Any], today: date) -> bool:
 # --------------------------------------------------------------------------- #
 def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str | Path,
         client: Any = None, today: str | None = None,
-        options: SynthesisOptions | None = None) -> SynthesisRun:
+        options: SynthesisOptions | None = None,
+        day_sizes: dict[str, int] | None = None) -> SynthesisRun:
     """Synthesize a batch of CATEGORIZED events into overview/archive/entries/daily/exec
     files.
 
@@ -1823,6 +1880,12 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     new_state: dict[str, dict[str, Any]] = dict(prior_state)
     any_changed = False
 
+    statuses = daystatus.load(journal_dir)
+    outcomes: dict[str, dict[str, tuple[str, str]]] = {}
+    worked: set[str] = set()          # days this run did something about
+    tried: set[str] = set()           # ... and asked the model for
+    writes_entries = client is not None and options.write_entries
+
     for pid in sorted(groups):
         project = by_id.get(pid, {"id": pid, "name": pid})
         name = project.get("name", pid)
@@ -1837,6 +1900,16 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         day_fps = _day_fingerprints(groups[pid])
         # `--redo` means "this batch is the answer" — every day in it is rewritten.
         entry_only = set(day_fps) if options.redo else _days_to_enter(day_fps, prior)
+        was = {d: daystatus.project_status(statuses.get(d), pid) for d in day_fps}
+        if writes_entries:
+            # A day finished while entries were off is owed one now that they are on.
+            entry_only |= {d for d in day_fps
+                           if was[d].get("reason") == daystatus.ENTRIES_OFF}
+        for d in set(day_fps) - entry_only:       # already current: the record stands
+            settled = was[d].get("status") in (daystatus.WRITTEN, daystatus.FACTS_ONLY)
+            outcomes.setdefault(d, {})[pid] = (
+                (was[d]["status"], was[d].get("reason", "")) if settled
+                else (daystatus.WRITTEN, ""))
 
         # The deterministic archive, written BEFORE any LLM work rather than after it.
         # The old ordering wrote it from the returned ProjectJournal, which is fine for
@@ -1869,7 +1942,8 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         unchanged = (skip and prior.get("fingerprint") == fp
                      and overview_path.exists() and not entry_only)
         if nothing_new or not_due or unchanged:
-            result.days_skipped += len(day_fps)
+            for d in entry_only:
+                outcomes.setdefault(d, {})[pid] = (daystatus.PENDING, daystatus.NOT_DUE)
             daily = prior.get("daily", "")
             if daily:
                 paragraphs[pid] = daily
@@ -1880,8 +1954,6 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
                 overview_path.read_text(encoding="utf-8"), daily, 0, None))
             continue
         any_changed = True
-        result.days_written += len(entry_only)
-        result.days_skipped += len(day_fps) - len(entry_only)
 
         current = overview_path.read_text(encoding="utf-8") if overview_path.exists() \
             else overview_stub(name, today)
@@ -1891,6 +1963,24 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
                                 journal_dir=project_dir)
 
         overview_path.write_text(pd.overview_md, encoding="utf-8")
+
+        result.problems.extend(pd.problems)
+        worked |= entry_only
+        if writes_entries:
+            tried |= entry_only
+        for d in entry_only:
+            if client is None:
+                # A keyless --redo leaves the entry already on disk untouched.
+                kept = options.redo and was[d].get("status") == daystatus.WRITTEN
+                got = (daystatus.WRITTEN, "") if kept \
+                    else (daystatus.FACTS_ONLY, daystatus.NO_MODEL)
+            elif not options.write_entries:
+                got = (daystatus.FACTS_ONLY, daystatus.ENTRIES_OFF)
+            elif d in pd.entered_days:
+                got = (daystatus.WRITTEN, "")
+            else:
+                got = (daystatus.FAILED, pd.day_errors.get(d) or "no entry was written")
+            outcomes.setdefault(d, {})[pid] = got
 
         # Tier-2 detailed entries: one append-only file per month, same idempotent
         # by-date merge as the archive. Only written when entry-writing is enabled.
@@ -1935,6 +2025,8 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
 
     if use_state:
         _save_synth_state(journal_dir, new_state)
+    _record_day_statuses(journal_dir, statuses, outcomes, worked, tried,
+                         {_date_key(e.ts_wall) for e in evs}, day_sizes, result)
 
     # Nothing changed this run (all projects reused/not-due): the daily/exec/period files
     # on disk are still correct, so don't re-bill the model rebuilding them (and don't
@@ -1948,6 +2040,8 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         _write_exec_summary(journal_dir, today, body)
     result.exec_summary = body
     result.exec_error = exec_error
+    if exec_error:
+        result.problems.append(exec_error)
 
     # Period summary tier — (re)build the weekly/monthly retrospective(s) the run's dates
     # fall into, distilled from the just-written entries/archive sections. Idempotent;
@@ -1964,6 +2058,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
             if serr:
                 errs.append(serr)
         result.summary_error = "; ".join(errs) if errs else None
+        result.problems.extend(errs)
     return result
 
 
