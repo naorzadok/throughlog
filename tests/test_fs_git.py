@@ -31,7 +31,7 @@ class Noise(unittest.TestCase):
     def test_backup_and_ignored_exts(self):
         self.assertTrue(is_noise(f"{ROOT}/a.bak"))
         self.assertTrue(is_noise(f"{ROOT}/x.pyc"))
-        self.assertTrue(is_noise(f"{ROOT}/events.jsonl"))
+        self.assertTrue(is_noise(f"{ROOT}/server.log"))
 
     def test_noise_dirs(self):
         self.assertTrue(is_noise(f"{ROOT}/__pycache__/x.py"))
