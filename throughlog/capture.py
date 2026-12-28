@@ -330,6 +330,7 @@ class Supervisor:
         try:
             while not self._stop.is_set():
                 self.write_status()
+                self._sync_bus()
                 if self.on_tick is not None:
                     try:
                         self.on_tick()
@@ -342,6 +343,16 @@ class Supervisor:
             self.stop()
             self.join()
             self.write_status(alive=False)
+
+    def _sync_bus(self) -> None:
+        """Force recent events to disk even if nothing new arrives to trigger it."""
+        sync = getattr(self.bus, "sync", None)
+        if sync is None:
+            return
+        try:
+            sync()
+        except Exception as exc:       # a sync failure must never stop capture
+            self.errors["sync"] = f"{type(exc).__name__}: {exc}"
 
     def _install_signal_handlers(self) -> None:
         def _handler(signum: int, frame: Any) -> None:

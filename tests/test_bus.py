@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -87,6 +88,92 @@ class Sidecar(unittest.TestCase):
             raw = sorted(out.glob("*.jsonl"))[0].read_text(encoding="utf-8")
             self.assertNotIn("_diff_clean", raw)
             self.assertNotIn("secret_marker", raw)        # diff body not in the thin-log
+
+
+def _evt(n: int):
+    return make_event(FILE_CHANGE, kind="fs", adapter="fs_git",
+                      ts_wall="2026-01-05T10:00:00+00:00",
+                      payload={"path": f"{REPO}/f{n}.py", "action": "modified"})
+
+
+# Confirms each event on stdout only after emit() returned, then waits to be killed.
+_WRITER = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from tests.test_bus import EventBus, ALLOW, _evt
+bus = EventBus(sys.argv[2], ALLOW)
+for n in range(20):
+    assert bus.emit(_evt(n))
+    print(n, flush=True)
+print("done", flush=True)
+time.sleep(60)
+"""
+
+
+class Durability(unittest.TestCase):
+    def test_killed_writer_loses_no_confirmed_event(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as d:
+            p = subprocess.Popen([sys.executable, "-c", _WRITER, root, d],
+                                 stdout=subprocess.PIPE, text=True)
+            try:
+                seen = []
+                for line in p.stdout:
+                    if line.strip() == "done":
+                        break
+                    seen.append(int(line))
+            finally:
+                p.kill()
+                p.wait()
+                p.stdout.close()
+            self.assertEqual(len(seen), 20)
+            self.assertEqual(len(_lines(Path(d))), 20)
+
+    def test_cut_off_last_line_does_not_swallow_the_next_event(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "20260105.jsonl"
+            f.write_text('{"event_id": "a"}\n{"event_id": "b', encoding="utf-8")
+            with EventBus(d, ALLOW) as bus:
+                bus.emit(_evt(1))
+            lines = f.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines[1], '{"event_id": "b')
+            self.assertEqual(json.loads(lines[2])["type"], FILE_CHANGE)
+            self.assertEqual(len(lines), 3)
+
+    def test_intact_file_gains_no_blank_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            for n in range(2):
+                with EventBus(d, ALLOW) as bus:
+                    bus.emit(_evt(n))
+            text = (Path(d) / "20260105.jsonl").read_text(encoding="utf-8")
+            self.assertEqual(text.count("\n"), 2)
+
+    def test_sync_is_forced_once_the_interval_passes(self):
+        now, synced = [0.0], []
+        with tempfile.TemporaryDirectory() as d:
+            bus = EventBus(d, ALLOW, sync_interval_sec=5, clock=lambda: now[0],
+                           fsync=synced.append)
+            bus.emit(_evt(1))
+            self.assertEqual(len(synced), 0)
+            now[0] = 6.0
+            bus.emit(_evt(2))
+            self.assertEqual(len(synced), 1)
+            bus.sync()                       # nothing new since: nothing to do
+            self.assertEqual(len(synced), 1)
+            bus.emit(_evt(3))
+            bus.sync()
+            self.assertEqual(len(synced), 2)
+            bus.close()
+
+    def test_write_failure_is_retried_on_a_fresh_handle(self):
+        class Broken:
+            def write(self, s): raise OSError("disk")
+            def close(self): pass
+        with tempfile.TemporaryDirectory() as d:
+            with EventBus(d, ALLOW) as bus:
+                bus._handles["20260105"] = Broken()
+                self.assertTrue(bus.emit(_evt(1)))
+            self.assertEqual(len(_lines(Path(d))), 1)
 
 
 class Auditor(unittest.TestCase):
