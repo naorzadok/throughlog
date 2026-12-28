@@ -11,7 +11,7 @@ A private, local work journal: an OS-level signal pipeline that silently observe
 The core analysis pipeline (`throughlog.schema`, `throughlog.privacy`, `throughlog.timeline`, `throughlog.categorize`, `throughlog.synthesize`, `throughlog.llm`, `sim`) is **pure standard library** — no install or venv needed to run or test it. Python ≥ 3.12.
 
 ```bash
-# Unit suite (deterministic, ~345 tests, no network)
+# Unit suite (deterministic, ~1,475 tests, no network)
 python -m unittest discover -s tests -p "test_*.py"
 python -m unittest tests.test_categorize                       # one module
 python -m unittest tests.test_categorize.ClassName.test_name   # one test
@@ -154,6 +154,24 @@ Phase 2 was correct and never ran. Three places start a run — the tray's *Synt
 - **Both ends are recorded.** `spawn` redirects the child's stdio into `data/synthesize.log` instead of inheriting `pythonw`'s broken handles, and a spawn that cannot even start is written to the status file, not swallowed. The *child* owns the success status (it knows what it wrote); the parent only steps in on a non-zero exit, so a run can never be left showing "running" forever. `status_line` renders it in the dashboard control bar and returns `""` when nothing has ever run.
 
 `tray.py` also constructs a `NightlyTimer` the way `cmd_up` does — autostart launches the **tray**, so without it `schedule.synthesize_at` was dead config on the one process that is actually running at 22:30.
+
+### Missed days, and the true result of each day — `throughlog/catchup.py`, `throughlog/daystatus.py`
+
+The bounded window never went back, so a day missed while the machine was off stayed missed. After a **bare** `tl synthesize` (never with `--events/--replay/--date/--redo/--all/--days`), `catchup.run` revisits up to `synthesis.catch_up_days` (3; `0` = off, junk = 3) older days that are owed an entry, newest first.
+
+- **A caught-up day writes only its own records** (`entries_only`): archive section, entry, shape and status, never the overview, `daily.md` or the exec summary. Otherwise old work reads as the current state. Affected period summaries are rebuilt once, and an existing one is replaced only by a successful model reply.
+- **It stops asking after two failures in a row** and still saves the remaining days as facts. It can never fail the main run. State: `journal/.catch_up.json`.
+- **`journal/day_status.json` holds what happened, not what was attempted**: facts only, written or failed, with `pending`/`outdated` derived on read. A run whose model calls failed must not say "done"; the exit code stays 0.
+- **A failed retry never replaces prose with a raw list** (`synthesize._keep_written_prose`). The events are in the archive anyway, and the day stays failed so it is retried.
+- **The live app runs from the checkout.** The nightly timer spawns `tl synthesize` from this folder, so half-finished code on disk is what runs at `schedule.synthesize_at`. Build risky changes in a separate worktree.
+
+### Reading and saving files safely — `throughlog/store.py`, `throughlog/safejson.py`
+
+- **`store.read_day` is the event-file reader**: it returns `(events, damaged)`, so one bad line costs one line, never a day, a page or a run.
+- **`bus.py` flushes per event** and fsyncs every few seconds. A reopened file with an incomplete last line starts a new line first.
+- **`safejson` refuses to save over a file it could not read** (`config.json`, `projects.json`, and the host tool's own settings in `hooks.py`). Missing is not the same as unreadable: never treat a parse failure as `{}` before a write.
+- **`.jsonl` files are recorded, `.log` files are not.** ThroughLog's own data folder is excluded, or it would record itself recording.
+- **Full commit messages reach the prompt and the archive** when `privacy.commit_body` is on.
 
 ### Every day is entried exactly once (`synthesize.py`)
 
