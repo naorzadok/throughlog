@@ -283,6 +283,27 @@ def group_by_project(events: list[NormalizedEvent]) -> dict[str, list[Normalized
 # --------------------------------------------------------------------------- #
 # Compact per-event summary (fed to the overview LLM)
 # --------------------------------------------------------------------------- #
+# How much of one commit message body the prompt carries. The archive keeps all of it.
+_PROMPT_BODY_CHARS = 1000
+_TRAILER_RE = re.compile(r"^(?:co-authored-by|signed-off-by):", re.IGNORECASE)
+
+
+def commit_body_lines(payload: dict[str, Any]) -> list[str]:
+    """The stored commit body, without blank lines and sign-off trailers.
+
+    The subject says what changed; the body is where the reason is written down.
+    """
+    body = payload.get("body")
+    if not isinstance(body, str):
+        return []
+    lines = (ln.strip() for ln in body.splitlines())
+    return [ln for ln in lines if ln and not _TRAILER_RE.match(ln)]
+
+
+def _cap_text(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
 def summarize_event(ev: NormalizedEvent) -> str:
     """A compact, gated-only, human-readable line (or block) for one event.
     Returns "" for events with nothing to narrate (idle)."""
@@ -361,7 +382,9 @@ def summarize_event(ev: NormalizedEvent) -> str:
         who = f" by {actor}" if actor else ""
         files = p.get("files") or []
         fstr = f" ({len(files)} file{'s' if len(files) != 1 else ''})" if files else ""
-        return f"[{tm}] commit{who}: {p.get('message', '')}{fstr} [{p.get('repo', '')}]{diff_mark}"
+        head = f"[{tm}] commit{who}: {p.get('message', '')}{fstr} [{p.get('repo', '')}]{diff_mark}"
+        body = _cap_text("\n".join(commit_body_lines(p)), _PROMPT_BODY_CHARS)
+        return "\n".join([head, *(f"    {ln}" for ln in body.splitlines())])
 
     if t == NARRATION:
         return f'[{tm}] narration: "{p.get("note", "")}"'
@@ -470,6 +493,9 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
             actor = p.get("actor")
             who = f" [{actor}]" if actor else ""
             lines.append(f"- {_hhmm(e.ts_wall)} — {p.get('message', '')}{who}")
+            # Quoted, so a "## 2026-01-01" inside a message can never be read as a
+            # day section (retention trusts those headings to decide what to purge).
+            lines.extend(f"  > {ln}" for ln in commit_body_lines(p))
         lines.append("")
 
     # Agent activity — autonomous/remote reports are first-class in the record:

@@ -27,10 +27,10 @@ from typing import Any
 
 from throughlog import synthesize
 from throughlog.safejson import UnreadableFile
-from throughlog.schema import NormalizedEvent
+from throughlog.schema import GIT_COMMIT, NormalizedEvent
 from throughlog.categorize import categorize_events
 from throughlog.config import (
-    load_config, load_projects, data_dir, synthesis_options_from, BASE_DIR,
+    load_config, load_projects, data_dir, diff_policy_from, synthesis_options_from, BASE_DIR,
 )
 
 
@@ -206,15 +206,24 @@ def _host_port(endpoint: str) -> tuple[str, int]:
 # --------------------------------------------------------------------------- #
 def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], *,
                  journal_dir: str | Path, client: Any, today: str | None = None,
-                 options: synthesize.SynthesisOptions | None = None
+                 options: synthesize.SynthesisOptions | None = None,
+                 use_commit_bodies: bool = True
                  ) -> synthesize.SynthesisRun:
     """Phase 0 (mark build output) then Phase 1 (categorize) then Phase 2 (synthesize).
 
     All three recompute derived facts from the current configuration and write none
     of them back to the event store — which is what lets a `.gitignore` edit, an
     adopted project or an improved rule reach the days already on disk.
+
+    ``use_commit_bodies=False`` (``privacy.commit_body`` is off) leaves bodies out of
+    this run, in memory only. The gate stops new ones being stored; this stops the
+    ones stored earlier from still being sent to the model.
     """
     from throughlog import generated
+    if not use_commit_bodies:
+        for ev in events:
+            if ev.type == GIT_COMMIT:
+                ev.payload.pop("body", None)
     generated.mark_generated(events)
     categorize_events(events, projects, client=client)
     return synthesize.run(events, projects, journal_dir=journal_dir,
@@ -311,7 +320,8 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         f"{', redo' if options.redo else ''})")
     try:
         res = run_pipeline(events, projects, journal_dir=journal_dir,
-                           client=client, today=today, options=options)
+                           client=client, today=today, options=options,
+                           use_commit_bodies=diff_policy_from(cfg, projects).wants_body)
     except Exception as exc:                    # noqa: BLE001 — must not vanish silently
         import traceback
         say(f"[tl] FAILED: {exc.__class__.__name__}: {exc}")
@@ -553,7 +563,8 @@ def cmd_adopt(args: argparse.Namespace) -> int:
             continue
         today = f"{day[:4]}-{day[4:6]}-{day[6:8]}" if len(day) == 8 else day
         run_pipeline(events, projects, journal_dir=journal_dir,
-                     client=client, today=today, options=options)
+                     client=client, today=today, options=options,
+                     use_commit_bodies=diff_policy_from(cfg, projects).wants_body)
         hit = sum(1 for e in events
                   if e.attribution and e.attribution.project_id in
                   {p.get("id") for p in targets})
