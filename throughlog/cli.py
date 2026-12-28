@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from throughlog import synthesize
+from throughlog.safejson import UnreadableFile
 from throughlog.schema import NormalizedEvent
 from throughlog.categorize import categorize_events
 from throughlog.config import (
@@ -1748,7 +1749,11 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         pass
     args = build_parser().parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except UnreadableFile as exc:      # a damaged settings file is a message, not a traceback
+        print(f"[tl] {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

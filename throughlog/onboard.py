@@ -25,6 +25,8 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from throughlog import safejson
+
 # Directories never worth descending into when scanning for repos.
 _SKIP_DIRS = {
     ".git", "node_modules", "venv", ".venv", "env", "__pycache__",
@@ -459,19 +461,11 @@ def init_registry(root: str | Path, projects_path: str | Path, *,
     each discovered entry is enriched via one metadata-only LLM call (best-effort).
     """
     projects_path = Path(projects_path)
-    existing: list[dict[str, Any]] = []
-    if projects_path.exists():
-        try:
-            existing = json.loads(
-                projects_path.read_text(encoding="utf-8")).get("projects", [])
-        except (OSError, json.JSONDecodeError):
-            existing = []
+    data, existing = safejson.read_projects(projects_path)
 
     discovered = discover_projects(root, existing=existing,
                                    today=today, max_depth=max_depth, client=client)
     if discovered and not dry_run:
-        merged = {"projects": existing + discovered}
-        projects_path.write_text(
-            json.dumps(merged, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8")
+        safejson.write_atomic(projects_path,
+                              {**data, "projects": existing + discovered})
     return discovered, existing, projects_path

@@ -8,10 +8,11 @@ that belong to a project you are actually tracking.
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 from typing import Any
+
+from throughlog import safejson
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -21,8 +22,10 @@ PROJECTS_EXAMPLE_PATH = BASE_DIR / "projects.example.json"
 
 def load_config(path: str | Path | None = None) -> dict[str, Any]:
     p = Path(path) if path else CONFIG_PATH
-    with open(p, encoding="utf-8") as f:
-        return json.load(f)
+    data = safejson.read_object(p)
+    if data is None:
+        raise FileNotFoundError(f"No such file: {p}")
+    return data
 
 
 def load_projects(path: str | Path | None = None) -> list[dict[str, Any]]:
@@ -32,13 +35,11 @@ def load_projects(path: str | Path | None = None) -> list[dict[str, Any]]:
     example's paths don't exist on the user's machine, so the allowlist fails
     closed (nothing observed) until they configure or run `tl init`."""
     if path:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f).get("projects", [])
+        if not Path(path).exists():
+            raise FileNotFoundError(f"No such file: {path}")
+        return safejson.read_projects(path)[1]
     src = PROJECTS_PATH if PROJECTS_PATH.exists() else PROJECTS_EXAMPLE_PATH
-    if not src.exists():
-        return []
-    with open(src, encoding="utf-8") as f:
-        return json.load(f).get("projects", [])
+    return safejson.read_projects(src)[1]
 
 
 def allowlist_roots(config: dict[str, Any] | None = None,

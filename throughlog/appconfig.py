@@ -22,13 +22,13 @@ observable*. This module is the deliberately conservative chokepoint for them:
 
 from __future__ import annotations
 
-import json
 import os
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 from throughlog import config as cfgmod
+from throughlog import safejson
 
 # The only keys the settings UI may write, per config section. Anything else on
 # disk is preserved untouched.
@@ -59,32 +59,17 @@ ALLOWED_INIT = frozenset({"llm_enrich"})
 # --------------------------------------------------------------------------- #
 # Low-level helpers
 # --------------------------------------------------------------------------- #
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    """Pretty-print ``data`` to ``path`` via a tmp-file swap (readers never see a
-    half-written file). 2-space indent + trailing newline, matching the rest of the
-    repo's JSON style."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n",
-                   encoding="utf-8")
-    tmp.replace(path)
-
-
 def _load_config_or_seed(path: Path) -> dict[str, Any]:
     """Current ``config.json`` if present, else the shipped example as a starting
-    point (so the first browser write produces a complete, valid file)."""
-    if path.exists():
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {}
-    example = cfgmod.BASE_DIR / "config.example.json"
-    if example.exists():
-        try:
-            return json.loads(example.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {}
-    return {}
+    point (so the first browser write produces a complete, valid file). A config that
+    exists but cannot be read raises: saving over it would lose every setting in it."""
+    current = safejson.read_object(path)
+    if current is not None:
+        return current
+    try:
+        return safejson.read_object(cfgmod.BASE_DIR / "config.example.json") or {}
+    except safejson.UnreadableFile:
+        return {}
 
 
 # --------------------------------------------------------------------------- #
@@ -104,7 +89,7 @@ def update_config_section(section: str, patch: dict[str, Any], *,
         if key in allowed and value is not None:
             sect[key] = value
     cfg[section] = sect
-    _atomic_write_json(path, cfg)
+    safejson.write_atomic(path, cfg)
     return cfg
 
 
@@ -194,7 +179,7 @@ def update_schedule(time_hhmm: str | None, *,
     else:
         sched.pop("synthesize_at", None)
     cfg["schedule"] = sched
-    _atomic_write_json(path, cfg)
+    safejson.write_atomic(path, cfg)
     return cfg
 
 
@@ -221,15 +206,6 @@ def key_is_set(config: dict[str, Any] | None = None) -> bool:
 # --------------------------------------------------------------------------- #
 # Project writes (merge-only) + allowlist preview
 # --------------------------------------------------------------------------- #
-def _read_projects(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    try:
-        return json.loads(path.read_text(encoding="utf-8")).get("projects", [])
-    except (OSError, json.JSONDecodeError):
-        return []
-
-
 def _tracked_paths(projects: list[dict[str, Any]]) -> set[str]:
     from throughlog import onboard
     return {
@@ -250,7 +226,7 @@ def allowlist_delta(folder: str | Path,
     except OSError:
         ap = p
     path = Path(projects_path) if projects_path else cfgmod.PROJECTS_PATH
-    existing = _read_projects(path)
+    existing = safejson.read_projects(path)[1]
     known = _tracked_paths(existing)
     if os.path.normcase(os.path.abspath(str(ap))) in known:
         return []
@@ -277,7 +253,7 @@ def add_project(folder: str | Path, *, projects_path: str | Path | None = None,
         raise ValueError(f"Not a directory: {folder}")
 
     path = Path(projects_path) if projects_path else cfgmod.PROJECTS_PATH
-    existing = _read_projects(path)
+    data, existing = safejson.read_projects(path)
     if onboard._norm_path(str(p)) in _tracked_paths(existing):
         raise ValueError(f"Already tracked: {p}")
 
@@ -285,7 +261,7 @@ def add_project(folder: str | Path, *, projects_path: str | Path | None = None,
     entry = onboard.build_project(p, today or date.today().isoformat(), taken_ids)
     if client is not None:
         entry = onboard.enrich_project(entry, onboard.build_repo_digest(p), client)
-    _atomic_write_json(path, {"projects": existing + [entry]})
+    safejson.write_atomic(path, {**data, "projects": existing + [entry]})
     return entry
 
 
@@ -300,7 +276,7 @@ def update_project_synthesis(project_id: str, day: str, *,
     if day not in SYNTHESIS_DAYS:
         raise ValueError(f"Invalid synthesis day: {day}")
     path = Path(projects_path) if projects_path else cfgmod.PROJECTS_PATH
-    projects = _read_projects(path)
+    data, projects = safejson.read_projects(path)
     for proj in projects:
         if proj.get("id") == project_id:
             syn = dict(proj.get("synthesis") or {})
@@ -312,7 +288,7 @@ def update_project_synthesis(project_id: str, day: str, *,
                 proj["synthesis"] = syn
             else:
                 proj.pop("synthesis", None)
-            _atomic_write_json(path, {"projects": projects})
+            safejson.write_atomic(path, {**data, "projects": projects})
             return proj
     raise ValueError(f"Unknown project: {project_id}")
 
@@ -331,7 +307,7 @@ def scan_projects(root: str | Path, *, projects_path: str | Path | None = None,
     if not r.is_dir():
         raise ValueError(f"Not a directory: {root}")
     path = Path(projects_path) if projects_path else cfgmod.PROJECTS_PATH
-    return onboard.discover_projects(r, existing=_read_projects(path),
+    return onboard.discover_projects(r, existing=safejson.read_projects(path)[1],
                                      max_depth=max_depth)
 
 

@@ -31,6 +31,7 @@ from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from throughlog.config import BASE_DIR, data_dir, load_config, load_projects
+from throughlog.safejson import UnreadableFile
 from throughlog.schema import (
     FOCUS_SESSION, DEEP_WORK, LONG_RUN, FILE_CHANGE, GIT_COMMIT,
     NARRATION, CLIPBOARD, AGENT_REPORT,
@@ -79,7 +80,7 @@ def read_status(data_dir_path: Path) -> dict[str, Any] | None:
         return None
     try:
         return json.loads(p.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+    except (ValueError, OSError):
         return None
 
 
@@ -1284,7 +1285,7 @@ def read_pull_status(models_dir: Path) -> dict[str, Any] | None:
     read by the settings page so the browser can watch it. Never raises."""
     try:
         return json.loads(_pull_status_path(models_dir).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
 
 
@@ -1992,6 +1993,19 @@ def csrf_ok(headers: Any, form: dict[str, list[str]], token: str) -> bool:
     return bool(token) and secrets.compare_digest(submitted, token)
 
 
+def damaged_settings() -> list[str]:
+    """A message for each settings file that exists but cannot be read."""
+    out: list[str] = []
+    for load in (load_config, load_projects):
+        try:
+            load()
+        except UnreadableFile as exc:
+            out.append(str(exc))
+        except OSError:
+            pass                       # missing is a normal first run
+    return out
+
+
 def _safe_load_projects() -> list[dict[str, Any]]:
     try:
         return load_projects()
@@ -2122,7 +2136,7 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
         def _cfg(self) -> dict[str, Any]:
             try:
                 return load_config()
-            except (FileNotFoundError, json.JSONDecodeError, OSError):
+            except (ValueError, OSError):
                 return {}
 
         def _chart_svg(self) -> str:
@@ -2162,6 +2176,11 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                              error: str = "", note: str = "", recovered: int = 0,
                              code: int = 200) -> None:
             from throughlog import appconfig
+            damaged = damaged_settings()
+            if damaged:            # a form showing defaults would invite saving them
+                self._page("Settings", "".join(_error_card(m) for m in damaged),
+                           active="settings", code=code)
+                return
             cfg = self._cfg()
             plist = _safe_load_projects()
             self._page("Settings",

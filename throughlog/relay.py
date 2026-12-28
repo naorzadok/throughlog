@@ -198,7 +198,7 @@ def build_relay_handler(relay: Relay):
             raw = self.rfile.read(length) if length else b""
             try:
                 return json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
+            except ValueError:
                 return None
 
         def do_GET(self):  # noqa: N802

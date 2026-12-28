@@ -1703,7 +1703,7 @@ def _load_synth_state(journal_dir: Path) -> dict[str, dict[str, Any]]:
     p = journal_dir / SYNTH_STATE_FILE
     try:
         data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
 

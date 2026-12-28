@@ -77,7 +77,7 @@ def load_registry(path: Path | None = None) -> dict[str, Any]:
     registry so the escape hatch (`hf.co/<org>/<repo>`) still works."""
     try:
         return json.loads((path or _REGISTRY_PATH).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return {"default": "", "default_quant": DEFAULT_QUANT, "models": []}
 
 
@@ -419,7 +419,7 @@ def read_serve_status(path: Path | None = None) -> dict[str, Any]:
     re-checked, so a crashed server reads as stopped). Never raises — {} when unknown."""
     try:
         data = json.loads((path or serve_status_path()).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return {}
     if not isinstance(data, dict):
         return {}
