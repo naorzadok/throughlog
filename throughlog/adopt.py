@@ -9,7 +9,7 @@ recovers what is recoverable, and is honest about what is not:
     commits were never really lost; they just never became events. ``git log``
     replays them into the bus, through the normal gate, now that ``repo`` is
     inside the allowlist.
-  * **Focus sessions, narration, clipboard, long-runs — already on disk.**
+  * **Focus sessions, narration, long-runs — already on disk.**
     ``privacy/gate.py::_PATH_GATED`` only path-checks FILE_CHANGE/GIT_COMMIT, so
     these were persisted all along; they were merely unattributed. Nothing needs
     re-capturing — attribution is recomputed from ``projects.json`` on every

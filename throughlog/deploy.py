@@ -173,13 +173,10 @@ def remove_shortcut(*, desktop: bool = True, start_menu: bool = True
     return True, "no shortcut to remove."
 
 
-def _capture_argv(*, tray: bool = False, no_clipboard: bool = False,
-                  no_agents: bool = False, no_git: bool = False,
+def _capture_argv(*, tray: bool = False, no_agents: bool = False, no_git: bool = False,
                   no_shell: bool = False) -> list[str]:
     """The ``-m throughlog.cli ...`` argument vector for the capture task (no interpreter)."""
     argv = ["-m", "throughlog.cli", "tray" if tray else "capture"]
-    if no_clipboard:
-        argv.append("--no-clipboard")
     if no_agents:
         argv.append("--no-agents")
     if no_git:
@@ -196,8 +193,7 @@ def _synthesis_argv(*, no_llm: bool = False) -> list[str]:
     return argv
 
 
-def autostart_argv(*, tray: bool = False, no_clipboard: bool = False,
-                   no_agents: bool = False, no_git: bool = False,
+def autostart_argv(*, tray: bool = False, no_agents: bool = False, no_git: bool = False,
                    no_shell: bool = False) -> list[str]:
     """The ``-m throughlog.cli ...`` argv the at-logon launcher runs (pure / testable).
 
@@ -206,11 +202,8 @@ def autostart_argv(*, tray: bool = False, no_clipboard: bool = False,
     whole product. ``tray=True`` runs the tray front-end instead (visible icon +
     Quit). Either way capture is the same engine; the launcher just picks the host."""
     if tray:
-        return _capture_argv(tray=True, no_clipboard=no_clipboard,
-                             no_agents=no_agents, no_git=no_git, no_shell=no_shell)
+        return _capture_argv(tray=True, no_agents=no_agents, no_git=no_git, no_shell=no_shell)
     argv = ["-m", "throughlog.cli", "up", "--no-browser"]
-    if no_clipboard:
-        argv.append("--no-clipboard")
     if no_agents:
         argv.append("--no-agents")
     if no_git:
@@ -234,16 +227,14 @@ def autostart_shortcut_path() -> Path:
     return _win_startup_dir() / AUTOSTART_SHORTCUT_NAME
 
 
-def _win_autostart_enable(*, tray: bool, no_clipboard: bool,
-                          no_agents: bool, no_git: bool = False,
+def _win_autostart_enable(*, tray: bool, no_agents: bool, no_git: bool = False,
                           no_shell: bool = False) -> tuple[bool, str]:
     lnk = autostart_shortcut_path()
     try:
         lnk.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         return False, f"could not access the Startup folder: {exc}"
-    args = " ".join(autostart_argv(tray=tray, no_clipboard=no_clipboard,
-                                   no_agents=no_agents, no_git=no_git,
+    args = " ".join(autostart_argv(tray=tray, no_agents=no_agents, no_git=no_git,
                                    no_shell=no_shell))
     ps = shortcut_ps1(target=pythonw_exe(), arguments=args, workdir=repo_dir(),
                       lnk_path=str(lnk),
@@ -320,11 +311,9 @@ def build_task_xml(*, command: str, arguments: str, workdir: str, description: s
     )
 
 
-def capture_task_xml(*, tray: bool = False, no_clipboard: bool = False,
-                     no_agents: bool = False, no_git: bool = False,
+def capture_task_xml(*, tray: bool = False, no_agents: bool = False, no_git: bool = False,
                      no_shell: bool = False) -> str:
-    args = " ".join(_capture_argv(tray=tray, no_clipboard=no_clipboard,
-                                  no_agents=no_agents, no_git=no_git,
+    args = " ".join(_capture_argv(tray=tray, no_agents=no_agents, no_git=no_git,
                                   no_shell=no_shell))
     return build_task_xml(
         command=python_exe(), arguments=args, workdir=repo_dir(),
@@ -389,11 +378,9 @@ def launchd_plist(*, label: str, program_args: list[str], workdir: str,
     return "\n".join(body)
 
 
-def capture_plist(*, tray: bool = False, no_clipboard: bool = False,
-                  no_agents: bool = False, no_git: bool = False,
+def capture_plist(*, tray: bool = False, no_agents: bool = False, no_git: bool = False,
                   no_shell: bool = False) -> str:
-    argv = [python_exe(), *_capture_argv(tray=tray, no_clipboard=no_clipboard,
-                                         no_agents=no_agents, no_git=no_git,
+    argv = [python_exe(), *_capture_argv(tray=tray, no_agents=no_agents, no_git=no_git,
                                          no_shell=no_shell)]
     return launchd_plist(label=CAPTURE_LABEL, program_args=argv, workdir=repo_dir(),
                          run_at_load=True, keep_alive=True)
@@ -433,12 +420,10 @@ def cron_line(*, schedule: str, argv: list[str], workdir: str, marker: str,
     return f"{schedule} {cron_command(argv, workdir=workdir, python=python)}  # {marker}"
 
 
-def cron_capture_line(*, tray: bool = False, no_clipboard: bool = False,
-                      no_agents: bool = False, no_git: bool = False,
+def cron_capture_line(*, tray: bool = False, no_agents: bool = False, no_git: bool = False,
                       no_shell: bool = False) -> str:
     return cron_line(schedule="@reboot",
-                     argv=_capture_argv(tray=tray, no_clipboard=no_clipboard,
-                                        no_agents=no_agents, no_git=no_git,
+                     argv=_capture_argv(tray=tray, no_agents=no_agents, no_git=no_git,
                                         no_shell=no_shell),
                      workdir=repo_dir(), marker=CAPTURE_TASK)
 
@@ -567,23 +552,21 @@ def _cron_status(marker: str) -> tuple[bool, str]:
 # =========================================================================== #
 # Public actions (dispatch on platform)
 # =========================================================================== #
-def enable_autostart(*, tray: bool = False, no_clipboard: bool = False,
-                     no_agents: bool = False, no_git: bool = False,
+def enable_autostart(*, tray: bool = False, no_agents: bool = False, no_git: bool = False,
                      no_shell: bool = False) -> tuple[bool, str]:
     plat = _platform()
     if plat == "windows":
         # Startup folder, not Task Scheduler — no elevation required (see the
         # AUTOSTART_SHORTCUT_NAME note). macOS launchd / Linux cron are already
         # per-user (no admin), so those keep their native mechanism.
-        return _win_autostart_enable(tray=tray, no_clipboard=no_clipboard,
-                                     no_agents=no_agents, no_git=no_git,
+        return _win_autostart_enable(tray=tray, no_agents=no_agents, no_git=no_git,
                                      no_shell=no_shell)
     if plat == "macos":
         return _mac_register(CAPTURE_LABEL, capture_plist(
-            tray=tray, no_clipboard=no_clipboard, no_agents=no_agents,
+            tray=tray, no_agents=no_agents,
             no_git=no_git, no_shell=no_shell))
     return _cron_install(cron_capture_line(
-        tray=tray, no_clipboard=no_clipboard, no_agents=no_agents,
+        tray=tray, no_agents=no_agents,
         no_git=no_git, no_shell=no_shell), CAPTURE_TASK)
 
 

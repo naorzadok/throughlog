@@ -1,6 +1,6 @@
 {
   "name": "p4_watched_commit_digest",
-  "description": "Phase 2.2 — a local commit is now captured live, and captures nothing new. Both repos are polled and both produce a commit event; only the tracked one survives, because GIT_COMMIT is path-gated on `repo` and the watcher goes through the same gate as everything else. The survivor keeps subject and body as text, and its patch is digested into +N/-M plus symbol names and then discarded — no diff, no diff_ref, no sidecar. This is the row that proves turning the watcher on is a *coverage* change, not a privacy change.",
+  "description": "Phase 2.2 — a local commit is now captured live, and captures nothing new. Both repos are polled and both produce a commit event; only the tracked one survives, because GIT_COMMIT is path-gated on `repo` and the watcher goes through the same gate as everything else. The survivor keeps subject and body as text, and its patch is digested into +N/-M plus symbol names and then discarded — no diff text is stored. This is the row that proves turning the watcher on is a *coverage* change, not a privacy change.",
   "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
   "diff_policy": {"diff_digest": true, "commit_body": true, "diffstat": true},
   "git_watch": {
@@ -31,7 +31,6 @@
     "persisted_absent": ["diff_ref", "_diff_clean",
                          "this diff line must not survive anywhere",
                          "min(requested, window)"],
-    "sidecar_absent": ["this diff line must not survive anywhere"],
     "redactions_any": ["diff_digested"]
   }
 }

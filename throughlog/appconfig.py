@@ -10,8 +10,8 @@ observable*. This module is the deliberately conservative chokepoint for them:
     tmp-file ``replace`` so a crash never leaves a half-written config (same trick as
     :meth:`throughlog.capture.Supervisor.write_status`).
   * **Known keys only.** Config writes touch a fixed allow-set per section and
-    preserve every other key already on disk (so a UI bug can't drop your relay
-    tokens). Seeds from ``config.example.json`` on first write.
+    preserve every other key already on disk (so a UI bug can't drop your Slack
+    webhook). Seeds from ``config.example.json`` on first write.
   * **Merge-only projects.** :func:`add_project` never edits or deletes an existing
     project (same contract as :func:`throughlog.onboard.init_registry`); it reuses
     :func:`throughlog.onboard.build_project` to infer signals from the folder on disk.
@@ -40,8 +40,7 @@ ALLOWED_LLM = frozenset({"api_key", "model", "base_url", "model_fallback",
 # not a preference: a typo that silently fell back to a cloud-capable chain would defeat
 # the guarantee. An unrecognised value is rejected rather than coerced.
 LLM_MODES = frozenset({"cloud", "local", "hybrid"})
-ALLOWED_PRIVACY = frozenset({"capture_diffs", "clipboard_preview", "diff_max_lines",
-                             "diff_max_bytes", "clipboard_preview_chars",
+ALLOWED_PRIVACY = frozenset({"diff_max_lines", "diff_max_bytes",
                              "allowlist_extra", "ignore_globs",
                              "deny_sensitive_apps", "app_denylist",
                              "diff_digest", "commit_body", "diffstat"})

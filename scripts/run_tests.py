@@ -22,7 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 #: Import names of the packages in pyproject's `[capture]` extra.
-OPTIONAL = ("psutil", "watchdog", "uiautomation", "keyboard", "pyperclip", "pystray", "PIL")
+OPTIONAL = ("psutil", "watchdog", "uiautomation", "keyboard", "pystray", "PIL")
 
 #: Bigger than this and a module is run class by class. Every class still runs.
 SPLIT_BYTES = 50_000

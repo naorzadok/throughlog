@@ -37,7 +37,7 @@ from throughlog.schema import (
     NARRATION, CLIPBOARD, AGENT_REPORT,
 )
 
-DEFAULT_PORT = 8799   # not 8787 — that is the agent-ingest endpoint
+DEFAULT_PORT = 8799   # not 8787, so older agent hooks cannot reach the dashboard by mistake
 
 
 # --------------------------------------------------------------------------- #
@@ -279,10 +279,6 @@ color:var(--mut);border-left:3px solid var(--grey);padding-left:8px}
 .ev.note .evk{border-color:var(--amber)}
 .ev.agent .evk{border-color:#f778ba}
 .ev .evb{font-size:14px}
-.ev .diff{margin-top:4px}
-.ev .diff summary{cursor:pointer;color:var(--mut);font-size:12px}
-.ev .diff pre{margin:6px 0 0;padding:10px;background:var(--panel2);border-radius:6px;
-  overflow:auto;max-height:360px;font:12px ui-monospace,Consolas,monospace;white-space:pre}
 .btn{font:14px inherit;cursor:pointer;color:var(--fg);background:var(--panel2);
 border:1px solid var(--bd);border-radius:8px;padding:8px 14px}
 .btn:hover{border-color:var(--acc)}.btn.primary{background:var(--acc);color:#0b0e14;
@@ -915,8 +911,7 @@ def backfill_project(entry: dict[str, Any], cfg: dict[str, Any],
         ddir = Path(data_dir_path)
         bus = EventBus(ddir / "events",
                        Allowlist([str(r) for r in allowlist_roots(cfg, projects)]),
-                       diff_policy=diff_policy_from(cfg, projects),
-                       diffs_dir=ddir / "diffs")
+                       diff_policy=diff_policy_from(cfg, projects))
         try:
             res = adoptmod.backfill_commits(bus.emit, repos, events_dir=ddir / "events",
                                             project_id=str(entry.get("id", "")))
@@ -927,39 +922,7 @@ def backfill_project(entry: dict[str, Any], cfg: dict[str, Any],
         return 0
 
 
-def read_diff(data_dir_path: Path, ref: str) -> str:
-    """Return the scrubbed sidecar diff for ``ref`` (a sha256), or "" if missing or
-    tampered. The filename IS the content hash, so we re-verify before rendering —
-    a dangling/forged ``diff_ref`` renders nothing rather than arbitrary bytes."""
-    import hashlib
-    if not ref or not re.fullmatch(r"[0-9a-f]{64}", str(ref)):
-        return ""
-    path = Path(data_dir_path) / "diffs" / f"{ref}.patch"
-    try:
-        body = path.read_text(encoding="utf-8")
-    except OSError:
-        return ""
-    if hashlib.sha256(body.encode("utf-8")).hexdigest() != ref:
-        return ""
-    return body
-
-
-def _diff_details(data_dir_path: Path | None, ev: Any) -> str:
-    """A collapsed, injection-safe <details> diff block for an event with a diff_ref
-    (only when capture_diffs was on). Empty string otherwise."""
-    if data_dir_path is None:
-        return ""
-    ref = (getattr(ev, "payload", None) or {}).get("diff_ref")
-    if not ref:
-        return ""
-    body = read_diff(data_dir_path, ref)
-    if not body:
-        return ""
-    return (f'<details class="diff"><summary>diff</summary>'
-            f'<pre>{html.escape(body)}</pre></details>')
-
-
-def _event_row(ev: Any, data_dir_path: Path | None = None) -> str:
+def _event_row(ev: Any) -> str:
     """One raw event, as a row. The unit both the flat list and a block body use."""
     from throughlog.synthesize import summarize_event
     line = (summarize_event(ev) or "").split("\n", 1)[0]
@@ -968,11 +931,10 @@ def _event_row(ev: Any, data_dir_path: Path | None = None) -> str:
     cls = _TYPE_CLASS.get(ev.type, "other")
     return (f'<div class="ev {cls}"><span class="evt">{html.escape(tm)}</span>'
             f'<span class="evk">{html.escape(ev.type)}</span>'
-            f'<span class="evb">{html.escape(text)}'
-            f'{_diff_details(data_dir_path, ev)}</span></div>')
+            f'<span class="evb">{html.escape(text)}</span></div>')
 
 
-def timeline_html(events: list[Any], data_dir_path: Path | None = None) -> str:
+def timeline_html(events: list[Any]) -> str:
     """The raw flat list — every event, in order, nothing folded.
 
     Still reachable at ``?raw=1``, because this *is* the right view for the one
@@ -982,7 +944,7 @@ def timeline_html(events: list[Any], data_dir_path: Path | None = None) -> str:
     if not events:
         return ('<h1>Timeline</h1><section class="card"><p class="empty">No captured '
                 'events yet.</p></section>')
-    rows = [_event_row(ev, data_dir_path) for ev in events]
+    rows = [_event_row(ev) for ev in events]
     return (f'<h1>Timeline <span class="empty" style="font-size:14px">· {len(events)} '
             f'events</span></h1><section class="card"><div class="timeline">'
             f'{"".join(rows)}</div></section>')
@@ -1057,7 +1019,7 @@ def day_shape_html(data_dir_path: Path, date_key: str, days: list[str], *,
                " machine activity</span>" if shape.machine_sec else "")
             + "</p>")
     return journal_view.render_day_shape(
-        fold, row_fn=lambda ev: _event_row(ev, data_dir_path),
+        fold, row_fn=_event_row,
         base_day=f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:]}",
         names=names, expand=expand, nav_html=nav, head_html=head,
         raw_href=f"/timeline?date={date_key}&raw=1")
@@ -1621,8 +1583,7 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         '<p class="empty" style="font-size:13px">The sensitive-app denylist is <b>on</b> '
         'by default, and so is the change summary — it is derived <i>after</i> '
         'scrubbing, so it can only ever describe text that already survived the '
-        'secret filters. Clipboard previews are on but <b>scoped</b> — only what you '
-        'copy inside a tracked project. Keeping the diff text itself stays off. '
+        'secret filters. The text of a change is never stored. '
         'Everything here is scrubbed and size-capped, and none of it leaves your '
         'machine.</p>'
         '<form method="post" action="/settings/privacy">' + _hidden_token(token) +
@@ -1645,15 +1606,6 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
                     bool(priv.get("diff_digest", True))) +
         _checkbox("commit_body", "Keep the body of commit messages",
                   bool(priv.get("commit_body", True))) +
-        _checkbox("capture_diffs",
-                  "Also keep the scrubbed diff text itself (off by default — the "
-                  "summary above is what the journal reads)",
-                  bool(priv.get("capture_diffs"))) +
-        _checkbox("clipboard_preview",
-                  "Keep a scrubbed clipboard preview — only for copies made while a "
-                  "tracked project is in front (a copy from anywhere else is recorded "
-                  "as a kind and a length, never its text)",
-                  bool(priv.get("clipboard_preview", True))) +
         f'<span class="fld"><label for="diff_max_lines">Max diff lines</label>'
         f'<input type="number" id="diff_max_lines" name="diff_max_lines" '
         f'value="{_t(priv.get("diff_max_lines", 400))}"></span>'
@@ -2208,7 +2160,7 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                     plist = projects if projects is not None else _safe_load_projects()
                     if qs.get("raw", [""])[0] in ("1", "true", "yes"):
                         body = timeline_html(
-                            day_events(data_dir_path, date_key, plist), data_dir_path)
+                            day_events(data_dir_path, date_key, plist))
                     else:
                         body = day_shape_html(data_dir_path, date_key, days,
                                               projects=plist, expand=_expand(u),
@@ -2336,10 +2288,8 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                     self._handle_local_stop()
                 elif path == "/settings/privacy":
                     patch = {
-                        "capture_diffs": "capture_diffs" in form,
                         "diff_digest": "diff_digest" in form,
                         "commit_body": "commit_body" in form,
-                        "clipboard_preview": "clipboard_preview" in form,
                         "deny_sensitive_apps": "deny_sensitive_apps" in form,
                         # One term per line. Blank lines are dropped and the box is
                         # allowed to be empty — clearing it must mean "just the shipped

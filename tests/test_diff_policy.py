@@ -7,10 +7,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from throughlog.privacy import diff_policy as dp
 from throughlog.privacy.diff_policy import (
     DiffPolicy, DEFAULT_POLICY, is_secret_file, path_ignored, parse_tlignore,
-    split_diff_by_file, scrub_diff, make_clipboard_preview,
+    split_diff_by_file, scrub_diff,
 )
 
-ON = DiffPolicy(capture_diffs=True)
+ON = DiffPolicy(diff_digest=True)
 
 
 def _diff(*body: str) -> str:
@@ -97,7 +97,6 @@ class ScrubDiff(unittest.TestCase):
     def test_clean_captured(self):
         clean, codes = scrub_diff(_diff('+print("hi")'), ON)
         self.assertIsNotNone(clean)
-        self.assertIn(dp.DIFF_CAPTURED, codes)
         self.assertNotIn(dp.DIFF_SCRUBBED, codes)
         self.assertIn('print("hi")', clean)
 
@@ -130,14 +129,14 @@ class ScrubDiff(unittest.TestCase):
 
     def test_oversized_truncated(self):
         big = _diff(*[f"+line {i}" for i in range(1000)])
-        clean, codes = scrub_diff(big, DiffPolicy(capture_diffs=True, max_lines=50))
+        clean, codes = scrub_diff(big, DiffPolicy(diff_digest=True, max_lines=50))
         self.assertIn(dp.DIFF_TRUNCATED, codes)
         self.assertIn("[diff truncated]", clean)
         self.assertLessEqual(len(clean.splitlines()), 52)
 
     def test_byte_cap(self):
         big = _diff("+" + "x" * 200000)
-        clean, codes = scrub_diff(big, DiffPolicy(capture_diffs=True, max_bytes=1024))
+        clean, codes = scrub_diff(big, DiffPolicy(diff_digest=True, max_bytes=1024))
         self.assertIn(dp.DIFF_TRUNCATED, codes)
         self.assertLessEqual(len(clean.encode("utf-8")), 1024 + 64)
 
@@ -156,32 +155,6 @@ class ScrubDiff(unittest.TestCase):
         for junk in (None, 123, {"a": 1}, ["x"], b"bytes"):
             clean, codes = scrub_diff(junk, ON)  # type: ignore[arg-type]
             self.assertIsNone(clean)
-
-
-class ClipboardPreview(unittest.TestCase):
-    POL = DiffPolicy(capture_diffs=False, clipboard_preview=True, clipboard_preview_chars=20)
-
-    def test_clean_preview(self):
-        prev, codes = make_clipboard_preview("just some normal copied text here", self.POL)
-        self.assertTrue(prev)
-        self.assertEqual(codes, {dp.CLIPBOARD_PREVIEW})
-        self.assertLessEqual(len(prev), 20)
-
-    def test_secret_drops_whole_preview(self):
-        # secret in the FIRST chars
-        prev, codes = make_clipboard_preview("sk-ant-abcdefghij0123456789KLMNOP rest", self.POL)
-        self.assertEqual(prev, "")
-        self.assertEqual(codes, set())
-
-    def test_straddle_secret_beyond_window_drops(self):
-        # the secret sits AFTER the 20-char window; a naive cut would keep the head
-        # clean, but whole-string detection must still drop the preview (V-04).
-        raw = "harmless prefix texttttt password=Zk9secretvalue here"
-        prev, codes = make_clipboard_preview(raw, self.POL)
-        self.assertEqual(prev, "")
-
-    def test_empty(self):
-        self.assertEqual(make_clipboard_preview("", self.POL), ("", set()))
 
 
 if __name__ == "__main__":

@@ -14,7 +14,6 @@ without paying for a disk sync on every file save.
 
 from __future__ import annotations
 
-import hashlib
 import os
 import threading
 import time
@@ -63,7 +62,6 @@ class EventBus:
                  gate_fn: GateFn = default_gate, *,
                  diff_policy: DiffPolicy = DEFAULT_POLICY,
                  app_policy: AppPolicy = DEFAULT_APP_POLICY,
-                 diffs_dir: str | Path | None = None,
                  sync_interval_sec: float = SYNC_INTERVAL_SEC,
                  clock: Callable[[], float] = time.monotonic,
                  fsync: Callable[[int], None] = os.fsync):
@@ -73,10 +71,6 @@ class EventBus:
         self.gate_fn = gate_fn
         self.diff_policy = diff_policy
         self.app_policy = app_policy
-        # Sidecar location is explicit (never derived inside callers' temp dirs) so
-        # the simulator can sandbox it; defaults to a `diffs/` sibling of events/.
-        self._diffs_dir = Path(diffs_dir) if diffs_dir is not None else self.out_dir.parent / "diffs"
-
         self.written = 0
         self.dropped: Counter[str] = Counter()
         self.redactions: Counter[str] = Counter()
@@ -97,8 +91,6 @@ class EventBus:
             self.dropped[result.reason] += 1
             return False
 
-        self._persist_diff(result)        # sidecar + diff_ref (no-op without a diff)
-
         if result.privacy is not None:
             for r in result.privacy.redactions:
                 self.redactions[r] += 1
@@ -106,25 +98,6 @@ class EventBus:
         self._write(_date_key(result.ts_wall), result.to_json())
         self.written += 1
         return True
-
-    def _persist_diff(self, event: NormalizedEvent) -> None:
-        """Move the gate's transient ``_diff_clean`` into a content-addressed sidecar
-        ``<diffs_dir>/<sha256>.patch`` and replace it with a ``diff_ref``. Keyed by
-        content hash (not event_id) so an attacker-supplied/reused id can't mis-point
-        a ref. Any write failure degrades to "no diff" — the event is never dropped,
-        and the transient is popped regardless (to_dict also strips ``_`` keys)."""
-        clean = event.payload.pop("_diff_clean", None)
-        if not clean:
-            return
-        try:
-            sha = hashlib.sha256(clean.encode("utf-8", "replace")).hexdigest()
-            self._diffs_dir.mkdir(parents=True, exist_ok=True)
-            path = self._diffs_dir / f"{sha}.patch"
-            if not path.exists():
-                path.write_text(clean, encoding="utf-8")
-            event.payload["diff_ref"] = sha
-        except OSError:
-            event.payload.pop("diff_ref", None)
 
     def _write(self, date_key: str, line: str) -> None:
         with self._lock:

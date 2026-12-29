@@ -16,14 +16,14 @@ thin-log discipline apply uniformly. This adapter is the deterministic intake:
 **Trust is split by transport, and only here.** A report read from the local drop
 folder is first-party — the folder is a filesystem path only local processes can
 write, so your own Claude Code hook clears the same bar the commit watcher does,
-and the gate lets it keep a body and a derived digest. A report that arrived over
-the HTTP endpoint below (or the relay, or sync) is an anonymous sender and stays
-fully stripped. The distinction is made by the *caller* passing ``first_party``;
+and the gate lets it keep a body and a derived digest. A report from anywhere else
+is an anonymous sender and stays fully stripped; ThroughLog itself opens no network
+address for reports. The distinction is made by the *caller* passing ``first_party``;
 nothing in the report influences it, because the sender is exactly who must not
 get a vote. Before this split, a local hook was treated identically to a stranger
 on the network, which quietly defeated the product's own agent-oversight goal.
 
-Nothing here calls an LLM. The live driver (drop folder + a stdlib HTTP endpoint)
+Nothing here calls an LLM. The live driver (the drop folder)
 lazily uses only the standard library.
 """
 
@@ -94,7 +94,7 @@ def ingest_report(raw: dict, *, now: str | None = None,
 
     ``first_party`` says the report came in over a **local** transport — today that
     means the drop folder, a filesystem path only local processes can write. It
-    defaults to False so every other caller (the HTTP endpoint here, the relay, a
+    defaults to False so every other caller (a shared folder, a
     future one nobody has written yet) is untrusted without having to remember to
     say so. It is a *transport* fact, decided by the caller: nothing in ``raw``
     influences it, which is the point — the sender is precisely who must not get a
@@ -133,7 +133,7 @@ def ingest_report(raw: dict, *, now: str | None = None,
 
 
 # --------------------------------------------------------------------------- #
-# Live driver — drop folder + stdlib HTTP endpoint (no third-party deps).
+# Live driver — the drop folder (no third-party deps).
 # --------------------------------------------------------------------------- #
 def ingest_drop_folder(emitter, folder, *, cfg: AgentIngestConfig | None = None,
                        archive=None, first_party: bool = True) -> int:
@@ -193,34 +193,3 @@ def watch_drop_folder_live(emitter, folder, *, stop=None, interval_sec: float = 
             stop.wait(interval_sec)
     except KeyboardInterrupt:
         return
-
-
-def serve_http(emitter, *, host: str = "127.0.0.1", port: int = 8787,
-               cfg: AgentIngestConfig | None = None):
-    """A tiny stdlib HTTP endpoint: agents POST a JSON report to /report.
-
-    Never first-party, even bound to 127.0.0.1: anything that can open a socket can
-    post here, including a page in a browser, so the sender is not identifiable the
-    way a writer to a local folder is."""
-    import json
-    from http.server import BaseHTTPRequestHandler, HTTPServer
-
-    class _Handler(BaseHTTPRequestHandler):
-        def do_POST(self):  # noqa: N802
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length) if length else b"{}"
-            try:
-                raw = json.loads(body)
-            except json.JSONDecodeError:
-                self.send_response(400)
-                self.end_headers()
-                return
-            ev = ingest_report(raw, cfg=cfg)
-            emitter.emit(ev)
-            self.send_response(202 if ev.trust != "rejected" else 422)
-            self.end_headers()
-
-        def log_message(self, *args):  # silence default stderr logging
-            pass
-
-    return HTTPServer((host, port), _Handler)

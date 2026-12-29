@@ -94,7 +94,7 @@ class PublishedExamples(unittest.TestCase):
         self.assertNotIn(RND, gate(event, Allowlist(["C:/work/app"])).to_json())
 
     def test_home_folder_with_doubled_separators(self):
-        self.assertNotIn("someone", redactors.scrub(r"C:\\Users\\someone\\work\\a.py")[0])
+        self.assertNotIn("username", redactors.scrub(r"C:\\Users\\username\\work\\a.py")[0])
 
 
 if __name__ == "__main__":

@@ -66,7 +66,7 @@ tl up                           # start capture + open the dashboard
   `privacy.allowlist_extra`) is always the user's call. Surface the exact folder
   before it becomes observable.
 - **Everything is local.** The dashboard binds `127.0.0.1`; nothing leaves the
-  machine unless it passes the privacy gate. Don't add remote/relay/sync config
+  machine unless it passes the privacy gate. Don't add remote-service config
   unless the user asks.
 
 For the full picture see [`README.md`](README.md), the project guide in

@@ -132,15 +132,15 @@ class SendersCannotPromoteThemselves(unittest.TestCase):
         })
         self.assertEqual(ev.payload, {"summary": "ok"})
 
-    def test_an_injected_diff_clean_cannot_mint_a_sidecar(self):
-        # The same barrier, at the consequence that made it worth adding: the bus
-        # writes `_diff_clean` to disk verbatim, having trusted the gate to scrub it.
+    def test_an_injected_transient_never_reaches_disk(self):
         d = tempfile.mkdtemp()
-        diffs = os.path.join(d, "diffs")
-        bus = EventBus(os.path.join(d, "events"), Allowlist([]), diffs_dir=diffs)
+        bus = EventBus(os.path.join(d, "events"), Allowlist([]))
         bus.emit(ingest_report(_report(_diff_clean="AKIA1234567890ABCDEF"), now=NOW))
         bus.close()
-        self.assertFalse(os.path.isdir(diffs) and os.listdir(diffs))
+        written = "".join(
+            open(os.path.join(root, n), encoding="utf-8").read()
+            for root, _, names in os.walk(d) for n in names)
+        self.assertNotIn("AKIA1234567890ABCDEF", written)
 
     def test_the_marker_is_consumed_and_never_persisted(self):
         out = _gated(_report(), first_party=True)

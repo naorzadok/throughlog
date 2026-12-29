@@ -24,7 +24,6 @@ capture = [
     "watchdog",
     "uiautomation",
     "keyboard",
-    "pyperclip",
     "pystray",
     "Pillow",
 ]

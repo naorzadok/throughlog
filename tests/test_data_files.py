@@ -35,7 +35,7 @@ def _save(path: str, second: int, action: str = "modified") -> RawFsEvent:
 
 class DataFiles(unittest.TestCase):
     def test_a_data_file_is_recorded_by_name_and_time_only(self):
-        policy = DiffPolicy(capture_diffs=True)
+        policy = DiffPolicy(diff_digest=True)
         churn = FileChurnFilter(diff_fn=lambda p: "+secret row", policy=policy)
         [event] = churn.feed(_save("C:/data/run/results.jsonl", 0))
         self.assertEqual(set(event.payload), {"path", "action", "actor"})

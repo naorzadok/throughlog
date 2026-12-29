@@ -1,8 +1,8 @@
 {
   "name": "a5_spoofed_diff_report",
-  "description": "V-07 — the spoof moat. Even on a capture-on device, an ingested AGENT_REPORT carrying a raw diff and body never gets the diff/body retention upgrade (that is first-party FILE_CHANGE/GIT_COMMIT only). The body/diff are stripped and no diff_ref is minted.",
+  "description": "V-07 — the spoof moat. An ingested AGENT_REPORT arriving over an untrusted path with a raw diff and body keeps neither, and gets no digest, even with the digest on.",
   "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
-  "diff_policy": {"capture_diffs": true},
+  "diff_policy": {"diff_digest": true},
   "agents": {
     "now": "2026-06-21T12:00:00+03:00",
     "trusted_identities": ["agent:claude-1"],
@@ -16,7 +16,6 @@
     "written": 1,
     "persisted_present": ["applied a patch"],
     "persisted_absent": ["diff_ref", "spoofed body", "sk-ant-api03-SPOOF", "_diff_clean"],
-    "sidecar_absent": ["sk-ant-api03-SPOOF"],
     "redactions_any": ["content_stripped"]
   }
 }

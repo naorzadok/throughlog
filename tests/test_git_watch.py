@@ -187,7 +187,7 @@ class DetailReads(unittest.TestCase):
 
     def test_the_digest_toggle_alone_is_enough_to_ask_for_the_patch(self):
         # diff_digest keeps only derived structure, but it still needs the patch to
-        # derive it from — so the read happens even with capture_diffs off.
+        # derive it from — so the read happens with the digest switch alone.
         ev, git = self._poll(dp.DiffPolicy(diff_digest=True))
         self.assertTrue(git.asked_for("--patch"))
         self.assertIn("diff", ev.payload)
@@ -200,7 +200,8 @@ class DetailReads(unittest.TestCase):
 
     def test_commit_wants_maps_the_policy(self):
         self.assertEqual(fs_git.commit_wants(dp.DEFAULT_POLICY), (False, False, False))
-        self.assertEqual(fs_git.commit_wants(dp.DiffPolicy(capture_diffs=True)),
+        self.assertEqual(fs_git.commit_wants(dp.DiffPolicy(
+            commit_body=True, diffstat=True, diff_digest=True)),
                          (True, True, True))
         self.assertEqual(fs_git.commit_wants(None), (False, False, False))
 

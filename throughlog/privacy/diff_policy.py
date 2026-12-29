@@ -1,24 +1,25 @@
-"""Diff-capture policy + sanitizers — the opt-in, default-OFF machinery that lets
-the privacy gate keep a scrubbed, size-capped file diff instead of stripping it.
+"""Diff policy + sanitizers — the machinery that lets the privacy gate describe a
+code change (names and counts, commit body, diffstat) without storing the diff.
 
 Pure, stdlib-only, deterministic, simulator-testable. Imported by the gate, the
-fs/git adapter, config, the simulator and tests. The git shell-out itself lives in
-``sources/fs_git`` (the thin live driver); everything here is dependency-free logic.
+commit watcher, config, the simulator and tests.
 
-Three layers of "never diff this":
-  1. git's own ``.gitignore`` — free, because diffs come from ``git diff``, which
-     never shows ignored or untracked files;
+Three layers of "never read this":
+  1. git's own ``.gitignore`` — free, because diffs come from git, which never
+     shows ignored or untracked files;
   2. a hardcoded **secrets-file denylist** (:func:`is_secret_file`), enforced even
      for *tracked* files because git will happily diff a committed ``.env``;
-  3. **user globs** — per-project ``signals.ignore_globs`` and/or a repo-root
-     ``.tlignore`` (:func:`path_ignored` / :func:`parse_tlignore`).
+  3. **user globs** — per-project ``signals.ignore_globs`` and
+     ``privacy.ignore_globs``, plus a repo-root ``.tlignore``
+     (:func:`path_ignored`, :func:`parse_tlignore`).
 
 The sanitizer (:func:`scrub_diff`) caps size *first* (so a huge diff can't DoS the
 regexes), suppresses binary blobs and private-key blocks whole, scrubs every line
 through :mod:`throughlog.privacy.redactors`, drops any line that still looks credential-
-shaped, and returns the cleaned diff with a set of audit codes. It NEVER raises —
-any failure degrades to ``(None, [...])`` ("no diff"), so a malformed diff can never
-crash the gate (the system's never-drop/never-crash invariant).
+shaped, and returns the cleaned text with a set of audit codes. The gate only reads
+that text to derive the digest. It NEVER raises — any failure degrades to
+``(None, [...])`` ("no diff"), so a malformed diff can never crash the gate (the
+system's never-drop/never-crash invariant).
 """
 
 from __future__ import annotations
@@ -34,10 +35,8 @@ from throughlog.privacy import redactors
 # --- Tunables (defaults; overridable via config -> DiffPolicy) ---------------
 DEFAULT_MAX_LINES = 400
 DEFAULT_MAX_BYTES = 65536
-DEFAULT_PREVIEW_CHARS = 256
 
 # Audit/redaction codes stamped onto Privacy.redactions (sorted at the gate).
-DIFF_CAPTURED = "diff_captured"
 DIFF_SCRUBBED = "diff_scrubbed"
 DIFF_TRUNCATED = "diff_truncated"
 DIFF_BINARY_SUPPRESSED = "diff_binary_suppressed"
@@ -46,12 +45,6 @@ DIFF_ERROR_SUPPRESSED = "diff_error_suppressed"
 DIFF_DIGESTED = "diff_digested"
 COMMIT_BODY_CAPTURED = "commit_body_captured"
 DIFFSTAT_CAPTURED = "diffstat_captured"
-CLIPBOARD_PREVIEW = "clipboard_preview"
-# The preview was switched on, but the copy did not happen inside a tracked
-# project, so none was kept. Stamped rather than left silent because "no preview"
-# has two very different causes — the feature is off, or the feature is on and
-# the scope refused this copy — and only the audit trail can tell them apart.
-CLIPBOARD_OUT_OF_SCOPE = "clipboard_out_of_scope"
 # An agent report arrived carrying gate-derived keys it cannot have earned
 # (`diff_digest`, `diff_ref`, ...). They were discarded; a first-party report has
 # its digest re-derived afterwards from a diff this gate scrubbed itself.
@@ -71,44 +64,23 @@ class DiffPolicy:
 
     Frozen because capture is multi-threaded (``ThreadSafeEmitter``); a shared
     immutable policy is safe to read from every source thread. The default
-    instance (:data:`DEFAULT_POLICY`) captures nothing — so the gate strips diffs
-    exactly as it did before this feature existed.
+    instance (:data:`DEFAULT_POLICY`) keeps nothing — so the gate strips diffs
+    and bodies.
+
+    Everything here retains *derived structure* or commit text, never diff text:
+    the digest is names + counts, derived after the scrub.
     """
-    capture_diffs: bool = False
     max_lines: int = DEFAULT_MAX_LINES
     max_bytes: int = DEFAULT_MAX_BYTES
     ignore_globs: tuple[str, ...] = ()
-    clipboard_preview: bool = False
-    clipboard_preview_chars: int = DEFAULT_PREVIEW_CHARS
-    # Retention of *derived structure* rather than of content. Separable from
-    # capture_diffs on purpose: the digest (names + counts, never a code line) is
-    # what the journal can actually read, and it is derived post-scrub, so it can
-    # be on by default while keeping the scrubbed diff itself stays opt-in.
     diff_digest: bool = False
     commit_body: bool = False
     diffstat: bool = False
 
     @property
-    def wants_body(self) -> bool:
-        """Whether the commit message body may be retained.
-
-        ``capture_diffs`` implies it because it was the *only* switch before these
-        fields existed — an existing config that turned diffs on must keep getting
-        the body it already had, rather than silently losing it to a new default.
-        """
-        return self.capture_diffs or self.commit_body
-
-    @property
-    def wants_diffstat(self) -> bool:
-        return self.capture_diffs or self.diffstat
-
-    @property
     def diff_aware(self) -> bool:
-        """Whether the gate's opt-in diff step does anything at all. With
-        :data:`DEFAULT_POLICY` this is False, which is what keeps the gate
-        byte-identical to before any of this existed."""
-        return bool(self.capture_diffs or self.diff_digest
-                    or self.commit_body or self.diffstat)
+        """Whether the gate's opt-in diff step does anything at all."""
+        return bool(self.diff_digest or self.commit_body or self.diffstat)
 
 
 DEFAULT_POLICY = DiffPolicy()
@@ -146,7 +118,7 @@ def is_secret_file(path: str) -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# Layer 3 — user globs (config ignore_globs + repo-root .tlignore)
+# Layer 3 — user globs (config + per-project ignore_globs)
 # --------------------------------------------------------------------------- #
 def _posix_rel(path: str) -> str:
     """Lowercased POSIX-style relative path for glob matching."""
@@ -344,30 +316,8 @@ def scrub_diff(diff: str, policy: DiffPolicy) -> tuple[str | None, list[str]]:
         if not result.strip():
             return None, sorted(codes)
 
-        codes.add(DIFF_CAPTURED)
         if changed:
             codes.add(DIFF_SCRUBBED)
         return result, sorted(codes)
     except Exception:
         return None, [DIFF_ERROR_SUPPRESSED]
-
-
-# --------------------------------------------------------------------------- #
-# Clipboard preview (Feature D) — capped, scrubbed, secret-safe
-# --------------------------------------------------------------------------- #
-def make_clipboard_preview(raw: str, policy: DiffPolicy) -> tuple[str, set[str]]:
-    """A capped, scrubbed clipboard preview — or ``("", set())`` if it would risk a
-    secret. V-04: secret detection runs over the WHOLE clipboard (not just the
-    window), and if anything secret-shaped is present the preview is dropped
-    entirely — so a token straddling the cut can never leave a fragment behind.
-    """
-    if not raw:
-        return "", set()
-    _, secrets = redactors.redact_secrets(raw)
-    if secrets or redactors.is_credential_shaped(raw):
-        return "", set()
-    window = raw[: max(0, policy.clipboard_preview_chars)]
-    cleaned, _ = redactors.scrub(window)
-    if not cleaned.strip():
-        return "", set()
-    return cleaned, {CLIPBOARD_PREVIEW}

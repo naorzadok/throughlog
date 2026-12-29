@@ -1,6 +1,6 @@
 {
   "name": "p6_agent_local_hook_digest",
-  "description": "Phase 2.4 — the first half of the transport trust split. The SAME report as p7, ingested from the LOCAL DROP FOLDER instead of over the network: your own Claude Code hook writing to a filesystem path only local processes can write. It now earns what a local commit earns — a scrubbed body and a structural diff_digest naming the symbols it touched. Everything else still holds: the diff text itself is never persisted (digest-only policy, so no diff_ref and no sidecar), and the committed API key is scrubbed by the same redactors, because the digest is derived AFTER the scrub and cannot see anything the scrub removed.",
+  "description": "Phase 2.4 — the first half of the transport trust split. The SAME report as p7, ingested from the LOCAL DROP FOLDER instead of over the network: your own Claude Code hook writing to a filesystem path only local processes can write. It now earns what a local commit earns — a scrubbed body and a structural diff_digest naming the symbols it touched. Everything else still holds: the diff text itself is never persisted, and the committed API key is scrubbed by the same redactors, because the digest is derived AFTER the scrub and cannot see anything the scrub removed.",
   "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
   "diff_policy": {"diff_digest": true, "commit_body": true},
   "agents": {

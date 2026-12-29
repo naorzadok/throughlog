@@ -56,51 +56,6 @@ class MarkdownRenderer(unittest.TestCase):
 # --------------------------------------------------------------------------- #
 # status_badge — live / paused / offline / not-running
 # --------------------------------------------------------------------------- #
-class DiffRendering(unittest.TestCase):
-    """read_diff verifies the content hash; timeline_html renders a collapsed,
-    injection-safe <details> diff only when a valid diff_ref resolves."""
-
-    def _write_diff(self, data_dir: Path, body: str) -> str:
-        import hashlib
-        ref = hashlib.sha256(body.encode("utf-8")).hexdigest()
-        d = data_dir / "diffs"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / f"{ref}.patch").write_text(body, encoding="utf-8")
-        return ref
-
-    def test_read_diff_roundtrip_and_missing(self):
-        with tempfile.TemporaryDirectory() as d:
-            dd = Path(d)
-            ref = self._write_diff(dd, "+ok line\n")
-            self.assertEqual(server.read_diff(dd, ref), "+ok line\n")
-            self.assertEqual(server.read_diff(dd, "deadbeef" * 8), "")  # missing
-            self.assertEqual(server.read_diff(dd, "not-a-hash"), "")    # malformed ref
-
-    def test_read_diff_rejects_tampered_sidecar(self):
-        with tempfile.TemporaryDirectory() as d:
-            dd = Path(d)
-            ref = self._write_diff(dd, "+original\n")
-            (dd / "diffs" / f"{ref}.patch").write_text("+TAMPERED\n", encoding="utf-8")
-            self.assertEqual(server.read_diff(dd, ref), "")            # hash mismatch
-
-    def test_timeline_renders_escaped_diff(self):
-        with tempfile.TemporaryDirectory() as d:
-            dd = Path(d)
-            body = '+evil = "<script>alert(1)</script>"\n'
-            ref = self._write_diff(dd, body)
-            ev = make_event(FILE_CHANGE, kind="fs", adapter="fs_git",
-                            payload={"path": "throughlog/app.py", "diff_ref": ref})
-            out = server.timeline_html([ev], dd)
-            self.assertIn("<details", out)
-            self.assertNotIn("<script>alert(1)</script>", out)        # escaped
-            self.assertIn("&lt;script&gt;", out)
-
-    def test_timeline_without_data_dir_has_no_diff(self):
-        ev = make_event(FILE_CHANGE, kind="fs", adapter="fs_git",
-                        payload={"path": "x", "diff_ref": "a" * 64})
-        self.assertNotIn("<details", server.timeline_html([ev]))
-
-
 # --------------------------------------------------------------------------- #
 # The Timeline day page � the driver half: which day, whose events.
 # --------------------------------------------------------------------------- #
@@ -161,7 +116,7 @@ class TimelineDayPage(unittest.TestCase):
             d = self._store(Path(t), "20260809")
             evs = server.day_events(d, "20260809", [])
             self.assertEqual(len(evs), 1)
-            self.assertNotIn('class="ribbon"', server.timeline_html(evs, d))
+            self.assertNotIn('class="ribbon"', server.timeline_html(evs))
 
 
 class PurgedDayStillDraws(unittest.TestCase):

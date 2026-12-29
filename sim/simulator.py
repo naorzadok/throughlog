@@ -35,7 +35,7 @@ from throughlog.sources.agent_ingest import (              # noqa: E402
     ingest_report, AgentIngestConfig,
 )
 from throughlog.sources.intent_bridge import (             # noqa: E402
-    make_narration, ClipboardCapture,
+    make_narration,
 )
 from throughlog.timeline import reconcile                  # noqa: E402
 
@@ -205,7 +205,7 @@ def _run_agents(spec: dict, bus: EventBus) -> None:
     """Ingest declarative agent reports (validate -> trust) into the bus.
 
     ``first_party`` (default false) picks the transport: false is the network path
-    (HTTP endpoint / relay), true is the local drop folder. It is a property of the
+    (anything untrusted), true is the local drop folder. It is a property of the
     *row*, never of a report, which is what makes the pair of scenarios meaningful —
     the same report over the two transports must land differently.
     """
@@ -240,19 +240,12 @@ def _run_narration(spec: dict, bus: EventBus) -> None:
 
 
 def _run_clipboard(spec: dict, bus: EventBus) -> None:
-    """De-dup clipboard captures and let the gate type/redact them.
-
-    ``focus_path`` — per capture, or once for the block — is where the copy
-    happened: the transient the live adapter derives from the focused window, and
-    the thing the gate scopes the optional preview to. A row that omits it is
-    modelling a copy the focus probe could not place, which must not earn a preview.
-    """
-    cap = ClipboardCapture()
-    default = spec.get("focus_path")
+    """Offer stored-style clipboard events to the gate, which refuses them all."""
     for clip in spec.get("captures", []):
-        ev = cap.observe(clip["text"], clip["ts"], clip.get("focus_path", default))
-        if ev is not None:
-            bus.emit(ev)
+        bus.emit(NormalizedEvent.from_dict({
+            "type": "CLIPBOARD", "ts_wall": clip["ts"],
+            "source": {"adapter": "clipboard", "identity": "dev", "kind": "human"},
+            "payload": {"preview": clip["text"]}}))
 
 
 def run_scenario(scn: dict) -> tuple[bool, list[str]]:
@@ -264,9 +257,6 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
     allow = Allowlist(scn.get("allowlist", []))
     out = Path(tempfile.mkdtemp(prefix="sal_sim_"))
     try:
-        # Sandbox the diff sidecar INSIDE the scenario temp dir (never the shared
-        # system-temp root) so sidecars are isolated, cleaned, and visible to the
-        # sidecar leak-scan below.
         diff_policy = DiffPolicy(**scn.get("diff_policy", {}))
         # Resolved the same way `config.app_policy_from` does, so a scenario that only
         # says `{"enabled": true}` exercises the *shipped* denylist rather than a
@@ -278,9 +268,7 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
             procs, titles = resolve_denylist(ap_spec.get("denylist", []))
             app_policy = AppPolicy(enabled=bool(ap_spec.get("enabled", True)),
                                    processes=procs, titles=titles)
-        diffs_dir = out / "diffs"
-        bus = EventBus(out, allow, diff_policy=diff_policy, app_policy=app_policy,
-                       diffs_dir=diffs_dir)
+        bus = EventBus(out, allow, diff_policy=diff_policy, app_policy=app_policy)
         for raw in scn.get("events", []):
             rec = dict(raw)
             rec.setdefault("schema_version", 2)
@@ -312,18 +300,13 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
                 text += line + "\n"
                 persisted.append(json.loads(line))
 
-        sidecar_text = ""
-        if diffs_dir.is_dir():
-            for f in sorted(diffs_dir.glob("*.patch")):
-                sidecar_text += f.read_text(encoding="utf-8") + "\n"
-
-        return _check(scn.get("expect", {}), bus, persisted, text, sidecar_text, msgs), msgs
+        return _check(scn.get("expect", {}), bus, persisted, text, msgs), msgs
     finally:
         shutil.rmtree(out, ignore_errors=True)
 
 
 def _check(expect: dict, bus: EventBus, persisted: list[dict], text: str,
-           sidecar_text: str, msgs: list[str]) -> bool:
+           msgs: list[str]) -> bool:
     ok = True
 
     if "written" in expect and bus.written != expect["written"]:
@@ -344,19 +327,6 @@ def _check(expect: dict, bus: EventBus, persisted: list[dict], text: str,
         if sub in text:
             ok = False
             msgs.append(f"LEAK — substring present in output: {sub!r}")
-
-    # Diff sidecars (data/diffs/*.patch) — the leak-scan MUST cover these, or a diff
-    # secret would be invisible to persisted_absent (it lives in the sidecar, not the
-    # thin-log).
-    for sub in expect.get("sidecar_present", []):
-        if sub not in sidecar_text:
-            ok = False
-            msgs.append(f"expected substring missing from diff sidecar: {sub!r}")
-
-    for sub in expect.get("sidecar_absent", []):
-        if sub in sidecar_text:
-            ok = False
-            msgs.append(f"LEAK — substring present in diff sidecar: {sub!r}")
 
     if "redactions_any" in expect:
         seen: set[str] = set()

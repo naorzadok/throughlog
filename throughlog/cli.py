@@ -31,6 +31,7 @@ from throughlog.schema import GIT_COMMIT, NormalizedEvent
 from throughlog.categorize import categorize_events
 from throughlog.config import (
     load_config, load_projects, data_dir, diff_policy_from, synthesis_options_from, BASE_DIR,
+    removed_settings_notice,
 )
 
 
@@ -260,7 +261,7 @@ def _catch_up(cfg: dict[str, Any], ddir: Path, projects: list[dict[str, Any]],
     def run_day(path: Path, sizes: dict[str, int], day_client: Any) -> synthesize.SynthesisRun:
         return run_pipeline(gather_events([path]), projects, journal_dir=journal_dir,
                             client=day_client, today=today, options=options,
-                            use_commit_bodies=diff_policy_from(cfg, projects).wants_body,
+                            use_commit_bodies=diff_policy_from(cfg, projects).commit_body,
                             day_sizes=sizes, catch_up=True)
 
     try:
@@ -370,7 +371,7 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
     try:
         res = run_pipeline(events, projects, journal_dir=journal_dir,
                            client=client, today=today, options=options,
-                           use_commit_bodies=diff_policy_from(cfg, projects).wants_body,
+                           use_commit_bodies=diff_policy_from(cfg, projects).commit_body,
                            day_sizes=sizes or None)
     except Exception as exc:                    # noqa: BLE001 — must not vanish silently
         import traceback
@@ -514,7 +515,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
 
     Two halves, because untracked work fails at two different layers. Commits were
     never captured but git still has them, so they are replayed through the bus.
-    Focus/narration/clipboard *were* captured all along (the gate path-checks only
+    Focus and narration *were* captured all along (the gate path-checks only
     FILE_CHANGE/GIT_COMMIT) but belonged to no project — and attribution is
     recomputed from projects.json on every synthesize run, so re-running synthesis
     over the affected days is the whole fix. Working-tree churn from before adoption
@@ -569,8 +570,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     if repos:
         roots = cfgmod.allowlist_roots(cfg, projects)
         bus = EventBus(events_dir, Allowlist([str(r) for r in roots]),
-                       diff_policy=cfgmod.diff_policy_from(cfg, projects),
-                       diffs_dir=ddir / "diffs")
+                       diff_policy=cfgmod.diff_policy_from(cfg, projects))
         try:
             res = adoptmod.backfill_commits(
                 bus.emit, repos, events_dir=events_dir,
@@ -624,7 +624,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
         today = f"{day[:4]}-{day[4:6]}-{day[6:8]}" if len(day) == 8 else day
         run_pipeline(events, projects, journal_dir=journal_dir,
                      client=client, today=today, options=options,
-                     use_commit_bodies=diff_policy_from(cfg, projects).wants_body)
+                     use_commit_bodies=diff_policy_from(cfg, projects).commit_body)
         hit = sum(1 for e in events
                   if e.attribution and e.attribution.project_id in
                   {p.get("id") for p in targets})
@@ -821,8 +821,7 @@ def cmd_up(args: argparse.Namespace) -> int:
     if not args.no_capture:
         try:
             from throughlog.capture import build_runtime
-            rt = build_runtime(enable_clipboard=not args.no_clipboard,
-                               enable_agents=not args.no_agents,
+            rt = build_runtime(enable_agents=not args.no_agents,
                                enable_git=not args.no_git,
                                enable_shell=not args.no_shell,
                                heartbeat_sec=args.heartbeat, cfg=cfg,
@@ -1044,59 +1043,12 @@ def cmd_pull(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_relay(args: argparse.Namespace) -> int:
-    """Run the self-hostable cloud relay (multi-account agent + sync endpoint)."""
-    from throughlog import relay
-    from throughlog import config as cfgmod
-    cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
-    registry = relay.AccountRegistry.from_config(cfg)
-    store_root = Path(args.store) if args.store else (cfgmod.data_dir(cfg) / "relay")
-    relay.serve(host=args.host, port=args.port, store_root=store_root, registry=registry)
-    return 0
-
-
-def cmd_sync(args: argparse.Namespace) -> int:
-    """Push gated events to the relay, or pull the account's events back."""
-    import os
-    from throughlog import sync as syncmod
-    from throughlog import config as cfgmod
-    cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
-    scfg = cfg.get("sync", {}) or {}
-    endpoint = args.endpoint or os.environ.get("TL_RELAY_ENDPOINT") or scfg.get("endpoint")
-    token = args.token or os.environ.get("TL_TOKEN") or scfg.get("token")
-    if not endpoint or not token:
-        print("[tl] sync needs --endpoint and --token (or $TL_RELAY_ENDPOINT / "
-              "$TL_TOKEN / config sync.*).")
-        return 1
-
-    if args.action == "push":
-        from throughlog.timeline import load_jsonl
-        from throughlog.schema import NormalizedEvent
-        events_dir = cfgmod.data_dir(cfg) / "events"
-        files = [events_dir / f"{args.date}.jsonl"] if args.date \
-            else sorted(events_dir.glob("*.jsonl"))
-        events: list[Any] = []
-        for f in files:
-            if f.exists():
-                events.extend(NormalizedEvent.from_dict(d) for d in load_jsonl(f))
-        res = syncmod.push(endpoint, token, events)
-        print(f"[tl] sync push: {'ok' if res.ok else 'FAILED'} "
-              f"sent={res.sent} blocked={res.blocked} {res.error}".rstrip())
-        return 0 if res.ok else 1
-
-    res = syncmod.pull(endpoint, token, since=args.since)
-    n = len((res.body or {}).get("events", [])) if res.ok else 0
-    print(f"[tl] sync pull: {'ok' if res.ok else 'FAILED'} events={n} {res.error}".rstrip())
-    return 0 if res.ok else 1
-
-
 def cmd_capture(args: argparse.Namespace) -> int:
     """Run the live capture supervisor until Ctrl+C."""
     from throughlog.capture import run_capture
     from throughlog.lock import AlreadyRecording
     try:
-        run_capture(enable_clipboard=not args.no_clipboard,
-                    enable_agents=not args.no_agents,
+        run_capture(enable_agents=not args.no_agents,
                     enable_git=not args.no_git,
                     enable_shell=not args.no_shell,
                     hotkeys=not args.no_hotkeys,
@@ -1112,8 +1064,7 @@ def cmd_tray(args: argparse.Namespace) -> int:
     from throughlog.lock import AlreadyRecording
     from throughlog.tray import run_tray
     try:
-        run_tray(enable_clipboard=not args.no_clipboard,
-                 enable_agents=not args.no_agents,
+        run_tray(enable_agents=not args.no_agents,
                  enable_git=not args.no_git,
                  enable_shell=not args.no_shell,
                  heartbeat_sec=args.heartbeat)
@@ -1129,7 +1080,7 @@ def cmd_autostart(args: argparse.Namespace) -> int:
     from throughlog import deploy
     if args.action == "enable":
         ok, out = deploy.enable_autostart(
-            tray=args.tray, no_clipboard=args.no_clipboard, no_agents=args.no_agents,
+            tray=args.tray, no_agents=args.no_agents,
             no_git=args.no_git, no_shell=args.no_shell)
         if ok:
             kind = "tray" if args.tray else "headless app"
@@ -1495,7 +1446,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
     if want(args.start, "Start ThroughLog now (open the dashboard)?"):
         ns = argparse.Namespace(
             host="127.0.0.1", port=None, journal_dir=None, data=None,
-            no_capture=False, no_clipboard=False, no_agents=False, no_git=False,
+            no_capture=False, no_agents=False, no_git=False,
             no_shell=False, no_browser=False, heartbeat=30.0)
         return cmd_up(ns)
     print("[tl] Start the app any time with `tl up`.")
@@ -1505,6 +1456,23 @@ def cmd_setup(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 # Parser
 # --------------------------------------------------------------------------- #
+def _accept_removed_flags(parser: argparse.ArgumentParser) -> None:
+    """``--no-clipboard`` does nothing now, but autostart launchers written by an
+    earlier version still pass it, and they must keep starting."""
+    parser.add_argument("--no-clipboard", action="store_true", help=argparse.SUPPRESS)
+
+
+def _name_removed_settings() -> None:
+    """Say once that settings of removed features are being ignored."""
+    try:
+        config = load_config()
+    except Exception:          # absent, or unreadable: whoever needs it reports that
+        return
+    notice = removed_settings_notice(config)
+    if notice:
+        print(f"[tl] {notice}", file=sys.stderr)
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="tl", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1661,7 +1629,7 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--data", help="data directory (default: config paths.data_dir)")
     up.add_argument("--no-capture", action="store_true",
                     help="dashboard only — do not start live capture")
-    up.add_argument("--no-clipboard", action="store_true", help="disable the clipboard source")
+    _accept_removed_flags(up)
     up.add_argument("--no-agents", action="store_true", help="disable the agent drop-folder source")
     up.add_argument("--no-git", action="store_true", help="disable the local commit watcher")
     up.add_argument("--no-shell", action="store_true", help="disable the terminal-command watcher")
@@ -1718,25 +1686,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="poll interval when --watch (default 300s)")
     pl.set_defaults(func=cmd_pull)
 
-    rl = sub.add_parser("relay",
-                        help="run the self-hostable cloud relay (agent + sync endpoint)")
-    rl.add_argument("--host", default="127.0.0.1", help="bind host (default 127.0.0.1)")
-    rl.add_argument("--port", type=int, default=8788, help="bind port (default 8788)")
-    rl.add_argument("--store", metavar="DIR", help="relay store root (default: data/relay)")
-    rl.set_defaults(func=cmd_relay)
-
-    sy = sub.add_parser("sync", help="push/pull gated events to/from the relay")
-    sy.add_argument("action", choices=["push", "pull"])
-    sy.add_argument("--endpoint", metavar="URL",
-                    help="relay base URL (else $TL_RELAY_ENDPOINT / sync.endpoint)")
-    sy.add_argument("--token", metavar="TOKEN",
-                    help="account token (else $TL_TOKEN / sync.token)")
-    sy.add_argument("--date", metavar="YYYYMMDD", help="push only one day's thin-log")
-    sy.add_argument("--since", metavar="ISO", help="pull events at/after this ts_wall")
-    sy.set_defaults(func=cmd_sync)
-
     cap = sub.add_parser("capture", help="run the live capture supervisor (Ctrl+C to stop)")
-    cap.add_argument("--no-clipboard", action="store_true", help="disable the clipboard source")
+    _accept_removed_flags(cap)
     cap.add_argument("--no-agents", action="store_true", help="disable the agent drop-folder source")
     cap.add_argument("--no-git", action="store_true", help="disable the local commit watcher")
     cap.add_argument("--no-shell", action="store_true", help="disable the terminal-command watcher")
@@ -1746,7 +1697,7 @@ def build_parser() -> argparse.ArgumentParser:
     cap.set_defaults(func=cmd_capture)
 
     tr = sub.add_parser("tray", help="run live capture behind a system-tray icon")
-    tr.add_argument("--no-clipboard", action="store_true", help="disable the clipboard source")
+    _accept_removed_flags(tr)
     tr.add_argument("--no-agents", action="store_true", help="disable the agent drop-folder source")
     tr.add_argument("--no-git", action="store_true", help="disable the local commit watcher")
     tr.add_argument("--no-shell", action="store_true", help="disable the terminal-command watcher")
@@ -1759,7 +1710,7 @@ def build_parser() -> argparse.ArgumentParser:
     au.add_argument("action", choices=["enable", "disable", "status"])
     au.add_argument("--tray", action="store_true",
                     help="launch the tray UI at logon instead of headless capture")
-    au.add_argument("--no-clipboard", action="store_true")
+    _accept_removed_flags(au)
     au.add_argument("--no-agents", action="store_true")
     au.add_argument("--no-git", action="store_true")
     au.add_argument("--no-shell", action="store_true")
@@ -1840,6 +1791,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         pass
     args = build_parser().parse_args(argv)
+    _name_removed_settings()
     try:
         return args.func(args)
     except UnreadableFile as exc:      # a damaged settings file is a message, not a traceback

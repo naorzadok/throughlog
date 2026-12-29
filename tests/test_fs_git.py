@@ -151,7 +151,7 @@ class AtomicSaveChurn(unittest.TestCase):
     def test_diff_is_taken_for_the_destination(self):
         seen = []
         f = FileChurnFilter(diff_fn=lambda p: seen.append(p) or "DIFFTEXT",
-                            policy=DiffPolicy(capture_diffs=True))
+                            policy=DiffPolicy(diff_digest=True))
         f.feed(RawFsEvent(_ts(0), self.TMP, action="moved", dest_path=self.REAL))
         self.assertEqual(seen, [self.REAL])
 
@@ -271,7 +271,7 @@ class GitCommit(unittest.TestCase):
 
 
 class ShouldCaptureDiff(unittest.TestCase):
-    ON = DiffPolicy(capture_diffs=True)
+    ON = DiffPolicy(diff_digest=True)
 
     def test_off_by_default(self):
         self.assertFalse(should_capture_diff("src/app.py", None))
@@ -285,7 +285,7 @@ class ShouldCaptureDiff(unittest.TestCase):
         self.assertFalse(should_capture_diff("config/id_rsa", self.ON))
 
     def test_ignore_glob_excluded(self):
-        pol = DiffPolicy(capture_diffs=True, ignore_globs=("*.sql",))
+        pol = DiffPolicy(diff_digest=True, ignore_globs=("*.sql",))
         self.assertFalse(should_capture_diff("db/schema.sql", pol))
         self.assertTrue(should_capture_diff("db/loader.py", pol))
 
@@ -298,23 +298,23 @@ class DiffFnWiring(unittest.TestCase):
         return FileChurnFilter(diff_fn=diff_fn, policy=policy)
 
     def test_diff_attached_when_on(self):
-        f = self._filter(lambda p: "DIFFTEXT", DiffPolicy(capture_diffs=True))
+        f = self._filter(lambda p: "DIFFTEXT", DiffPolicy(diff_digest=True))
         evs = f.feed(RawFsEvent(_ts(0), f"{ROOT}/src/app.py"))
         self.assertEqual(evs[0].payload.get("diff"), "DIFFTEXT")
 
     def test_no_diff_when_off(self):
-        f = self._filter(lambda p: "DIFFTEXT", DiffPolicy(capture_diffs=False))
+        f = self._filter(lambda p: "DIFFTEXT", DiffPolicy(diff_digest=False))
         evs = f.feed(RawFsEvent(_ts(0), f"{ROOT}/src/app.py"))
         self.assertNotIn("diff", evs[0].payload)
 
     def test_none_diff_no_field(self):
-        f = self._filter(lambda p: None, DiffPolicy(capture_diffs=True))
+        f = self._filter(lambda p: None, DiffPolicy(diff_digest=True))
         evs = f.feed(RawFsEvent(_ts(0), f"{ROOT}/src/app.py"))
         self.assertNotIn("diff", evs[0].payload)
 
     def test_secret_file_no_diff_fn_called(self):
         called = []
-        f = self._filter(lambda p: called.append(p) or "X", DiffPolicy(capture_diffs=True))
+        f = self._filter(lambda p: called.append(p) or "X", DiffPolicy(diff_digest=True))
         evs = f.feed(RawFsEvent(_ts(0), f"{ROOT}/.env"))
         self.assertNotIn("diff", evs[0].payload)
         self.assertEqual(called, [])             # short-circuited before the shell-out
@@ -322,7 +322,7 @@ class DiffFnWiring(unittest.TestCase):
     def test_diff_fn_raising_never_drops_event(self):
         def _boom(_p):
             raise RuntimeError("git exploded")
-        f = self._filter(_boom, DiffPolicy(capture_diffs=True))
+        f = self._filter(_boom, DiffPolicy(diff_digest=True))
         evs = f.feed(RawFsEvent(_ts(0), f"{ROOT}/src/app.py"))
         self.assertEqual(len(evs), 1)            # event survives
         self.assertNotIn("diff", evs[0].payload)

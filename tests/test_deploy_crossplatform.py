@@ -26,11 +26,11 @@ class LaunchdPlist(unittest.TestCase):
 
     def test_capture_tray_and_flags(self):
         data = plistlib.loads(
-            deploy.capture_plist(tray=True, no_clipboard=True).encode("utf-8"))
+            deploy.capture_plist(tray=True, no_agents=True).encode("utf-8"))
         args = data["ProgramArguments"]
         self.assertIn("tray", args)
         self.assertNotIn("capture", args)
-        self.assertIn("--no-clipboard", args)
+        self.assertIn("--no-agents", args)
 
     def test_synthesis_plist_has_calendar_interval(self):
         data = plistlib.loads(

@@ -6,9 +6,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from throughlog.schema import NARRATION, CLIPBOARD
 from throughlog.intent.ladder import is_meaningful_narration, resolve_intent, IntentSignals
-from throughlog.sources.intent_bridge import make_narration, ClipboardCapture
+from throughlog.sources.intent_bridge import make_narration
 from throughlog.privacy.allowlist import Allowlist
-from throughlog.privacy.gate import gate, Dropped
+from throughlog.privacy.gate import gate
 
 TS = "2026-06-21T14:30:00+03:00"
 ALLOW = Allowlist([])
@@ -43,26 +43,6 @@ class Narration(unittest.TestCase):
         terse = resolve_intent(IntentSignals(title="Terminal", keys=200, duration_sec=100,
                                              narration="hmm"))
         self.assertEqual(terse.method, "input")   # falls through; no fabrication
-
-
-class Clipboard(unittest.TestCase):
-    def test_dedup_consecutive(self):
-        cap = ClipboardCapture()
-        self.assertIsNotNone(cap.observe("hello world", TS))
-        self.assertIsNone(cap.observe("hello world", TS))     # identical -> skipped
-        self.assertIsNotNone(cap.observe("something else", TS))
-
-    def test_url_typed_credential_dropped_through_gate(self):
-        cap = ClipboardCapture()
-        url = cap.observe("see https://example.com/secret-page now", TS)
-        r = gate(url, ALLOW)
-        self.assertEqual(r.payload.get("kind"), "url")
-        self.assertNotIn("content", r.payload)
-        self.assertNotIn("secret-page", r.to_json())
-
-        cap2 = ClipboardCapture()
-        cred = cap2.observe("sk-ant-api03-SECRETKEY1234567890abcdefXYZ", TS)
-        self.assertIsInstance(gate(cred, ALLOW), Dropped)
 
 
 if __name__ == "__main__":

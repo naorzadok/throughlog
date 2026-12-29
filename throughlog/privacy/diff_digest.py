@@ -2,7 +2,7 @@
 
 Pure, stdlib-only, deterministic. The input is an **already-scrubbed** diff (the
 output of :func:`throughlog.privacy.diff_policy.scrub_diff`), which is the whole
-reason this can be on by default while ``capture_diffs`` stays opt-in: by the time
+reason this can be on by default: by the time
 a hunk reaches here, a committed ``.env`` was already dropped by the secrets
 denylist, a PEM block was already suppressed whole, every ``key=value`` secret was
 already replaced with a placeholder, and the text was already size-capped. The

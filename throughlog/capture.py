@@ -1,12 +1,11 @@
 """Live capture supervisor — runs every source adapter at once, into one bus.
 
     python -m throughlog.cli capture                      # start live capture (Ctrl+C to stop)
-    python -m throughlog.cli capture --no-clipboard       # skip the clipboard source
     python -m throughlog.cli capture --no-agents          # skip the agent drop-folder
 
 Each source adapter already owns a blocking live driver (``os_focus.capture_live``,
 ``proc_monitor.monitor_live``, ``fs_git.watch_live``,
-``intent_bridge.watch_clipboard_live``, ``agent_ingest.watch_drop_folder_live``).
+``agent_ingest.watch_drop_folder_live``).
 This module runs them concurrently — each in its own thread — all feeding a single
 **thread-safe emitter** wrapped around the bus, so the privacy gate still runs on
 every event before anything is persisted. Capture stays in the deterministic layer:
@@ -140,15 +139,14 @@ def shell_spec(roots: list[str], *, poll_sec: float = 2.0,
 
 
 def build_sources(cfg: dict[str, Any], roots: list[str], *,
-                  enable_clipboard: bool = True, enable_agents: bool = True,
+                  enable_agents: bool = True,
                   enable_git: bool = True, enable_shell: bool = True,
                   agent_drop_dir: str | Path | None = None,
                   agent_archive_dir: str | Path | None = None,
                   exclude_dirs: list[str | Path] | None = None,
                   idle_fn: Callable[[], float] | None = None,
                   state_dir: str | Path | None = None,
-                  diff_policy: Any = None,
-                  roots_fn: Callable[[], list[str]] | None = None) -> list[SourceSpec]:
+                  diff_policy: Any = None) -> list[SourceSpec]:
     """Assemble the live source set from config flags. Pure wiring — returns
     specs whose ``run`` closes over the per-source args but receives the shared
     emitter + stop event at spawn time, so this is testable without any OS deps."""
@@ -156,7 +154,6 @@ def build_sources(cfg: dict[str, Any], roots: list[str], *,
     idle_fn = idle_fn or os_focus.idle_seconds
     idle_threshold = float(cap.get("idle_threshold_sec", 600.0))
     heartbeat = float(cap.get("heartbeat_sec", 2.0))
-    clip_interval = float(cap.get("clipboard_check_interval_sec", 3.0))
 
     specs: list[SourceSpec] = [
         SourceSpec("os_focus", lambda e, stop: os_focus.capture_live(
@@ -183,17 +180,6 @@ def build_sources(cfg: dict[str, Any], roots: list[str], *,
                         coalesce_sec=float(cap.get("shell_coalesce_sec", 120.0)))
         if ss is not None:
             specs.append(ss)
-
-    if enable_clipboard and cap.get("enable_clipboard", True):
-        # `roots_fn`, not `roots`: the clipboard preview is scoped to the allowlist,
-        # and unlike its path-watching siblings this source is not *bound* to those
-        # directories — it consults them once per copy. Reading them through a
-        # callable keeps it correct after an adopt without a cycle (and so without
-        # losing the de-dup state), and defaulting to the startup roots keeps every
-        # existing caller working.
-        live_roots = roots_fn or (lambda: list(roots))
-        specs.append(SourceSpec("clipboard", lambda e, stop: intent_bridge.watch_clipboard_live(
-            e, stop=stop, interval_sec=clip_interval, roots_fn=live_roots)))
 
     if enable_agents and agent_drop_dir is not None:
         specs.append(SourceSpec("agent_ingest", lambda e, stop: agent_ingest.watch_drop_folder_live(
@@ -496,7 +482,7 @@ class Runtime:
     data_dir: Path
 
 
-def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
+def build_runtime(*, enable_agents: bool = True,
                   enable_git: bool = True, enable_shell: bool = True,
                   heartbeat_sec: float = 30.0,
                   cfg: dict[str, Any] | None = None,
@@ -514,21 +500,17 @@ def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
     journal_dir = cfgmod.BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
     diff_policy = cfgmod.diff_policy_from(cfg, projects)
     bus = EventBus(ddir / "events", allow, diff_policy=diff_policy,
-                   app_policy=cfgmod.app_policy_from(cfg), diffs_dir=ddir / "diffs")
+                   app_policy=cfgmod.app_policy_from(cfg))
 
     agent_drop = ddir / "agent_drop"
     agent_archive = agent_drop / "_processed"
 
     sources = build_sources(
         cfg, [str(r) for r in roots],
-        enable_clipboard=enable_clipboard, enable_agents=enable_agents,
+        enable_agents=enable_agents,
         enable_git=enable_git, enable_shell=enable_shell, agent_drop_dir=agent_drop,
         agent_archive_dir=agent_archive, exclude_dirs=[ddir, journal_dir],
-        state_dir=ddir, diff_policy=diff_policy,
-        # `bus.allowlist` is rebound (never mutated) by `_reload_registry`, so
-        # reading it through the bus is how the clipboard scope stays current with
-        # the same roots the gate is enforcing — one source of truth, not a copy.
-        roots_fn=lambda: list(bus.allowlist.roots))
+        state_dir=ddir, diff_policy=diff_policy)
 
     sup = Supervisor(bus, sources, status_path=ddir / "daemon_status.json",
                      heartbeat_sec=heartbeat_sec)
@@ -554,13 +536,13 @@ def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
 # --------------------------------------------------------------------------- #
 # Top-level entry
 # --------------------------------------------------------------------------- #
-def run_capture(*, enable_clipboard: bool = True, enable_agents: bool = True,
+def run_capture(*, enable_agents: bool = True,
                 enable_git: bool = True, enable_shell: bool = True,
                 heartbeat_sec: float = 30.0,
                 hotkeys: bool = True, cfg: dict[str, Any] | None = None,
                 projects: list[dict[str, Any]] | None = None) -> Supervisor:
     """Build the bus + sources from config and run the supervisor until stopped."""
-    rt = build_runtime(enable_clipboard=enable_clipboard, enable_agents=enable_agents,
+    rt = build_runtime(enable_agents=enable_agents,
                        enable_git=enable_git, enable_shell=enable_shell,
                        heartbeat_sec=heartbeat_sec,
                        cfg=cfg, projects=projects)

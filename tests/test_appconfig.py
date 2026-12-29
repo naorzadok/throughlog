@@ -45,10 +45,10 @@ class UpdateConfig(unittest.TestCase):
     def test_privacy_booleans_and_ints(self):
         with tempfile.TemporaryDirectory() as d:
             cfgp = Path(d) / "config.json"
-            appconfig.update_privacy({"capture_diffs": True, "diff_max_lines": 200},
+            appconfig.update_privacy({"diff_digest": True, "diff_max_lines": 200},
                                      config_path=cfgp)
             out = json.loads(cfgp.read_text(encoding="utf-8"))
-            self.assertIs(out["privacy"]["capture_diffs"], True)
+            self.assertIs(out["privacy"]["diff_digest"], True)
             self.assertEqual(out["privacy"]["diff_max_lines"], 200)
 
     def test_privacy_writes_the_denylist_knobs(self):

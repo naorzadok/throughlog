@@ -1,17 +1,17 @@
 # ThroughLog agent integrations — the journal + audit trail for your AI agents
 
-Any agent (local or in the cloud) can write itself into your work journal with a
-single HTTP POST. This is the wedge: **add one hook and your AI tools record what
+Any agent on this machine can write itself into your work journal by leaving one
+JSON file in a folder. This is the wedge: **add one hook and your AI tools record what
 they did**, trust-classified and attributed to the right project, in the same
 private journal as your own work.
 
-Everything here is a thin wrapper over the one documented contract below — the
-`POST /report` endpoint served by `tl capture` (`sources/agent_ingest.serve_http`,
-default `http://127.0.0.1:8787/report`) or by a cloud relay (same contract).
+Everything here is a thin wrapper over the one contract below: a JSON file in the
+drop folder (`data/agent_drop/`), which `tl capture` watches. ThroughLog opens no
+network address for reports.
 
 ## The report contract
 
-POST a JSON object (schema v2). Minimum viable report:
+Write a JSON object (schema v2) to a `.json` file. Minimum viable report:
 
 ```json
 {
@@ -27,32 +27,29 @@ POST a JSON object (schema v2). Minimum viable report:
 - **`payload.repo`** (a repo path or git remote like `github.com/me/app`) and
   **`payload.files`** drive project attribution — the same deterministic signal
   stack as every other source. `payload.project_hint` adds a keyword signal.
-- The server **decides trust** (you can't self-certify): a malformed report is
+- ThroughLog **decides trust** (you can't self-certify): a malformed report is
   rejected as an audit stub, a well-formed but suspicious one is demoted to
   `low_trust`, and `recv_ts` is stamped at intake so a late/out-of-order report
   still lands at its real time on the timeline. Reports are **never dropped**.
 
-Responses: `202` accepted, `422` rejected (malformed), `400` non-JSON.
+## Where the file goes
 
-## Endpoint + auth (environment)
-
-| var           | default                          | meaning                              |
-| ------------- | -------------------------------- | ------------------------------------ |
-| `TL_ENDPOINT` | `http://127.0.0.1:8787/report`   | local endpoint or a cloud relay URL  |
-| `TL_TOKEN`    | —                                | bearer token (relay / multi-user)    |
-| `TL_DROP_DIR` | —                                | fallback folder if endpoint is down  |
+The default is `agent_drop/` inside the data folder. Set `TL_DROP_DIR` to use
+another folder, and point `tl capture` at the same one. A report waits there when
+capture isn't running.
 
 ## Clients
 
 - **Python** — `throughlog.agent_sdk`:
   ```python
   from throughlog.agent_sdk import AgentReporter
-  AgentReporter(identity="agent:ci", token="...").report(
+  AgentReporter(identity="agent:ci").report(
       "deployed v1.2.3", repo="github.com/me/app", status="success")
   ```
   or as a CLI (used by hooks): `python -m throughlog.agent_sdk --summary "did X" --repo ...`.
-- **JS / Node 18+** — [`js/tl-report.mjs`](js/tl-report.mjs) (`fetch`-based, same shape).
-- **Anything else** — just POST the JSON above (curl, n8n HTTP node, a webhook).
+- **Anything else** — write the JSON above to a new file in the drop folder. Write
+  it under another name first and rename it to `.json`, so capture never reads half
+  a file.
 
 ## Drop-in hooks
 
@@ -70,7 +67,7 @@ python -m throughlog.cli hook disable claude-code|cursor
 ```
 
 - **Claude Code** — [`claude_code/tl_hook.py`](claude_code/tl_hook.py). Reads the
-  hook payload on stdin and posts an `AGENT_REPORT`. It **never blocks Claude Code**
+  hook payload on stdin and writes an `AGENT_REPORT`. It **never blocks Claude Code**
   (always exits 0). What `tl hook enable claude-code` writes to `settings.json`
   (or wire it in by hand):
   ```json
@@ -104,14 +101,6 @@ python -m throughlog.cli hook disable claude-code|cursor
     }
   }
   ```
-- **CI (GitHub Actions etc.)** — call the Python or JS client at the end of a job;
-  point `TL_ENDPOINT` at your relay and pass `TL_TOKEN`. A bot/agent-authored run
-  becomes a first-class `AGENT_REPORT` thread in the journal.
-
-Both hooks fall back to the local drop folder (`data/agent_drop/` — the same one
-`tl capture` already watches) when the endpoint is unreachable, so "add one hook"
-is true even if capture isn't running the instant the hook fires.
-
 Not covered yet: **Aider** has no hook/webhook mechanism, but its auto-commits
 are already captured by the existing deterministic git-commit watcher; **Antigravity**
 has a hooks system but is new enough that its payload shape isn't build-worthy yet.
@@ -119,10 +108,10 @@ has a hooks system but is new enough that its payload shape isn't build-worthy y
 ## Verify it end-to-end
 
 ```bash
-# 1) start capture (serves the /report endpoint)
+# 1) start capture (watches the drop folder)
 python -m throughlog.cli capture
 
-# 2) from anywhere, post a report
+# 2) from anywhere on this machine, write a report
 python -m throughlog.agent_sdk --summary "smoke from the SDK" --repo "$(pwd)"
 
 # 3) synthesize + view — the agent report appears in the journal/timeline

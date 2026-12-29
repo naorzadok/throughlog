@@ -29,9 +29,8 @@ It's designed to keep working in the situations that defeat normal time-trackers
 - **Work that never touched this machine** — commits, PRs and CI runs on tracked GitHub
   repos can be *pulled in* so the journal is complete even for cloud/remote activity.
 
-And once the journal exist, you can **read them in a browser** (`tl serve`), **push** a
-standup to Slack or a GitHub comment (`tl report`), and **sync** across devices through
-a self-hostable relay (`tl relay` / `tl sync`) — all without weakening the privacy
+And once the journal exist, you can **read them in a browser** (`tl serve`) and **push** a
+standup to Slack or a GitHub comment (`tl report`) — all without weakening the privacy
 guarantees below.
 
 ---
@@ -44,8 +43,8 @@ guarantees below.
 
   window focus  ┐                                                  ┌ Phase 1: sort each   ┌ serve  (browser)
   file saves    │     ┌────────────────────┐    ┌────────────┐     │ event into a project │ report (Slack/GH)
-  clipboard     ├───► │ allowlist → redact  ├──► │ reconcile, ├──► │ (rules first, LLM    │ sync   (devices,
-  whisper notes │     │ → drop secrets      │    │ de-dup     │    │ only if ambiguous)   │        via relay)
+                ├───► │ allowlist → redact  ├──► │ reconcile, ├──► │ (rules first, LLM    │
+  whisper notes │     │ → drop secrets      │    │ de-dup     │    │ only if ambiguous)   │
   AI-agent runs │     │ → stamp audit trail │    └────────────┘     │                      └────────────────────
   pulled GitHub ┘     └────────────────────┘           │           └ Phase 2: write the
    (commits/PRs)              │                  data/events/         journal + summary
@@ -53,19 +52,18 @@ guarantees below.
                        until it passes here                                  │
                               │                                       ┌──────┴───── before any cloud send,
                        (a SECOND independent egress re-scrub runs ────┘             every payload is
-                        before anything is sent to an LLM or relay)                 re-scrubbed again
+                        before anything is sent to an LLM)                          re-scrubbed again
 ```
 
 Two principles are worth internalizing, because they explain every design choice:
 
 1. **Privacy is a deterministic gate, not an afterthought.** Before *anything* is saved
-   to disk — and again before *anything* is sent to a cloud LLM **or a relay** — every
+   to disk — and again before *anything* is sent to a cloud LLM — every
    event passes through `throughlog/privacy/`. It only keeps activity inside folders you've
    explicitly allow-listed, it keeps *metadata* (which file, which app, when) rather than
    file contents, it scrubs anything that looks like an API key / password / token, and it
-   rewrites your home folder path `C:\Users\you` as `~`. **Raw clipboard text is never
-   stored** — it's summarized ("url copied", "code snippet 120 chars") or dropped if it
-   looks like a credential. This redaction is plain code (regex + rules); it never depends
+   rewrites your home folder path `C:\Users\you` as `~`. **The clipboard is never
+   read.** This redaction is plain code (regex + rules); it never depends
    on the AI. A second, independent egress gate re-scrubs every outbound payload, so even a
    bug in the first gate cannot leak.
 
@@ -74,7 +72,7 @@ Two principles are worth internalizing, because they explain every design choice
    events, and (b) to write the journal prose. If the LLM is offline or has no API key, the
    pipeline still runs and still produces a deterministic archive — it just skips the
    pretty prose. Your events are never lost because a model failed. The capture layer, the
-   dashboard, onboarding, push outputs, account pull, and the relay are **all
+   dashboard, onboarding, push outputs and account pull are **all
    deterministic** — they never touch an LLM.
 
 ---
@@ -85,7 +83,7 @@ Two principles are worth internalizing, because they explain every design choice
 |---|---|
 | Active window title + app name, and how long | File **contents** |
 | File **save events** under allow-listed project folders | Activity outside your allow-listed folders |
-| Clipboard, **typed/summarized** (e.g. "url copied") | **Raw** clipboard text |
+| Terminal commands run inside allow-listed folders | The clipboard |
 | Keyboard *density* (how busy), not keystrokes | Actual keystrokes / what you typed |
 | Idle start/end, deep-work and long-run sessions | Anything matching a secret/token/password pattern |
 | Git commit author/message under allow-listed repos | Your home path verbatim (normalized to `~`) |
@@ -93,19 +91,19 @@ Two principles are worth internalizing, because they explain every design choice
 | **Pulled GitHub** commits / PRs / CI runs on tracked repos | Repos **not** in your `projects.json` (only tracked remotes pull) |
 
 If a project folder isn't in your allowlist, the logger simply doesn't watch it. The
-allowlist **is** the privacy boundary. The same rule governs the cloud: only events that
-already passed the gate ever leave the machine, and only repos you've listed are pulled.
+allowlist **is** the privacy boundary. Nothing you capture is sent to another machine
+except the text of an LLM prompt, and only repos you've listed are pulled from GitHub.
 
 ---
 
 ## 4. Before you start
 
-- **Operating system.** The analysis pipeline, dashboard, onboarding, report, pull, and
-  relay run on **Windows, macOS, and Linux** (pure standard library). **Live capture** is
+- **Operating system.** The analysis pipeline, dashboard, onboarding, report and pull
+  run on **Windows, macOS, and Linux** (pure standard library). **Live capture** is
   most complete on **Windows** today; macOS/Linux focus-and-idle probes and the
   autostart/schedule mechanism (launchd / cron) are implemented but less battle-tested than
-  the Windows path. If you're on macOS/Linux you can always analyze, serve, report, pull,
-  relay and sync; live capture is best-effort.
+  the Windows path. If you're on macOS/Linux you can always analyze, serve, report and pull;
+  live capture is best-effort.
 - **Python 3.12+**. Check with `python --version`.
 - **(Optional) a free OpenRouter API key** for the journal prose. Without it, you still get
   the deterministic archive of everything — you just don't get the written-up journal.
@@ -130,20 +128,20 @@ python -m venv venv
 > use it, run the capture commands with `.\venv\Scripts\python.exe -m throughlog.cli ...` (or
 > activate it as above). The plain `python` on this machine is the system interpreter and
 > does **not** have the capture libraries — it can still run analysis, the dashboard, the
-> report/pull/relay commands, and the tests.
+> report/pull commands, and the tests.
 
 **Step 2 — install the package.**
 
 ```powershell
-pip install -e .            # core only: enough to analyze, serve, report, pull, relay
+pip install -e .            # core only: enough to analyze, serve, report, pull
 pip install -e .[capture]   # ALSO installs the live-capture + tray libraries
 ```
 
 `-e` is an *editable* install: it links the package in place so `python -m throughlog.cli ...`
 (and the `tl` command) work from anywhere, and your edits take effect immediately. The
-`[capture]` extra adds `psutil`, `watchdog`, `pyperclip`, `keyboard`, `uiautomation`,
+`[capture]` extra adds `psutil`, `watchdog`, `keyboard`, `uiautomation`,
 `pystray`, and `Pillow` — needed only to record live and to show the tray icon. Everything
-else (synthesize, serve, report, pull, relay, sync) is pure standard library and needs no
+else (synthesize, serve, report, pull) is pure standard library and needs no
 extras.
 
 **Step 3 — confirm it works, and see what it produces.**
@@ -223,7 +221,7 @@ better the logger attributes your activity. A project looks like this:
 | `name` | Human-readable title shown in the journal. |
 | `description` | 2–4 sentences. **The single most valuable field** — it's what the LLM reads when rules can't decide. |
 | `signals.paths` | **The privacy allowlist.** Folders to watch; file saves/windows under them are a strong match. Anything outside every project's paths (and `allowlist_extra`) is never recorded. |
-| `signals.keywords` | Words matched in window titles / clipboard / whisper notes. |
+| `signals.keywords` | Words matched in window titles / whisper notes. |
 | `signals.apps` | Process names, e.g. `EXCEL.EXE`, `chrome.exe`. |
 | `signals.domains` | URL/domain substrings for browser work. |
 | `signals.window_patterns` | Regexes matched against the full window title. |
@@ -264,9 +262,7 @@ fill them in):
   "paths": { "data_dir": "data", "journal_dir": "journal" },
 
   "report":       { "slack_webhook": "", "github_token": "" },
-  "integrations": { "github": { "token": "" } },
-  "relay":        { "tokens": {} },
-  "sync":         { "endpoint": "", "token": "" }
+  "integrations": { "github": { "token": "" } }
 }
 ```
 
@@ -291,8 +287,6 @@ The other sections (used only by the commands that need them):
 | `paths` | everything | where events (`data/`) and journal (`journal/`) are written. |
 | `report.slack_webhook` / `report.github_token` | `tl report` | a Slack incoming-webhook URL and/or a GitHub token for posting standups. |
 | `integrations.github.token` | `tl pull --github` | a GitHub token for pulling tracked repos' commits/PRs/CI. |
-| `relay.tokens` | `tl relay` | a `{ "secret-token": "account-name" }` map — one entry per account that may report/sync. |
-| `sync.endpoint` / `sync.token` | `tl sync` | the relay base URL and your account token, for pushing/pulling between devices. |
 
 Every secret here can also come from an environment variable instead (see each command
 below), so you never have to keep tokens in a file.
@@ -302,18 +296,17 @@ below), so you never have to keep tokens in a file.
 ## 7. Everyday use
 
 The day has two halves: **capture** (record all day) and **synthesize** (turn the
-recording into journal, e.g. each night). Then you **read**, **share**, and optionally
-**sync** the result.
+recording into journal, e.g. each night). Then you **read** and **share** the result.
 
 ### 7.1 Capture your day (console)
 
 ```powershell
 .\venv\Scripts\python.exe -m throughlog.cli capture        # start recording; Ctrl+C to stop
-python -m throughlog.cli capture --no-clipboard --no-agents # opt out of sources you don't want
+python -m throughlog.cli capture --no-agents --no-shell     # opt out of sources you don't want
 ```
 
 This starts the **supervisor**: it runs every source at once (focus, process/long-run,
-the file/git watcher, clipboard, and the agent drop-folder), each in its own thread, all
+the file/git watcher, the terminal watcher, and the agent drop-folder), each in its own thread, all
 feeding one privacy-gated bus. It writes a heartbeat to `data/daemon_status.json`, shuts
 down cleanly on Ctrl+C (each source flushes its in-progress session), and one failing
 source never takes the others down. The tool excludes its own `data/` and `journal/`
@@ -480,9 +473,9 @@ capture` is running (the supervisor watches that folder). A minimal report
 ```
 
 **(b) Use the Agent SDK / drop-in hooks** (`throughlog/agent_sdk.py`, `integrations/`). The SDK's
-`AgentReporter` builds the same report and POSTs it to a `/report` endpoint (default
-`http://127.0.0.1:8787/report`); if no listener is up it **falls back to writing into the
-drop folder**, so it never blocks the agent. The ready-made **Claude Code** and **Cursor**
+`AgentReporter` builds the same report and writes it into that folder. There is no network
+address to post to: only programs on this machine can write a report, and one written while
+capture is off simply waits. The ready-made **Claude Code** and **Cursor**
 hooks (`integrations/claude_code/tl_hook.py`, `integrations/cursor/tl_hook.py`) are the
 highest-leverage integration — add one and that tool writes itself into your work journal.
 Install either with the built-in installer, which safely merges into whatever's already in
@@ -501,10 +494,8 @@ launch), each step opt-in. It's also the flow an AI agent follows when it instal
 for you (see the repo-root `AGENTS.md`): `tl setup --plan` prints what it would do and changes
 nothing; a non-interactive run declines every step rather than acting without consent.
 
-Each hook reads three optional env vars: `TL_ENDPOINT` (where to POST; default the 8787
-endpoint), `TL_TOKEN` (a relay bearer token), and `TL_DROP_DIR` (the fallback folder —
-defaults to `data/agent_drop/` when unset). See `integrations/README.md` for the one
-documented JSON contract and the JS client.
+Each hook reads one optional env var, `TL_DROP_DIR` (the report folder — defaults to
+`data/agent_drop/`). See `integrations/README.md` for the one documented JSON contract.
 
 The logger never trusts a report blindly: malformed reports are **rejected** (recorded as
 an audit stub, never silently dropped), and well-formed-but-suspicious ones (e.g. an
@@ -513,52 +504,7 @@ the local drop-folder source with `--no-agents`.
 
 ---
 
-## 10. Going multi-device / cloud: `tl relay` + `tl sync`
-
-This is the optional, **self-hostable** layer that makes the journal reachable beyond one
-machine — cloud agents report in, and you read your journal from another device — **without
-weakening the privacy moat.**
-
-**Run the relay** (a small multi-account HTTP service: `POST /report` for agents,
-`POST /sync` for device sync, `GET /events` to read back; bearer-token auth per account):
-
-```powershell
-python -m throughlog.cli relay                      # http://127.0.0.1:8788
-python -m throughlog.cli relay --host 0.0.0.0 --port 8788 --store data/relay
-```
-
-Accounts come from `relay.tokens` in `config.json` — a `{ "secret-token": "account" }`
-map. A request with `Bearer <secret-token>` is scoped to that account; an unknown token
-gets `401`; `/healthz` needs no auth. Point a cloud agent's `TL_ENDPOINT` / `TL_TOKEN`
-(or the Claude Code hook) at this relay and its reports land in that account's store.
-
-**Sync a device** to/from the relay:
-
-```powershell
-python -m throughlog.cli sync push                  # send this machine's gated events up
-python -m throughlog.cli sync push --date 20260622  # just one day
-python -m throughlog.cli sync pull                   # fetch the account's events back down
-python -m throughlog.cli sync pull --since 2026-06-20T00:00:00+00:00
-```
-
-Endpoint + token resolve from `--endpoint` / `--token`, else `$TL_RELAY_ENDPOINT` /
-`$TL_TOKEN`, else `sync.endpoint` / `sync.token` in `config.json`.
-
-**The cloud privacy stance (the guardrail):**
-
-- **Gated-only egress.** `tl sync push` will only send events that already carry a
-  privacy stamp (i.e. already passed the gate); anything ungated is **blocked**, not sent.
-  Every payload is **re-scrubbed again** on the way out. **Raw content never syncs.**
-- **Self-hostable.** Run your own relay so your data never leaves infrastructure you
-  control. There is no mandatory hosted service.
-- **Opt-in + scoped.** Sync and every account integration are off until you configure them,
-  and limited to the projects/repos you've allow-listed.
-- The relay also refuses to silently drop anything: a malformed report is stored as a
-  `rejected` audit stub (`422`), mirroring the local gate's behavior.
-
----
-
-## 11. Run it hands-free (autostart + nightly schedule)
+## 10. Run it hands-free (autostart + nightly schedule)
 
 So you never have to remember. Each registers an independent OS scheduled job — **Windows
 Task Scheduler**, **macOS launchd**, or **Linux cron**, chosen automatically for your
@@ -590,22 +536,20 @@ morning, open `journal/` or run `tl serve`.
 
 ---
 
-## 12. Command reference
+## 11. Command reference
 
 | Command | What it does |
 |---|---|
 | `tl demo` | Zero-config guided tour: generate a synthetic demo day (no key) and open the dashboard on it. Flags: `--no-serve`, `--no-browser`, `--port`. |
 | `tl setup` | Guided, approval-gated onboarding: hooks → project discovery → LLM key → nightly → capture-at-logon → launch, each step opt-in. Flags: `--plan` (read-only preview), `--yes`, `--hooks/--no-hooks`, `--init ROOT`/`--no-init`, `--key/--no-key`, `--nightly [HH:MM]`/`--no-nightly`, `--autostart/--no-autostart`, `--start/--no-start`, `--scope`. |
 | `tl init [root]` | Auto-discover git repos under `root` (default `~/projects`) into `projects.json`. Merge-only. Flags: `--dry-run`, `--depth N` (default 4), `--out PATH`. |
-| `tl capture` | Record live in the console (`Ctrl+C` to stop). Flags: `--no-clipboard`, `--no-agents`, `--no-hotkeys`, `--heartbeat SEC`. |
+| `tl capture` | Record live in the console (`Ctrl+C` to stop). Flags: `--no-agents`, `--no-git`, `--no-shell`, `--no-hotkeys`, `--heartbeat SEC`. |
 | `tl tray` | Record live behind a tray icon. Same source flags. |
 | `tl synthesize` | Build journal from captured events. Sources: `--date YYYYMMDD`, `--events FILE`, `--replay` (default: all of `data/events/`). `--no-llm` = deterministic only. `--journal-dir DIR` to override output. |
 | `tl serve` | Local read-only dashboard over the journal. Flags: `--host`, `--port` (default 8799), `--journal-dir`, `--data`, `--no-browser`. |
 | `tl report` | Push the daily/weekly standup. Target: `--stdout` (default), `--slack` (`--slack-webhook URL`), `--github OWNER/REPO#N` (`--github-token TOKEN`). Scope: `--date YYYY-MM-DD`, `--weekly`. |
 | `tl pull --github` | Pull tracked GitHub repos' commits/PRs/CI into the thin-log. Flags: `--token`, `--watch`, `--interval SEC` (default 300). Only `projects.json` `git_remotes` are pulled. |
-| `tl relay` | Run the self-hostable multi-account relay (agent `/report` + `/sync` + `/events`). Flags: `--host`, `--port` (default 8788), `--store DIR`. Accounts from `relay.tokens`. |
-| `tl sync {push\|pull}` | Push gated events up / pull the account's events down. Flags: `--endpoint`, `--token`, `--date YYYYMMDD` (push), `--since ISO` (pull). |
-| `tl autostart {enable\|disable\|status}` | Capture-on-logon task (Win Task Scheduler / launchd / cron). `--tray`; `--no-clipboard` / `--no-agents` pass through. |
+| `tl autostart {enable\|disable\|status}` | Capture-on-logon task (Win Task Scheduler / launchd / cron). `--tray`; `--no-agents` / `--no-git` / `--no-shell` pass through. |
 | `tl schedule {enable\|disable\|status}` | Nightly synthesis task. `--time HH:MM` (default 22:30); `--no-llm`. |
 | `tl hook {enable\|disable\|status} {claude-code\|cursor}` | Install/remove the drop-in AI-agent hook in the tool's settings file. `--scope {user\|project}` (default `user`). |
 
@@ -614,7 +558,7 @@ capture/tray with `.\venv\Scripts\python.exe` so the capture libraries are prese
 
 ---
 
-## 13. Where everything lives
+## 12. Where everything lives
 
 ```
 throughlog/
@@ -626,15 +570,13 @@ throughlog/
 │   ├── onboard.py           #   `tl init` — repo discovery → projects.json
 │   ├── server.py            #   `tl serve` — the local dashboard
 │   ├── report.py            #   `tl report` — Slack / GitHub / stdout push
-│   ├── relay.py             #   `tl relay` — self-hostable multi-account cloud relay
-│   ├── sync.py              #   `tl sync` — gated device sync (the egress boundary)
 │   ├── agent_sdk.py         #   the agent report builder + AgentReporter client
 │   ├── hooks.py             #   `tl hook` — installer for the Claude Code / Cursor hooks
 │   ├── privacy/             #   the gate: allowlist, redactors, egress check
-│   ├── sources/             #   focus, fs/git, clipboard, agent ingest, proc monitor, github_pull
+│   ├── sources/             #   focus, fs/git, terminal, agent ingest, proc monitor, github_pull
 │   ├── categorize.py        #   Phase 1 (rules + LLM fallback)
 │   └── synthesize.py        #   Phase 2 (overview + exec summary)
-├── integrations/            # drop-in agent hooks (Claude Code + Cursor, JS client, contract)
+├── integrations/            # drop-in agent hooks (Claude Code + Cursor, contract)
 │   ├── _common.py           #   shared hook plumbing (stdin parse, send, drop-folder default)
 │   └── demo.py              #   `tl demo` — the built-in synthetic demo day
 ├── projects.json            # your project registry / allowlist (gitignored; create it, or `tl init`)
@@ -647,7 +589,6 @@ throughlog/
 │   ├── events/YYYYMMDD.jsonl #   the gated, thin event log
 │   ├── demo/                #   `tl demo` regenerates its store + journal here
 │   ├── agent_drop/          #   drop agent reports here
-│   ├── relay/               #   the relay's per-account store (when you run `tl relay`)
 │   └── daemon_status.json   #   capture heartbeat (alive/paused/counts)
 ├── journal/                 # the journal + summaries you read
 └── venv/                    # virtual env with the capture libraries
@@ -658,24 +599,23 @@ keys, and your project list never leave the machine via git.
 
 ---
 
-## 14. Troubleshooting
+## 13. Troubleshooting
 
 | Symptom | Cause / fix |
 |---|---|
-| `ModuleNotFoundError: psutil` (or watchdog/pyperclip/keyboard/pystray) when capturing | You're on the system Python. Use `.\venv\Scripts\python.exe -m throughlog.cli capture`, or `pip install -e .[capture]` into your active environment. |
+| `ModuleNotFoundError: psutil` (or watchdog/keyboard/pystray) when capturing | You're on the system Python. Use `.\venv\Scripts\python.exe -m throughlog.cli capture`, or `pip install -e .[capture]` into your active environment. |
 | "no allowlist roots — fs watching is off" | No project in `projects.json` has a `signals.paths` entry (and `privacy.allowlist_extra` is empty). Add at least one folder, or run `tl init`. |
 | "no API key resolved — running deterministic-only" | Expected without a key. Set `OPENROUTER_API_KEY` or `llm.api_key`, or just keep using `--no-llm`. The archive is still written. |
 | Diaries have an `archive.md` but no `overview.md` prose | The LLM was off/unreachable. Events are safe; re-run `synthesize` once the key/connection is sorted. |
 | `tl serve` shows nothing | You haven't synthesized yet. Run `tl demo` (builds a demo day and serves it), or `synthesize` then `serve`. |
 | `tl report --slack/--github` says "no webhook/token" | Provide it via the flag, the env var (`$TL_SLACK_WEBHOOK` / `$GITHUB_TOKEN`), or the `report.*` section of `config.json`. |
 | `tl pull` says "nothing to pull" | No tracked repo has a GitHub remote in `signals.git_remotes`. Add the remote (or run `tl init`, which fills it in). |
-| `tl sync push` reports `blocked=N, sent=0` | Those events have no privacy stamp (weren't gated). Only gate-passed events sync — by design. Re-capture through the bus; never hand-edit events into the log. |
 | Captured nothing during a test in a temp folder | Folders under `AppData\…\Temp` are treated as noise and dropped. Test inside a real allow-listed project folder. |
 | Is it still recording? | Check `data/daemon_status.json` — a fresh `heartbeat` timestamp and `alive: true` mean it's running. `tl serve` shows the same as a badge. |
 
 ---
 
-## 15. Verify the install is healthy
+## 14. Verify the install is healthy
 
 ```powershell
 python -m unittest discover -s tests -p "test_*.py"   # ~240 deterministic tests, expect OK
@@ -694,15 +634,14 @@ python -m throughlog.synthesize  --smoke   # Phase 2 archive + overview + exec s
 
 ---
 
-## 16. The mental model, in three sentences
+## 15. The mental model, in three sentences
 
 You tell it which folders and repos belong to which projects (`projects.json`, or let
 `tl init` draft it); it watches only those, scrubbing anything sensitive before it ever
 hits disk — and again before anything leaves the machine. It records all day
-(`capture`/`tray`) and can also fold in your AI agents and pulled cloud work, keeping thin
-metadata about what happened — never file contents, never raw clipboard, never secrets.
+(`capture`/`tray`) and can also fold in your AI agents and pulled GitHub work, keeping thin
+metadata about what happened — never file contents, never the clipboard, never secrets.
 Then it writes that up into per-project journal and an executive summary (`synthesize`)
-that you read in a browser (`serve`), push to your team (`report`), and optionally sync
-across devices through a self-hostable relay (`relay`/`sync`) — using AI only to sort the
+that you read in a browser (`serve`) and push to your team (`report`) — using AI only to sort the
 ambiguous cases and phrase the prose, and even with the AI switched off you still get a
 complete factual archive.

@@ -23,7 +23,7 @@ the event:
   of history improving with them.
 
 **No JavaScript.** Collapsing is native ``<details>``, which is already the
-established idiom in this dashboard (the diff blocks in ``server._diff_details``).
+established idiom here.
 The escape hatch for find-in-page is a server-rendered ``?expand=1`` that emits
 ``open`` throughout, because browsers cannot be relied on to auto-expand a
 ``<details>`` when Ctrl+F matches inside it.

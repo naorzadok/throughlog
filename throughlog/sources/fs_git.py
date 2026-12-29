@@ -213,11 +213,11 @@ def _elapsed(start: str, end: str) -> float:
 
 
 def should_capture_diff(rel_path: str, policy) -> bool:
-    """True if a diff may be generated for this file under the policy. False when
-    capture is off, the file is on the secrets denylist, or it matches an ignore
+    """True if a diff may be read for this file (to derive its digest). False when
+    the digest is off, the file is on the secrets denylist, or it matches an ignore
     glob. Best-effort capture-side filter (the gate re-checks authoritatively from
     the real per-file diff headers)."""
-    if policy is None or not getattr(policy, "capture_diffs", False):
+    if policy is None or not getattr(policy, "diff_digest", False):
         return False
     from throughlog.privacy.diff_policy import is_secret_file, path_ignored
     if is_data_file(rel_path) or is_secret_file(rel_path):
@@ -236,7 +236,7 @@ class FileChurnFilter:
         self.burst_window = float(burst_window_sec)
         self.burst_threshold = int(burst_threshold)
         self.actor_cfg = actor_config or ActorConfig()
-        # Opt-in diff capture: `diff_fn(abs_path) -> str|None` (the live git shell-out)
+        # Opt-in diff digest: `diff_fn(abs_path) -> str|None` (the live git shell-out)
         # and `policy` (the DiffPolicy). Both default None -> no diff is ever attached,
         # so the deterministic core and existing tests are unchanged.
         self.diff_fn = diff_fn
@@ -312,13 +312,14 @@ class FileChurnFilter:
             except Exception:
                 pass                               # a git hiccup must not drop the event
 
-        if self.diff_fn is not None and should_capture_diff(path, self.policy):
+        if (self.diff_fn is not None and not e.payload.get(GEN_KEY)
+                and should_capture_diff(path, self.policy)):
             try:
                 diff = self.diff_fn(path)
             except Exception:
                 diff = None                        # never let a diff failure drop the event
             if diff:
-                e.payload["diff"] = diff           # the gate scrubs + sidecars this
+                e.payload["diff"] = diff           # the gate keeps only the digest
         return [e]
 
 
@@ -448,16 +449,14 @@ def discover_repos(roots) -> list[str]:
 def commit_wants(policy) -> tuple[bool, bool, bool]:
     """``(body, diffstat, diff)`` — which extra reads this policy justifies.
 
-    The diff is fetched when *either* switch that consumes it is on: ``diff_digest``
-    (which keeps only the derived structure) or ``capture_diffs`` (which keeps the
-    scrubbed text). With both off nothing asks for it, so no patch is ever read —
+    The diff is fetched only for ``diff_digest``, which keeps the derived structure
+    and never the text. With all off nothing asks for it, so no patch is ever read —
     the default costs one ``git log`` per poll and nothing else."""
     if policy is None:
         return (False, False, False)
-    return (bool(getattr(policy, "wants_body", False)),
-            bool(getattr(policy, "wants_diffstat", False)),
-            bool(getattr(policy, "diff_digest", False)
-                 or getattr(policy, "capture_diffs", False)))
+    return (bool(getattr(policy, "commit_body", False)),
+            bool(getattr(policy, "diffstat", False)),
+            bool(getattr(policy, "diff_digest", False)))
 
 
 def build_commit_event(commit, repo: str, *, body: str = "", diffstat: str = "",
@@ -604,7 +603,7 @@ def watch_commits_live(emitter, roots, *, stop=None, poll_sec: float = 30.0,
 
 
 # --------------------------------------------------------------------------- #
-# Live git diff shell-out (only reached when diff capture is enabled)
+# Live git diff shell-out (only reached when the diff digest is on)
 # --------------------------------------------------------------------------- #
 def _find_repo_root(path: str, _cache: dict[str, str | None] = {}) -> str | None:
     """Nearest ancestor directory containing a ``.git`` entry, or None. Memoized by
@@ -683,9 +682,9 @@ def _git_diff_worktree(repo: str, rel: str, max_bytes: int, timeout: float = 5.0
 
 def _make_diff_fn(policy):
     """Build the `diff_fn(abs_path)->str|None` closure for live capture, or None when
-    capture is off. Enforces the secrets denylist, config ignore globs, and the repo's
+    the digest is off. Enforces the secrets denylist, config ignore globs, and the repo's
     ``.tlignore`` capture-side before shelling out to git."""
-    if policy is None or not getattr(policy, "capture_diffs", False):
+    if policy is None or not getattr(policy, "diff_digest", False):
         return None
     import os
     from throughlog.privacy.diff_policy import is_secret_file, path_ignored

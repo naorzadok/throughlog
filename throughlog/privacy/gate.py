@@ -4,33 +4,30 @@ gate(event, allowlist, policy=DEFAULT_POLICY, app_policy=DEFAULT_APP_POLICY)
     -> NormalizedEvent (stamped) | Dropped
 
 Deterministic. Runs:
-  0. consume the ``_first_party`` / ``_focus_path`` transients (see FIRST_PARTY_KEY,
-     FOCUS_PATH_KEY),
+  0. consume the ``_first_party`` transient (see FIRST_PARTY_KEY),
   1. allowlist check on path-bearing event types,
   1b. (opt-in, default OFF) sensitive-app denylist — a denied focus/deep-work
       session is anonymized to a duration-only time block rather than dropped,
-  2. clipboard typing (never store raw; drop credential-shaped) + an optional
-     preview, kept only when ``_focus_path`` lands inside the same allowlist,
+  2. refuse CLIPBOARD events: clipboard capture was removed, so nothing from a
+     clipboard is stored (events stored earlier still load and render),
   2b. discard gate-derived claims (``diff_digest``/``diff_ref``/...) from every
       AGENT_REPORT — the gate makes those claims, senders do not,
-  3a. (opt-in, default OFF) diff/digest/body/diffstat capture — per-file scrub for
-      FILE_CHANGE/GIT_COMMIT, plus a *first-party* AGENT_REPORT; the structural
-      ``diff_digest`` (names + counts, never a code line) and the scrubbed diff
-      itself are separately switchable, and the diff is parked on the transient
-      ``_diff_clean`` key for the bus to sidecar,
+  3a. (opt-in by policy) digest/body/diffstat capture — per-file scrub for
+      FILE_CHANGE/GIT_COMMIT, plus a *first-party* AGENT_REPORT. A diff is only
+      read to derive the structural ``diff_digest`` (names + counts, never a code
+      line); its text is never stored,
   3. content-field stripping (metadata-by-default) for everything not kept above,
   4. recursive redaction of every remaining string value (secrets + home paths),
   5. privacy audit stamp.
 
 The agent-report trust split is by **transport, not by content**: a report read
 from the local drop folder (a path only local processes can write) is treated like
-a local commit, and a report that arrived over HTTP/relay/sync is fully stripped —
-the relay gates with DEFAULT_POLICY and never honors a sender toggle. Nothing in
-the payload participates in that decision.
+a local commit, and any other report is fully stripped. Nothing in the payload
+participates in that decision.
 
 With the DEFAULT (capture-off) policies, steps 1b and 3a are no-ops and behavior is
 byte-identical to before those features existed: any ``diff``/``body`` field is
-stripped exactly as before, and no title is anonymized.
+stripped, and no title is anonymized.
 """
 
 from __future__ import annotations
@@ -72,8 +69,8 @@ _DIFF_AWARE_TYPES = frozenset({FILE_CHANGE, GIT_COMMIT})
 
 # An AGENT_REPORT is the spoof surface, so it joins them ONLY when the ingest path
 # marked it first-party (see FIRST_PARTY_KEY) — that marker is set by the local
-# drop-folder reader and by nothing else, so a report over HTTP/relay/sync falls
-# through to the content strip exactly as it always did.
+# drop-folder reader and by nothing else, so any other report falls through to
+# the content strip.
 #
 # The transient the ingest path uses to say "this arrived over a local transport".
 # A transient (`_`-prefixed) key is the right channel because `schema.to_dict`
@@ -83,20 +80,6 @@ _DIFF_AWARE_TYPES = frozenset({FILE_CHANGE, GIT_COMMIT})
 # consumes it — it is popped before anything else runs, so it can never be
 # persisted even by a future writer that forgets the transient rule.
 FIRST_PARTY_KEY = "_first_party"
-
-# The transient the clipboard adapter uses to say "the window focused when this was
-# copied resolved to <path>". Same channel and same reasoning as FIRST_PARTY_KEY: it
-# is process-local by construction, so it cannot be forged and cannot be persisted.
-#
-# The gate — not the adapter — decides what it means, by running it through the very
-# same `allowlist` that governs FILE_CHANGE and SHELL_COMMAND. That is the whole
-# design: the adapter answers "where was the user", the allowlist answers "is that a
-# tracked project", and nothing needs a second, weaker copy of the boundary.
-#
-# Absent or unresolvable means OUT of scope, never "unrestricted". A missing focus
-# probe (no `uiautomation`, an unsupported desktop, a test emitter that never set it)
-# must cost a preview, not grant one.
-FOCUS_PATH_KEY = "_focus_path"
 
 # Raw content fields that are stripped entirely (metadata-by-default).
 _CONTENT_DROP_KEYS = ("content", "file_contents", "diff", "body", "text_full", "snippet_full")
@@ -133,12 +116,10 @@ def _redact_walk(obj: Any, found: set[str]) -> Any:
 
 def _capture_diff(event: NormalizedEvent, policy: DiffPolicy,
                   redactions: set[str]) -> None:
-    """Step 3a (opt-in). Per-file scrub the ``diff`` field, then take two separately
-    switchable things from the *scrubbed* text: a structural digest (``diff_digest``,
-    a real payload key) and/or the clean diff itself, parked on the transient
-    ``_diff_clean`` key for the bus to write to a sidecar. The raw ``diff`` is always
+    """Step 3a (opt-in). Per-file scrub the ``diff`` field and derive a structural
+    digest (``diff_digest``) from the *scrubbed* text. The ``diff`` itself is always
     removed from the payload here. A committed secret-file hunk inside a multi-file
-    diff is dropped by the secrets denylist / ignore globs before either runs.
+    diff is dropped by the secrets denylist / ignore globs before it is read.
 
     Deriving the digest *after* the scrub, inside the same loop, is the whole safety
     argument for it being on by default: it can only ever see text that already
@@ -149,9 +130,7 @@ def _capture_diff(event: NormalizedEvent, policy: DiffPolicy,
     if not isinstance(raw, str) or not raw:
         return
     del event.payload["diff"]
-    kept: list[str] = []
     digests: list[dd.FileDigest] = []
-    total_lines = 0
     truncated = False
     for file_rel, hunk in dp.split_diff_by_file(raw):
         if dp.is_secret_file(file_rel) or dp.path_ignored(file_rel, policy.ignore_globs):
@@ -167,24 +146,10 @@ def _capture_diff(event: NormalizedEvent, policy: DiffPolicy,
             fd = dd.digest_file(file_rel, clean)
             if fd is not None:
                 digests.append(fd)
-        if policy.capture_diffs:
-            kept.append(clean)
-            total_lines += clean.count("\n") + 1
-    if kept:
-        event.payload["_diff_clean"] = "\n".join(kept)   # transient -> bus sidecar
-        event.payload["diff_lines"] = total_lines
-        event.payload["diff_truncated"] = truncated
     if digests:
         event.payload["diff_digest"] = dd.DiffDigest(
             files=tuple(digests), truncated=truncated).to_payload()
         redactions.add(dp.DIFF_DIGESTED)
-    if not policy.capture_diffs:
-        # `scrub_diff` reports what *it* did, and it runs either way — the digest is
-        # derived from its output. But an audit trail claiming `diff_captured` when
-        # nothing was retained reads as a leak that did not happen, so drop the code
-        # the retention step never earned. `diff_scrubbed` stays: it is true, and it
-        # is the reason the digest is safe.
-        redactions.discard(dp.DIFF_CAPTURED)
 
 
 def gate(event: NormalizedEvent, allowlist: Allowlist,
@@ -192,13 +157,12 @@ def gate(event: NormalizedEvent, allowlist: Allowlist,
          app_policy: AppPolicy = DEFAULT_APP_POLICY) -> NormalizedEvent | Dropped:
     redactions: set[str] = set()
 
-    # 0. Consume the transients. Popped first and unconditionally: they must not
+    # 0. Consume the transient. Popped first and unconditionally: it must not
     #    reach step 4's redaction walk or any writer, on any return path including
-    #    an early Dropped — and reading them here (rather than from parameters) is
+    #    an early Dropped — and reading it here (rather than from a parameter) is
     #    what keeps the gate's signature, and every custom `gate_fn` and test
     #    emitter, unchanged.
     first_party = event.payload.pop(FIRST_PARTY_KEY, False) is True
-    focus_path = event.payload.pop(FOCUS_PATH_KEY, None)
 
     # 1. Allowlist — path-gated event types must resolve to an allowed path.
     path_key = _PATH_GATED.get(event.type)
@@ -225,31 +189,9 @@ def gate(event: NormalizedEvent, allowlist: Allowlist,
                 event.payload["satellites"] = kept
                 redactions.add(ap.SATELLITE_DENIED)
 
-    # 2. Clipboard — replace raw content with a typed summary; drop credentials.
+    # 2. Clipboard capture was removed: whatever still sends one is refused.
     if event.type == CLIPBOARD:
-        raw = event.payload.get("content", "")
-        summary = redactors.classify_clipboard(raw)
-        if summary.get("kind") == "credential":
-            return Dropped("clipboard_credential", event)
-        # Preserve any non-content metadata the adapter attached, then overlay summary.
-        meta = {k: v for k, v in event.payload.items() if k != "content"}
-        event.payload = {**meta, **summary}
-        redactions.add("clipboard_typed")
-        # The preview is scoped, not just switched on: it is kept only when the copy
-        # happened inside a tracked project. A clipboard is a single global resource
-        # shared by every app on the machine, so an unscoped preview would quietly
-        # reach further than any other signal here — further than the *denylist*
-        # even, which anonymizes a bank window's title while its copied account
-        # number sailed past. Scoping it to the allowlist is what makes it safe
-        # enough to ship on (see `config.example.json`).
-        if policy.clipboard_preview:
-            if not allowlist.allows(str(focus_path) if focus_path else None):
-                redactions.add(dp.CLIPBOARD_OUT_OF_SCOPE)
-            else:
-                preview, preds = dp.make_clipboard_preview(raw, policy)
-                if preview:
-                    event.payload["preview"] = preview
-                    redactions.update(preds)
+        return Dropped("clipboard_removed", event)
 
     # 2b. An agent report never keeps a claim the gate is supposed to make about it.
     #     This runs for EVERY agent report, first-party or not, and before step 3a —
@@ -265,7 +207,7 @@ def gate(event: NormalizedEvent, allowlist: Allowlist,
         if first_party:
             redactions.add(dp.AGENT_LOCAL_TRANSPORT)
 
-    # 3a. Opt-in diff/body/diffstat capture. First-party events only: the two local
+    # 3a. Opt-in digest/body/diffstat capture. First-party events only: the two local
     #     adapter types always, and an agent report only when the ingest path marked
     #     it first-party — a local hook writing to the drop folder is as trustworthy
     #     as the commit watcher, and treating it like an anonymous remote sender was
@@ -275,14 +217,14 @@ def gate(event: NormalizedEvent, allowlist: Allowlist,
     if policy.diff_aware and (event.type in _DIFF_AWARE_TYPES
                               or (first_party and event.type == AGENT_REPORT)):
         body = event.payload.get("body")
-        if policy.wants_body and isinstance(body, str) and body:
+        if policy.commit_body and isinstance(body, str) and body:
             cleaned, reds = redactors.scrub(body)
             event.payload["body"] = cleaned
             redactions.add(dp.COMMIT_BODY_CAPTURED)
             redactions.update(reds)
             kept_keys.add("body")
         stat = event.payload.get("diffstat")
-        if policy.wants_diffstat and isinstance(stat, str) and stat:
+        if policy.diffstat and isinstance(stat, str) and stat:
             cleaned, reds = redactors.scrub(stat)
             event.payload["diffstat"] = cleaned
             redactions.add(dp.DIFFSTAT_CAPTURED)
@@ -295,12 +237,8 @@ def gate(event: NormalizedEvent, allowlist: Allowlist,
             del event.payload[k]
             redactions.add("content_stripped")
 
-    # 4. Redact every remaining string value (secrets + home paths). The already-
-    #    scrubbed transient diff is held out (it's large and clean) and restored.
-    clean_diff = event.payload.pop("_diff_clean", None)
+    # 4. Redact every remaining string value (secrets + home paths).
     event.payload = _redact_walk(event.payload, redactions)
-    if clean_diff is not None:
-        event.payload["_diff_clean"] = clean_diff
 
     # 5. Stamp the audit trail.
     event.privacy = Privacy(gate_version=GATE_VERSION,
@@ -343,8 +281,6 @@ def _audit_main(argv: list[str] | None = None) -> int:
     ap.add_argument("--audit", required=True, metavar="FILE",
                     help="persisted v2 JSONL events file to audit")
     ap.add_argument("--show", type=int, default=5, help="sample N leaks if any")
-    ap.add_argument("--diffs", metavar="DIR", default=None,
-                    help="also audit every diff sidecar (*.patch) under DIR")
     ap.add_argument("--no-inventory", action="store_true",
                     help="skip the what-is-collected inventory")
     args = ap.parse_args(argv)
@@ -384,25 +320,9 @@ def _audit_main(argv: list[str] | None = None) -> int:
                 print(f"LEAK {ev.get('event_id')}: {found} :: {blob[:160]}")
                 shown += 1
 
-    diff_files = 0
-    if args.diffs:
-        for patch in sorted(Path(args.diffs).glob("*.patch")):
-            diff_files += 1
-            body = patch.read_text(encoding="utf-8", errors="replace")
-            found = _residual(body)
-            if found:
-                leaks += 1
-                for t in found:
-                    leak_types[t] = leak_types.get(t, 0) + 1
-                if shown < args.show:
-                    print(f"LEAK {patch.name}: {found} :: {body[:160]}")
-                    shown += 1
-
     print(f"audited events     : {total}")
     if damaged:
         print(f"damaged lines      : {damaged} (scanned as plain text)")
-    if args.diffs:
-        print(f"audited diff files : {diff_files}")
     print(f"redaction histogram: {red_hist}")
     print(f"egress leaks found : {leaks}  {leak_types}")
     if not args.no_inventory:
