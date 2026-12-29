@@ -491,7 +491,7 @@ def apply_retention(plan: RetentionPlan) -> PurgeOutcome:
             left = db.clean_up()
             if left:
                 out.errors.append("deleted text may still be in the database's temporary "
-                                  f"file: {left}. The next clean-up tries again.")
+                                  f"file: {left}. It is cleared when ThroughLog is closed.")
     finally:
         if db is not None:
             db.close()
