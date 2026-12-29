@@ -173,6 +173,17 @@ The bounded window never went back, so a day missed while the machine was off st
 - **`.jsonl` files are recorded, `.log` files are not.** ThroughLog's own data folder is excluded, or it would record itself recording.
 - **Full commit messages reach the prompt and the archive** when `privacy.commit_body` is on.
 
+### The database — `throughlog/store.py`, `data/throughlog.db`
+
+Written beside the day files, which every reader still uses for now. Only `store.py` opens it, and only `bus.py` hands it captured events; `tests/test_database.py::OneWayIn` fails otherwise.
+
+- **A database problem never stops capture and never touches the day file.** A locked, full or damaged database does not make `Database.add_event` raise, and the bus catches anything else. What could not be written waits in memory (bounded) and is retried, and the problem shows in `daemon_status.json` under `errors.database`.
+- **File saves are not events here.** Each file has one row per day with a count and the time spans it was being changed; a span ends after 15 quiet minutes (`SPAN_GAP_SEC`, the same number as `blocks.GAP_SEC`). Build output is a count per folder. Saves are written in groups, at most 2 seconds apart; everything else at once.
+- **The same event twice is one event** (`timeline._prefer` picks the copy). A repeated save is counted once, because its id is remembered in `save_ids`.
+- **A file it cannot understand is refused, never replaced**: damaged (`DamagedStore`), a newer format (`NewerFormat`), or another program's database.
+- **Only the owner's account can open it**, side files included (`ownerfile.py`). When that cannot be set it warns and keeps recording.
+- **`model_sends` records what left for a model**: when, why, which model and host, how much, and the result, never the text. The row is written before the send. `LLMClient(send_log=...)` is optional; the app supplies it, library callers and tests do not.
+
 ### Every day is entried exactly once (`synthesize.py`)
 
 The per-day watermark is the pipeline's contract, not a feature: `journal/.synth_state.json` is always loaded and saved (`use_state = not options.redo`), and `entered_days: {day_key: sha}` records the fingerprint of each day already written. A day is re-entried only when it is absent or its hash changed, so late-arriving events for an old day *do* re-enter it while an untouched day is never re-billed. The legacy `synth_days: [...]` list is read as "done, hash unknown" and migrated on the next write. `--redo` ignores the watermark entirely (needed when prompts improve, or to repair history). This is what makes the bounded window cheap as well as safe: a nightly run entries one new day, not the corpus.

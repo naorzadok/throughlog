@@ -25,7 +25,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from throughlog import catchup, daystatus, synthesize
+from throughlog import catchup, daystatus, store, synthesize
 from throughlog.safejson import UnreadableFile
 from throughlog.schema import GIT_COMMIT, NormalizedEvent
 from throughlog.categorize import categorize_events
@@ -104,7 +104,7 @@ def build_client(cfg: dict[str, Any], *, enable: bool):
         return None
     else:
         _warn_cloud_window(cfg)
-    return LLMClient(llm_cfg)
+    return LLMClient(llm_cfg, send_log=store.SendLog(data_dir(cfg) / store.DB_NAME))
 
 
 def _warn_cloud_window(cfg: dict[str, Any]) -> None:
@@ -279,6 +279,19 @@ def _catch_up(cfg: dict[str, Any], ddir: Path, projects: list[dict[str, Any]],
             f"{report.waiting} still waiting")
 
 
+def _keep_day_results(ddir: Path, journal_dir: Path, say: Any) -> None:
+    """Copy what became of each day into the database. The journal's own file stays the one
+    that is read for now, so a failure here is said and changes nothing else."""
+    records = daystatus.load(journal_dir)
+    if not records:
+        return
+    try:
+        with store.Database(ddir / store.DB_NAME, log=say) as db:
+            db.save_day_results(records)
+    except store.StoreError as exc:
+        say(f"[tl] day results were not saved to the database: {exc}")
+
+
 def cmd_synthesize(args: argparse.Namespace) -> int:
     from throughlog import synthrun
 
@@ -389,6 +402,8 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
             or getattr(args, "all", False) or getattr(args, "days", None) is not None):
         _catch_up(cfg, ddir, projects, sources, res, client, say, journal_dir=journal_dir,
                   today=today, options=options)
+    if not (args.events or args.replay or args.journal_dir):
+        _keep_day_results(ddir, journal_dir, say)
     say(f"[tl] days: {res.days_written} written, {res.days_facts_only} saved as facts only, "
         f"{res.days_failed} failed, {res.days_skipped} already current")
     if res.summaries:
@@ -570,7 +585,8 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     if repos:
         roots = cfgmod.allowlist_roots(cfg, projects)
         bus = EventBus(events_dir, Allowlist([str(r) for r in roots]),
-                       diff_policy=cfgmod.diff_policy_from(cfg, projects))
+                       diff_policy=cfgmod.diff_policy_from(cfg, projects),
+                       store=store.Database(ddir / store.DB_NAME))
         try:
             res = adoptmod.backfill_commits(
                 bus.emit, repos, events_dir=events_dir,
@@ -1032,7 +1048,9 @@ def cmd_pull(args: argparse.Namespace) -> int:
         return 0
 
     roots = cfgmod.allowlist_roots(cfg, projects)
-    bus = EventBus(cfgmod.data_dir(cfg) / "events", Allowlist([str(r) for r in roots]))
+    ddir = cfgmod.data_dir(cfg)
+    bus = EventBus(ddir / "events", Allowlist([str(r) for r in roots]),
+                   store=store.Database(ddir / store.DB_NAME))
     print(f"[tl] pulling {len(pullable)} GitHub repo(s){' (watch)' if args.watch else ''}…")
     try:
         n = github_pull.pull_github_live(bus, token=token, projects=projects,

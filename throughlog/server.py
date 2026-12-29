@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+from throughlog import store
 from throughlog.config import BASE_DIR, data_dir, load_config, load_projects
 from throughlog.safejson import UnreadableFile
 from throughlog.schema import (
@@ -911,7 +912,8 @@ def backfill_project(entry: dict[str, Any], cfg: dict[str, Any],
         ddir = Path(data_dir_path)
         bus = EventBus(ddir / "events",
                        Allowlist([str(r) for r in allowlist_roots(cfg, projects)]),
-                       diff_policy=diff_policy_from(cfg, projects))
+                       diff_policy=diff_policy_from(cfg, projects),
+                       store=store.Database(ddir / store.DB_NAME))
         try:
             res = adoptmod.backfill_commits(bus.emit, repos, events_dir=ddir / "events",
                                             project_id=str(entry.get("id", "")))
@@ -1972,7 +1974,7 @@ def _llm_client(cfg: dict[str, Any]) -> Any:
         from throughlog.llm.client import LLMConfig, LLMClient
         c = LLMConfig.from_config(cfg)
         if c.resolve_key() or c.is_local:     # a local endpoint needs no key
-            return LLMClient(c)
+            return LLMClient(c, send_log=store.SendLog(data_dir(cfg) / store.DB_NAME))
     except Exception:
         pass
     return None
@@ -2411,8 +2413,9 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
         def _handle_local_test(self) -> None:
             from throughlog.llm.client import (LLMConfig, LLMClient, LLMError,
                                                _classify_error)
-            c = LLMConfig.from_config(self._cfg())
-            client = LLMClient(c)
+            cfg = self._cfg()
+            c = LLMConfig.from_config(cfg)
+            client = LLMClient(c, send_log=store.SendLog(data_dir(cfg) / store.DB_NAME))
             targets = client._targets()
             if not targets:
                 self._render_settings(error="No model configured to test.", code=400)

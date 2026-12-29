@@ -41,6 +41,7 @@ from typing import Any, Callable
 from throughlog.schema import NormalizedEvent, now_iso
 from throughlog.bus import EventBus
 from throughlog.lock import CaptureLock
+from throughlog.store import DB_NAME, Database
 from throughlog.privacy.allowlist import Allowlist
 from throughlog import config as cfgmod
 from throughlog.sources import (os_focus, proc_monitor, fs_git, intent_bridge,
@@ -294,6 +295,12 @@ class Supervisor:
 
     # -- status ------------------------------------------------------------- #
     def status(self, *, alive: bool = True) -> dict[str, Any]:
+        stats, errors = self.bus.stats(), dict(self.errors)
+        database = stats.get("database") or {}
+        if database.get("error") or database.get("lost"):
+            errors["database"] = (database["error"] or "working again") + (
+                f" ({database['lost']} events are only in the day files)"
+                if database["lost"] else "")
         return {
             "alive": alive,
             "pid": os.getpid(),
@@ -302,11 +309,26 @@ class Supervisor:
             "paused": self.paused.is_set(),
             "sources": [s.name for s in self.sources],
             "threads_alive": sum(1 for t in self._threads if t.is_alive()),
-            "errors": dict(self.errors),
-            "stats": self.bus.stats(),
+            "errors": errors,
+            "stats": stats,
         }
 
+    def _record_health(self, *, alive: bool) -> None:
+        """Keep each source's state in the database too, so a gap in a day can be told
+        apart from a source that was not running. Only the kind of failure is kept: the
+        message can hold a path that never went through the gate."""
+        store = getattr(self.bus, "store", None)
+        if store is None:
+            return
+        running = ("stopped" if not alive else "paused" if self.paused.is_set() else "ok")
+        states = {s.name: (running, "") for s in self.sources}
+        for name, error in list(self.errors.items()):
+            kind = error.partition(":")[0]
+            states[name] = ("failed", kind if kind.isidentifier() else "")
+        store.save_source_health(states)
+
     def write_status(self, *, alive: bool = True) -> None:
+        self._record_health(alive=alive)
         if self.status_path is None:
             return
         import json
@@ -497,7 +519,8 @@ def build_runtime(*, enable_agents: bool = True,
     journal_dir = cfgmod.BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
     diff_policy = cfgmod.diff_policy_from(cfg, projects)
     bus = EventBus(ddir / "events", allow, diff_policy=diff_policy,
-                   app_policy=cfgmod.app_policy_from(cfg))
+                   app_policy=cfgmod.app_policy_from(cfg),
+                   store=Database(ddir / DB_NAME))
 
     agent_drop = cfgmod.agent_drop_dir(cfg)
     agent_archive = agent_drop / "_processed"

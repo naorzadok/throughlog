@@ -10,6 +10,10 @@ left this process, so killing it loses nothing already confirmed. The slower ste
 forcing the line out of the operating system's cache, happens at most every
 ``SYNC_INTERVAL_SEC``: that bounds what a power cut can cost to a few seconds
 without paying for a disk sync on every file save.
+
+Given a ``store``, each event also goes into the database (``store.py``), after the gate
+and after its day-file line. A failing database costs the day file nothing: it is noted in
+``stats()``, which the supervisor puts in its status file.
 """
 
 from __future__ import annotations
@@ -18,11 +22,11 @@ import os
 import threading
 import time
 from collections import Counter
-from datetime import datetime
 from pathlib import Path
 from typing import Callable, TextIO
 
 from throughlog.schema import NormalizedEvent
+from throughlog.store import Database, day_of
 from throughlog.privacy.allowlist import Allowlist
 from throughlog.privacy.gate import gate as default_gate, Dropped
 from throughlog.privacy.app_policy import AppPolicy, DEFAULT_APP_POLICY
@@ -48,15 +52,6 @@ def _ends_mid_line(path: Path) -> bool:
         return False
 
 
-def _date_key(ts_wall: str) -> str:
-    try:
-        return datetime.fromisoformat(ts_wall).strftime("%Y%m%d")
-    except (ValueError, TypeError):
-        # Fallback: first 10 chars "YYYY-MM-DD" -> "YYYYMMDD".
-        head = (ts_wall or "")[:10].replace("-", "")
-        return head or "00000000"
-
-
 class EventBus:
     def __init__(self, out_dir: str | Path, allowlist: Allowlist,
                  gate_fn: GateFn = default_gate, *,
@@ -64,13 +59,16 @@ class EventBus:
                  app_policy: AppPolicy = DEFAULT_APP_POLICY,
                  sync_interval_sec: float = SYNC_INTERVAL_SEC,
                  clock: Callable[[], float] = time.monotonic,
-                 fsync: Callable[[int], None] = os.fsync):
+                 fsync: Callable[[int], None] = os.fsync,
+                 store: Database | None = None):
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.allowlist = allowlist
         self.gate_fn = gate_fn
         self.diff_policy = diff_policy
         self.app_policy = app_policy
+        # Written beside the day files. They come first and do not depend on it.
+        self.store = store
         self.written = 0
         self.dropped: Counter[str] = Counter()
         self.redactions: Counter[str] = Counter()
@@ -95,8 +93,13 @@ class EventBus:
             for r in result.privacy.redactions:
                 self.redactions[r] += 1
 
-        self._write(_date_key(result.ts_wall), result.to_json())
+        self._write(day_of(result.ts_wall), result.to_json())
         self.written += 1
+        if self.store is not None:
+            try:
+                self.store.add_event(result.to_dict())
+            except Exception as exc:    # the event is already safe in the day file
+                self.store.report(f"unexpected {type(exc).__name__}", lost=1)
         return True
 
     def _write(self, date_key: str, line: str) -> None:
@@ -160,6 +163,8 @@ class EventBus:
             for key in list(self._handles):
                 self._discard(key)
             self._unsynced.clear()
+        if self.store is not None:
+            self.store.close()
 
     def __enter__(self) -> "EventBus":
         return self
@@ -168,9 +173,12 @@ class EventBus:
         self.close()
 
     def stats(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "written": self.written,
             "dropped_total": sum(self.dropped.values()),
             "dropped": dict(self.dropped),
             "redactions": dict(self.redactions),
         }
+        if self.store is not None:
+            out["database"] = self.store.health()
+        return out

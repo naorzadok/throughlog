@@ -17,7 +17,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from throughlog import cli, daystatus, synthrun, tray
+from throughlog import cli, daystatus, store, synthrun, tray
 from throughlog import synthesize as syn
 from throughlog.llm.client import LLMError
 from throughlog.synthesize import SynthesisOptions
@@ -184,6 +184,22 @@ class TheWholeCommand(_Temp):
         self.assertNotIn("done", (self.tmp / "data" / "synthesize.log")
                          .read_text(encoding="utf-8").lower())
         self.assertIn("incomplete", tray.journal_line(self.tmp / "data"))
+
+    def test_the_database_holds_the_same_results(self):
+        self.synthesize(_Down())
+        with store.open_reader(self.tmp / "data" / store.DB_NAME) as db:
+            kept = db.day_results()
+        self.assertEqual(kept, {day.replace("-", ""): rec for day, rec in
+                                daystatus.load(self.tmp / "journal").items()})
+        self.assertEqual({r["status"] for r in kept.values()}, {"failed"})
+
+    def test_a_database_that_cannot_be_used_does_not_fail_the_run(self):
+        (self.tmp / "data").mkdir(parents=True, exist_ok=True)
+        (self.tmp / "data" / store.DB_NAME).write_bytes(b"not a database" * 100)
+        code, st = self.synthesize(None)
+        self.assertEqual((code, st["state"]), (0, "done"))
+        self.assertIn("the database", (self.tmp / "data" / "synthesize.log")
+                      .read_text(encoding="utf-8"))
 
     def test_no_model_finishes_as_facts_only(self):
         _, st = self.synthesize(None)
