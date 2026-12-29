@@ -50,6 +50,15 @@ def load_projects(path: str | Path | None = None) -> list[dict[str, Any]]:
     return safejson.read_projects(src)[1]
 
 
+def registered_projects() -> list[dict[str, Any]] | None:
+    """The user's own registry, or None when it is missing or unreadable. For decisions
+    that must not mistake "unknown" for "no projects", such as deleting old days."""
+    try:
+        return load_projects(PROJECTS_PATH)
+    except (OSError, ValueError):
+        return None
+
+
 def allowlist_roots(config: dict[str, Any] | None = None,
                     projects: list[dict[str, Any]] | None = None) -> list[Path]:
     """Resolve the directory allowlist: every tracked project's signal paths,

@@ -1249,6 +1249,10 @@ class Captured:
         events, more = _combine(day, lines, rows, known)
         return events, damaged + more
 
+    def stored_size(self, path: Path | str) -> int:
+        """How much of a day the database itself holds."""
+        return self._ask(lambda db: db.day_size(Path(path).stem)) or 0
+
     def size(self, path: Path | str) -> int | None:
         """How big a day is; a different number means the day changed. None when nothing
         holds it."""

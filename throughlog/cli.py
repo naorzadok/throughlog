@@ -406,8 +406,9 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         jcalls = f" + {pd.entry_calls} entries" if pd.entry_calls else ""
         say(f"  {pd.project_id}: {pd.event_count} events, "
             f"{pd.llm_calls} llm call(s){jcalls}{flag}")
-    if not (args.events or args.replay or args.date or options.redo
-            or getattr(args, "all", False) or getattr(args, "days", None) is not None):
+    bare = not (args.events or args.replay or args.date or options.redo
+                or getattr(args, "all", False) or getattr(args, "days", None) is not None)
+    if bare:
         _catch_up(cfg, ddir, projects, sources, res, client, say, journal_dir=journal_dir,
                   today=today, options=options)
     if not (args.events or args.replay or args.journal_dir):
@@ -428,23 +429,27 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
             f"({m['prompt_tokens']} in / {m['completion_tokens']} out), "
             f"{m['latency_sec']}s")
 
-    # Report-only retention. This is the *automatic* path the plan calls for, and it
-    # lives here rather than in nightly.py because every scheduled route — the
-    # in-process timer, the admin schtasks job, the tray's "Synthesize now" — reaches
-    # the world through this one command. It is also the right moment: the archive
-    # sections that make ageing safe were written seconds ago.
+    # Clean-up of old raw days. It lives here rather than in nightly.py because every
+    # scheduled route (the in-process timer, the admin schtasks job, the tray's
+    # "Synthesize now") reaches the world through this one command, and the archive
+    # sections that make deleting safe were written seconds ago. Without the recorded
+    # consent it only reports, and a narrower or repeated run never deletes.
     try:
         from datetime import date as _date
         from throughlog import config as cfgmod
         from throughlog import retention as retmod
         rpolicy = retmod.policy_from(cfg)
         rplan = retmod.plan_retention(cfgmod.data_dir(cfg), journal_dir, rpolicy,
-                                      today=_date.today())
-        notice = retmod.retention_notice(rplan, rpolicy)
-        if notice:
-            say(notice)
-    except Exception:
-        pass                                # a retention report must never fail a run
+                                      today=_date.today(),
+                                      projects=cfgmod.registered_projects())
+        if bare and rpolicy.deletes_by_itself and not rplan.is_empty:
+            say(retmod.format_outcome(retmod.apply_retention(rplan)))
+        else:
+            notice = retmod.retention_notice(rplan, rpolicy)
+            if notice:
+                say(notice)
+    except Exception as exc:                # never fails a run, and never fails silently
+        say(f"[tl] old raw data could not be checked: {type(exc).__name__}: {exc}")
 
     failed_calls, reason = synthrun.model_problems(res, client)
     if failed_calls:
@@ -748,20 +753,40 @@ def cmd_retention(args: argparse.Namespace) -> int:
     """Report — and only on an explicit, doubly-flagged run, purge — the aged-out
     raw store. `journal/` is never touched: the deterministic archive is the
     permanent record, which is what makes ageing `data/` a compaction and not a loss.
+    `--allow-auto` records the one consent automatic deletion needs; `--stop-auto`
+    takes it back.
     """
     from datetime import date as _date
     from throughlog import config as cfgmod
     from throughlog import retention as retmod
 
     cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
+    if (args.allow_auto or args.stop_auto) and not args.status:
+        from throughlog import appconfig
+        agree = args.allow_auto and not args.stop_auto
+        try:
+            cfg = appconfig.update_retention({"auto_delete": agree})
+        except (OSError, ValueError) as exc:
+            print(f"[tl] the choice could not be saved: {exc}")
+            return 1
+        days = retmod.policy_from(cfg).raw_days
+        print(f"[tl] automatic deletion is on. After each full synthesize, captured days "
+              f"older than {days} days are deleted once every project's work in them is in "
+              f"the journal. The journal is never deleted. Undo: tl retention --stop-auto"
+              if agree else
+              "[tl] automatic deletion is off. Old days are only reported.")
+        if not args.purge:
+            return 0
     policy = retmod.policy_from(cfg)
     if args.days is not None:
         policy = retmod.RetentionPolicy(enabled=True, raw_days=max(0, args.days),
-                                        sidecar_days=max(0, args.days))
+                                        sidecar_days=max(0, args.days),
+                                        agreed=policy.agreed)
 
     ddir = cfgmod.data_dir(cfg)
     journal_dir = BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
-    plan = retmod.plan_retention(ddir, journal_dir, policy, today=_date.today())
+    plan = retmod.plan_retention(ddir, journal_dir, policy, today=_date.today(),
+                                 projects=cfgmod.registered_projects())
 
     print(retmod.format_plan(plan, policy))
     # `--status` wins over `--purge` if somebody passes both: between two readings of
@@ -1662,6 +1687,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="confirm the purge; without it --purge only reports")
     rt.add_argument("--days", type=int, default=None, metavar="N",
                     help="override the configured window for this run")
+    rt.add_argument("--allow-auto", action="store_true",
+                    help="agree once: from now on, delete old days that are safely in the "
+                         "journal after each full synthesize")
+    rt.add_argument("--stop-auto", action="store_true",
+                    help="take that agreement back; old days are only reported")
     rt.set_defaults(func=cmd_retention)
 
     sv = sub.add_parser("serve", help="serve the local dashboard over the journal")

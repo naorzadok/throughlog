@@ -100,8 +100,12 @@ class Readers(_DamagedDay):
         inventory.scan_events([self.day], inv)
         self.assertEqual(inv.events, 2)
 
-    def test_retention_counts_every_line(self):
-        self.assertEqual(retention._count_events(self.day)[0], 7)
+    def test_retention_keeps_a_day_with_damaged_lines(self):
+        plan = retention.plan_retention(
+            self.day.parent.parent, self.day.parent, retention.RetentionPolicy(),
+            today=date(2099, 1, 1), projects=[])
+        self.assertEqual(plan.days, [])
+        self.assertIn("damaged", plan.held[0].reason)
 
     def test_the_audit_scans_damaged_lines_for_secrets(self):
         secret = b'{"payload": {"anchor": "ghp_' + b"a1B2" * 9

@@ -51,7 +51,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from throughlog import store
 from throughlog.store import Database, DayRows, FileRow, Known, StoreError, referenced_diffs
@@ -607,11 +607,17 @@ def _forget_reports(folder: Path, criteria: Criteria, ids: set[str],
             report.get("attribution") or {}, dict)
         return shaped and _hit(report, criteria)
 
+    out.reports_removed += remove_reports(folder, goes, out.errors)
+
+
+def remove_reports(folder: Path, goes: Callable[[Any], bool], errors: list[str]) -> int:
+    """Delete the processed agent reports ``goes`` picks. Shared with retention."""
+    removed = 0
     for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            out.errors.append(f"{path}: could not be checked; it is kept.")
+            errors.append(f"{path}: could not be checked; it is kept.")
             continue
         reports = data if isinstance(data, list) else [data]
         keep = [r for r in reports if not goes(r)]
@@ -624,9 +630,10 @@ def _forget_reports(folder: Path, criteria: Criteria, ids: set[str],
                 tmp.replace(path)
             else:
                 path.unlink()
-            out.reports_removed += len(reports) - len(keep)
+            removed += len(reports) - len(keep)
         except OSError as exc:
-            out.errors.append(f"{path}: {exc}")
+            errors.append(f"{path}: {exc}")
+    return removed
 
 
 def apply_forget(events_dir: Path | str, criteria: Criteria, *,

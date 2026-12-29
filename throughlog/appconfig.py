@@ -23,7 +23,7 @@ observable*. This module is the deliberately conservative chokepoint for them:
 from __future__ import annotations
 
 import os
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +44,8 @@ ALLOWED_PRIVACY = frozenset({"diff_max_lines", "diff_max_bytes",
                              "allowlist_extra", "ignore_globs",
                              "deny_sensitive_apps", "app_denylist",
                              "diff_digest", "commit_body", "diffstat"})
-ALLOWED_RETENTION = frozenset({"enabled", "raw_days", "sidecar_days"})
+ALLOWED_RETENTION = frozenset({"enabled", "raw_days", "sidecar_days",
+                               "auto_delete_agreed"})
 ALLOWED_SYNTHESIS = frozenset({"write_entries", "entry_period", "summary_cadence",
                                "entry_max_tokens", "skip_unchanged",
                                "entry_batch", "max_input_tokens", "max_batch_days",
@@ -149,8 +150,19 @@ def update_retention(patch: dict[str, Any], *,
     value that disables ageing would leave them believing they had configured something.
     So a non-integer or negative window is refused with a message; ``0`` is accepted and
     means off, exactly as it does on disk.
+
+    ``auto_delete`` (true/false) is the consent to automatic deletion. What is stored is
+    the time it was given; saving the form again keeps the first time.
     """
     clean = dict(patch)
+    agree = clean.pop("auto_delete", None)
+    clean.pop("auto_delete_agreed", None)
+    if agree is not None:
+        from throughlog.retention import policy_from
+        path = Path(config_path) if config_path else cfgmod.CONFIG_PATH
+        clean["auto_delete_agreed"] = (policy_from(_load_config_or_seed(path)).agreed or
+                                       datetime.now().isoformat(timespec="seconds")
+                                       ) if agree else ""
     for key in ("raw_days", "sidecar_days"):
         if clean.get(key) is None:
             continue

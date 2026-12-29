@@ -38,7 +38,8 @@
   "retention": {
     "enabled": true,
     "raw_days": 90,
-    "sidecar_days": 90
+    "sidecar_days": 90,
+    "auto_delete_agreed": ""
   },
   "synthesis": {
     "write_entries": true,

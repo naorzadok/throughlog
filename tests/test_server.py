@@ -606,7 +606,7 @@ class PrivacyAndRetentionSettings(unittest.TestCase):
     def test_retention_card_states_the_journal_is_never_touched(self):
         out = server.settings_html({}, [], token="t")
         self.assertIn("the journal never does", out)
-        self.assertIn("Nothing is deleted automatically", out)
+        self.assertIn("nothing is deleted automatically", out)
 
 
 # --------------------------------------------------------------------------- #

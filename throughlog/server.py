@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from throughlog import diskcrypt, keystore, store
+from throughlog import diskcrypt, keystore, retention, store
 from throughlog.timeline import save_count
 from throughlog.config import BASE_DIR, data_dir, load_config, load_projects
 from throughlog.safejson import UnreadableFile
@@ -1647,10 +1647,10 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         '<p class="empty" style="font-size:13px">The raw capture store '
         '(<code>data/</code>) is the most sensitive thing here and the least valuable '
         'to keep — everything durable was already distilled into the journal. So it '
-        'ages out and <b>the journal never does</b>. Nothing is deleted automatically: '
-        'synthesis only tells you what is due, and '
-        '<code>tl retention --purge --yes</code> is what removes it. A day the journal '
-        'has no archive section for is held back rather than purged.</p>'
+        'ages out and <b>the journal never does</b>. Until you agree below, nothing is '
+        'deleted automatically: synthesis only tells you what is due, and '
+        '<code>tl retention --purge --yes</code> removes it. A day is kept until every '
+        'project with work in it has that day in its journal.</p>'
         '<form method="post" action="/settings/retention">' + _hidden_token(token) +
         _checkbox("enabled", "Age out the raw store",
                   bool(ret.get("enabled", True))) +
@@ -1661,7 +1661,10 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         f'<span class="fld"><label for="sidecar_days">Keep diff sidecars for (days)'
         f'</label>'
         f'<input type="number" min="0" id="sidecar_days" name="sidecar_days" '
-        f'value="{_t(ret.get("sidecar_days", 90))}"></span>'
+        f'value="{_t(ret.get("sidecar_days", 90))}"></span>' +
+        _checkbox("auto_delete", "Delete old days automatically once they are safely in "
+                  "the journal. They cannot be brought back.",
+                  bool(retention.policy_from(cfg).agreed)) +
         '<button class="btn primary">Save retention settings</button></form></section>'
     )
 
@@ -2337,7 +2340,8 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                     appconfig.update_privacy(patch)
                     self._redirect("/settings?saved=privacy")
                 elif path == "/settings/retention":
-                    patch = {"enabled": "enabled" in form}
+                    patch = {"enabled": "enabled" in form,
+                             "auto_delete": "auto_delete" in form}
                     for k in ("raw_days", "sidecar_days"):
                         v = field(k).strip()
                         if v:
