@@ -10,21 +10,24 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import threading
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from throughlog import capture, cli, config as cfgmod
+from throughlog import capture, cli, config as cfgmod, gitlog
 from throughlog.bus import EventBus
 from throughlog.privacy.allowlist import Allowlist
 from throughlog.privacy.gate import gate, Dropped
 from throughlog.privacy.diff_policy import DiffPolicy
 from throughlog.schema import make_event, NormalizedEvent, CLIPBOARD, FILE_CHANGE
-from throughlog.sources import agent_ingest
+from throughlog.sources import agent_ingest, fs_git
 
 OLD_SETTINGS = {
     "privacy": {"capture_diffs": True, "clipboard_preview": True,
@@ -134,6 +137,97 @@ class NoStoredDiffText(unittest.TestCase):
 
     def test_policy_has_no_way_to_ask_for_text(self):
         self.assertFalse(hasattr(DiffPolicy(), "capture_diffs"))
+
+
+def _watchdog_saving(path: str, stop: threading.Event) -> dict:
+    """A stand-in ``watchdog`` that reports one save of `path`, then ends the watch,
+    so the live driver runs without the optional package."""
+    class Observer:
+        def schedule(self, handler, root, recursive=False):
+            self.handler = handler
+
+        def start(self):
+            self.handler.on_any_event(types.SimpleNamespace(
+                src_path=path, dest_path="", is_directory=False,
+                event_type="modified"))
+            stop.set()
+
+        def stop(self):
+            pass
+
+        def join(self):
+            pass
+
+    events = types.SimpleNamespace(FileSystemEventHandler=object)
+    observers = types.SimpleNamespace(Observer=Observer)
+    return {"watchdog": types.ModuleType("watchdog"),
+            "watchdog.observers": observers, "watchdog.events": events}
+
+
+class NoDiffOnSave(unittest.TestCase):
+    """A file save is recorded by name; only commits are read for a digest."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.proj = self.root / "proj"
+        (self.proj / ".git").mkdir(parents=True)
+        (self.proj / "a.py").write_text("x = 1\n", encoding="utf-8")
+        self.policy = DiffPolicy(diff_digest=True)
+        self.bus = EventBus(self.root / "events", Allowlist([str(self.proj)]),
+                            diff_policy=self.policy)
+        self.addCleanup(self.bus.close)
+
+    def _stored(self) -> list[dict]:
+        self.bus.close()
+        return [json.loads(line) for f in (self.root / "events").glob("*.jsonl")
+                for line in f.read_text(encoding="utf-8").splitlines()]
+
+    def test_a_save_starts_no_git_diff_and_has_no_digest(self):
+        started = []
+
+        class FakeProc:
+            def __init__(self, argv, **_kw):
+                started.append(argv)
+                self.stdout = io.BytesIO(DIFF.encode())
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        stop = threading.Event()
+        spec = next(s for s in capture.build_sources(
+            {}, [str(self.proj)], idle_fn=lambda: 0.0, diff_policy=self.policy)
+            if s.name == "fs_git")
+        # Windows keeps temp folders under AppData, which the watcher skips.
+        with mock.patch.object(fs_git, "_NOISE_DIR_PARTS",
+                               fs_git._NOISE_DIR_PARTS - {"appdata"}), \
+                mock.patch.dict(sys.modules,
+                             _watchdog_saving(str(self.proj / "a.py"), stop)), \
+                mock.patch("throughlog.generated.GitIgnoreOracle",
+                           lambda: lambda _p: False), \
+                mock.patch.object(subprocess, "Popen", FakeProc):
+            spec.run(self.bus, stop)
+        [event] = self._stored()
+        self.assertEqual(started, [])
+        self.assertNotIn("diff_digest", event["payload"])
+
+    def test_a_commit_still_gets_its_digest(self):
+        repo = str(self.proj)
+        log = (gitlog._REC + gitlog._FLD.join(
+            ["ab" * 20, "Someone", "s@example.com", "2026-08-08T11:00:00+03:00",
+             "add a name"]) + "\na.py")
+        tracker = fs_git.CommitTracker()
+        tracker.bootstrap(repo, "2026-08-08T12:00:00+03:00")
+        fs_git.poll_commits_once(
+            self.bus, [repo], tracker, policy=self.policy,
+            runner=lambda argv: log if "log" in argv else DIFF,
+            now="2026-08-08T12:00:00+03:00")
+        [event] = self._stored()
+        self.assertEqual(event["payload"]["diff_digest"]["files"][0]["path"], "a.py")
 
 
 class NoNetworkPath(unittest.TestCase):

@@ -14,11 +14,10 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from throughlog.bus import EventBus
-from throughlog.privacy.diff_policy import DiffPolicy
 from throughlog.privacy.gate import Allowlist
 from throughlog.sources import fs_git
 from throughlog.sources.fs_git import (
-    FileChurnFilter, RawFsEvent, make_excluder, should_capture_diff, watch_live,
+    FileChurnFilter, RawFsEvent, make_excluder, watch_live,
 )
 
 try:
@@ -35,11 +34,9 @@ def _save(path: str, second: int, action: str = "modified") -> RawFsEvent:
 
 class DataFiles(unittest.TestCase):
     def test_a_data_file_is_recorded_by_name_and_time_only(self):
-        policy = DiffPolicy(diff_digest=True)
-        churn = FileChurnFilter(diff_fn=lambda p: "+secret row", policy=policy)
+        churn = FileChurnFilter()
         [event] = churn.feed(_save("C:/data/run/results.jsonl", 0))
         self.assertEqual(set(event.payload), {"path", "action", "actor"})
-        self.assertFalse(should_capture_diff("results.jsonl", policy))
 
     def test_a_job_appending_for_minutes_is_one_save_a_minute(self):
         churn = FileChurnFilter()

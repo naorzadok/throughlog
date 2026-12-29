@@ -87,8 +87,7 @@ class SourceSpec:
 
 def fs_git_spec(roots: list[str], *,
                 idle_fn: Callable[[], float] | None = None,
-                exclude_dirs: list[str | Path] | None = None,
-                diff_policy: Any = None) -> SourceSpec | None:
+                exclude_dirs: list[str | Path] | None = None) -> SourceSpec | None:
     """The filesystem-watch spec for `roots`, or None when there is nothing to watch.
 
     Factored out of ``build_sources`` because the allowlist is not fixed for the
@@ -104,8 +103,7 @@ def fs_git_spec(roots: list[str], *,
 
     exclude = list(exclude_dirs or [])
     return SourceSpec("fs_git", lambda e, stop: fs_git.watch_live(
-        e, roots, stop=stop, human_active_fn=_human_active, exclude=exclude,
-        policy=diff_policy))
+        e, roots, stop=stop, human_active_fn=_human_active, exclude=exclude))
 
 
 def git_spec(roots: list[str], *, diff_policy: Any = None,
@@ -162,8 +160,7 @@ def build_sources(cfg: dict[str, Any], roots: list[str], *,
             e, idle_fn, stop=stop, idle_threshold_sec=idle_threshold)),
     ]
 
-    fsg = fs_git_spec(roots, idle_fn=idle_fn, exclude_dirs=exclude_dirs,
-                      diff_policy=diff_policy)
+    fsg = fs_git_spec(roots, idle_fn=idle_fn, exclude_dirs=exclude_dirs)
     if fsg is not None:
         specs.append(fsg)
 
@@ -448,7 +445,7 @@ def _reload_registry(sup: Supervisor, bus: EventBus, *, exclude_dirs: list[Path]
     bus.app_policy = cfgmod.app_policy_from(cfg)
 
     sup.cycle_source("fs_git", fs_git_spec(
-        [str(r) for r in roots], exclude_dirs=list(exclude_dirs), diff_policy=policy))
+        [str(r) for r in roots], exclude_dirs=list(exclude_dirs)))
     # The commit watcher is bound to the allowlist too — a newly adopted repo has to
     # start being polled without a restart, exactly like its working tree. Keyed on
     # whether it is *enabled*, not on whether it is currently running: the first

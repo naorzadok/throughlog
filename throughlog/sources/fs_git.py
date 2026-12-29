@@ -47,8 +47,8 @@ _NOISE_EXTS = {
 }
 # Data files that a running job appends to line by line. `.jsonl` used to sit in the
 # ignore list above, which threw away the only record a data project outside git has.
-# It is recorded by name and time only: its rows are data, not code, so no diff is ever
-# read from one, and a job writing for an hour is one save a minute, not one every 2s.
+# It is recorded by name and time only, and a job writing for an hour is one save a
+# minute, not one every 2s.
 _DATA_EXTS = {".jsonl"}
 _DATA_COALESCE_SEC = 60.0
 _NOISE_NAME_PREFIXES = ("~$", ".~", "~")          # Office / editor lock files
@@ -212,35 +212,15 @@ def _elapsed(start: str, end: str) -> float:
     return (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds()
 
 
-def should_capture_diff(rel_path: str, policy) -> bool:
-    """True if a diff may be read for this file (to derive its digest). False when
-    the digest is off, the file is on the secrets denylist, or it matches an ignore
-    glob. Best-effort capture-side filter (the gate re-checks authoritatively from
-    the real per-file diff headers)."""
-    if policy is None or not getattr(policy, "diff_digest", False):
-        return False
-    from throughlog.privacy.diff_policy import is_secret_file, path_ignored
-    if is_data_file(rel_path) or is_secret_file(rel_path):
-        return False
-    if path_ignored(rel_path, getattr(policy, "ignore_globs", ())):
-        return False
-    return True
-
-
 class FileChurnFilter:
     def __init__(self, *, coalesce_sec: float = 2.0, burst_window_sec: float = 5.0,
                  burst_threshold: int = 5, actor_config: ActorConfig | None = None,
-                 diff_fn=None, policy=None, exists_fn=None,
+                 exists_fn=None,
                  generated_fn=None) -> None:
         self.coalesce_sec = float(coalesce_sec)
         self.burst_window = float(burst_window_sec)
         self.burst_threshold = int(burst_threshold)
         self.actor_cfg = actor_config or ActorConfig()
-        # Opt-in diff digest: `diff_fn(abs_path) -> str|None` (the live git shell-out)
-        # and `policy` (the DiffPolicy). Both default None -> no diff is ever attached,
-        # so the deterministic core and existing tests are unchanged.
-        self.diff_fn = diff_fn
-        self.policy = policy
         # `exists_fn(path) -> bool` reports whether a path is still on disk (the live
         # driver passes os.path.exists). Injected rather than imported so the core stays
         # dependency-free; None -> actions are never corrected, byte-identical to before.
@@ -312,14 +292,6 @@ class FileChurnFilter:
             except Exception:
                 pass                               # a git hiccup must not drop the event
 
-        if (self.diff_fn is not None and not e.payload.get(GEN_KEY)
-                and should_capture_diff(path, self.policy)):
-            try:
-                diff = self.diff_fn(path)
-            except Exception:
-                diff = None                        # never let a diff failure drop the event
-            if diff:
-                e.payload["diff"] = diff           # the gate keeps only the digest
         return [e]
 
 
@@ -603,7 +575,7 @@ def watch_commits_live(emitter, roots, *, stop=None, poll_sec: float = 30.0,
 
 
 # --------------------------------------------------------------------------- #
-# Live git diff shell-out (only reached when the diff digest is on)
+# Repo discovery
 # --------------------------------------------------------------------------- #
 def _find_repo_root(path: str, _cache: dict[str, str | None] = {}) -> str | None:
     """Nearest ancestor directory containing a ``.git`` entry, or None. Memoized by
@@ -626,87 +598,11 @@ def _find_repo_root(path: str, _cache: dict[str, str | None] = {}) -> str | None
     return root
 
 
-def _tlignore_globs(repo: str, _cache: dict[str, tuple[str, ...]] = {}) -> tuple[str, ...]:
-    """Read + cache a repo-root ``.tlignore`` (gitignore-style globs). Additive
-    ignore rules specific to the logger, without touching the repo's ``.gitignore``."""
-    import os
-    if repo in _cache:
-        return _cache[repo]
-    from throughlog.privacy.diff_policy import parse_tlignore
-    globs: tuple[str, ...] = ()
-    p = os.path.join(repo, ".tlignore")
-    try:
-        if os.path.isfile(p):
-            with open(p, encoding="utf-8", errors="replace") as f:
-                globs = parse_tlignore(f.read())
-    except OSError:
-        globs = ()
-    _cache[repo] = globs
-    return globs
-
-
-def _git_diff_worktree(repo: str, rel: str, max_bytes: int, timeout: float = 5.0) -> str | None:
-    """Working-tree unified diff of one file vs HEAD/index, via ``git diff``.
-
-    V-03 — the read is BOUNDED at the subprocess boundary (read at most max_bytes+1,
-    then kill), so a multi-GB regenerated/minified file can't OOM the capture process
-    before the cap is applied. argv list + ``--`` before the path => no shell, no
-    injection, flag-like paths treated as pathspec. Any failure (no git, non-repo,
-    decode error) degrades to None."""
-    import subprocess
-    from throughlog.proc import NO_WINDOW
-    try:
-        proc = subprocess.Popen(
-            ["git", "-C", repo, "--no-pager", "diff", "--no-color", "--", rel],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            creationflags=NO_WINDOW)
-    except Exception:
-        return None
-    try:
-        data = proc.stdout.read(max_bytes + 1) if proc.stdout else b""
-    except Exception:
-        data = b""
-    finally:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=timeout)
-        except Exception:
-            pass
-    if not data:
-        return None
-    return data.decode("utf-8", "replace")
-
-
-def _make_diff_fn(policy):
-    """Build the `diff_fn(abs_path)->str|None` closure for live capture, or None when
-    the digest is off. Enforces the secrets denylist, config ignore globs, and the repo's
-    ``.tlignore`` capture-side before shelling out to git."""
-    if policy is None or not getattr(policy, "diff_digest", False):
-        return None
-    import os
-    from throughlog.privacy.diff_policy import is_secret_file, path_ignored
-
-    def _diff_fn(abs_path: str) -> str | None:
-        repo = _find_repo_root(abs_path)
-        if not repo:
-            return None                            # not under a git repo -> v1 skip
-        rel = os.path.relpath(abs_path, repo).replace("\\", "/")
-        globs = tuple(policy.ignore_globs) + _tlignore_globs(repo)
-        if is_secret_file(rel) or path_ignored(rel, globs):
-            return None
-        return _git_diff_worktree(repo, rel, policy.max_bytes)
-
-    return _diff_fn
-
-
 # --------------------------------------------------------------------------- #
-# Live driver — lazy watchdog + git; deterministic cores above stay dep-free.
+# Live driver — lazy watchdog; deterministic cores above stay dep-free.
 # --------------------------------------------------------------------------- #
 def watch_live(emitter, roots, *, stop=None, human_active_fn=lambda: False,
-               exclude=(), policy=None, **cfg) -> None:
+               exclude=(), **cfg) -> None:
     """Watch allowlisted roots, run the churn filter, push FILE_CHANGE events.
     ``human_active_fn`` should report whether a human input happened recently
     (wired to the focus adapter's input signal). ``exclude`` is a list of
@@ -723,8 +619,7 @@ def watch_live(emitter, roots, *, stop=None, human_active_fn=lambda: False,
 
     stop = stop or threading.Event()
     from throughlog.generated import GitIgnoreOracle
-    churn = FileChurnFilter(diff_fn=_make_diff_fn(policy), policy=policy,
-                            exists_fn=os.path.exists,
+    churn = FileChurnFilter(exists_fn=os.path.exists,
                             generated_fn=GitIgnoreOracle(), **cfg)
     _excluded = make_excluder(exclude)
 

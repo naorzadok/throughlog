@@ -1601,8 +1601,8 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         'is recorded normally. <code>tl forget --app &lt;name&gt;</code> is how you '
         'remove what it missed, after the fact.</span></span>'
         + _checkbox("diff_digest",
-                    "Record what changed in a file: +/- line counts and the names of "
-                    "the functions touched (never a line of code)",
+                    "Record what changed in each commit: +/- line counts and the names "
+                    "of the functions touched (never a line of code)",
                     bool(priv.get("diff_digest", True))) +
         _checkbox("commit_body", "Keep the body of commit messages",
                   bool(priv.get("commit_body", True))) +

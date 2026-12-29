@@ -18,7 +18,7 @@ keeping this module dependency-free is what lets the adapter import it without a
 cycle.
 
 Everything is pure except :func:`run_git`, which is the same bounded, shell-free
-subprocess discipline used in ``fs_git._git_diff_worktree``: argv list (no shell,
+subprocess discipline kept everywhere git is run: argv list (no shell,
 no injection), read at most ``max_bytes`` then kill, degrade to ``""`` on any
 failure. A repo we cannot read must never abort the others.
 """

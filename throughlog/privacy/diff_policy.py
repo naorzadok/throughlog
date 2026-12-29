@@ -5,13 +5,12 @@ Pure, stdlib-only, deterministic, simulator-testable. Imported by the gate, the
 commit watcher, config, the simulator and tests.
 
 Three layers of "never read this":
-  1. git's own ``.gitignore`` — free, because diffs come from git, which never
-     shows ignored or untracked files;
+  1. git's own ``.gitignore`` — free, because diffs come from git commits, which
+     do not hold ignored or untracked files;
   2. a hardcoded **secrets-file denylist** (:func:`is_secret_file`), enforced even
      for *tracked* files because git will happily diff a committed ``.env``;
   3. **user globs** — per-project ``signals.ignore_globs`` and
-     ``privacy.ignore_globs``, plus a repo-root ``.tlignore``
-     (:func:`path_ignored`, :func:`parse_tlignore`).
+     ``privacy.ignore_globs`` (:func:`path_ignored`).
 
 The sanitizer (:func:`scrub_diff`) caps size *first* (so a huge diff can't DoS the
 regexes), suppresses binary blobs and private-key blocks whole, scrubs every line
@@ -158,24 +157,6 @@ def path_ignored(rel_path: str, globs: tuple[str, ...]) -> bool:
     return False
 
 
-def parse_tlignore(text: str, *, max_lines: int = 1000) -> tuple[str, ...]:
-    """Parse a ``.tlignore`` (gitignore-style) into a tuple of globs. One glob per
-    line; ``#`` comments and blank lines skipped. Capped at ``max_lines`` so a
-    hostile file can't blow up matching. Additive-only — it can never *un*-ignore."""
-    globs: list[str] = []
-    for i, line in enumerate(text.splitlines()):
-        if i >= max_lines:
-            break
-        s = line.strip()
-        if not s or s.startswith("#"):
-            continue
-        globs.append(s)
-    return tuple(globs)
-
-
-# --------------------------------------------------------------------------- #
-# Per-file decomposition of a (possibly multi-file) unified diff
-# --------------------------------------------------------------------------- #
 _DIFF_HEADER = re.compile(r"^diff --git a/(.+?) b/(.+?)\s*$")
 
 

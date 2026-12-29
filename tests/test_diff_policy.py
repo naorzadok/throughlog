@@ -6,7 +6,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from throughlog.privacy import diff_policy as dp
 from throughlog.privacy.diff_policy import (
-    DiffPolicy, DEFAULT_POLICY, is_secret_file, path_ignored, parse_tlignore,
+    DiffPolicy, DEFAULT_POLICY, is_secret_file, path_ignored,
     split_diff_by_file, scrub_diff,
 )
 
@@ -67,16 +67,6 @@ class PathIgnored(unittest.TestCase):
     def test_empty_inputs(self):
         self.assertFalse(path_ignored("", ("*.sql",)))
         self.assertFalse(path_ignored("a.sql", ()))
-
-
-class SalIgnore(unittest.TestCase):
-    def test_parse_skips_comments_blanks(self):
-        text = "# a comment\n\n*.sql\n  fixtures/**  \n# trailing\n"
-        self.assertEqual(parse_tlignore(text), ("*.sql", "fixtures/**"))
-
-    def test_line_cap(self):
-        text = "\n".join(f"g{i}" for i in range(5000))
-        self.assertEqual(len(parse_tlignore(text, max_lines=10)), 10)
 
 
 class SplitByFile(unittest.TestCase):

@@ -259,7 +259,9 @@ Phase 1.4's other half. `appconfig.update_privacy` also writes `deny_sensitive_a
 | Level | Config | Default | What lands |
 |---|---|---|---|
 | nothing | — | — | path/action only; `diff`/`body` stripped |
-| **structure** | `privacy.diff_digest` | **on** (`config.example.json`) | `diff_digest` payload key: per-file `+N/-M`, symbol **names**, coarse kind. No code line, ever |
+| **structure** | `privacy.diff_digest` | **on** (`config.example.json`) | commits and first-party agent reports: `diff_digest` payload key, per-file `+N/-M`, symbol **names**, coarse kind. No code line, ever |
+
+**A file save is recorded by path and time only.** Capture never reads the working tree's diff and starts no process per save; the digest comes from commits.
 
 **Diff text is never stored.** There is no setting for it: `privacy.capture_diffs` from an older config is ignored and named once (`config.removed_settings_notice`). Sidecars an older version wrote under `data/diffs/` still age out (`retention.py`) and are swept by `tl forget`.
 
@@ -269,7 +271,7 @@ Phase 1.4's other half. `appconfig.update_privacy` also writes `deny_sensitive_a
 
 `commit_body`/`diffstat` are separate switches. A frozen `DiffPolicy` (`config.py::diff_policy_from`) is threaded through the one chokepoint (`bus → gate`); every field defaults `False` in the dataclass. Key invariants when touching this path:
 - **First-party only** — see the trust-split section below for what "first-party" means for an agent report. `FILE_CHANGE`/`GIT_COMMIT` (`gate.py::_DIFF_AWARE_TYPES`) are first-party by construction: a local adapter produced them.
-- **Three-layer ignore** (`diff_policy.py`): git's own `.gitignore` (free — diffs come from `git diff`); a hardcoded secrets-file denylist (`is_secret_file`, basename-scoped — enforced even for *tracked* files); and user globs (`path_ignored`) from per-project `signals.ignore_globs` + an optional repo-root `.tlignore`. A multi-file commit diff is decomposed per-file (`split_diff_by_file`) and each hunk gated independently, so a committed `.env` hunk can't ride along.
+- **Three-layer ignore** (`diff_policy.py`): git's own `.gitignore` (free — diffs come from git commits); a hardcoded secrets-file denylist (`is_secret_file`, basename-scoped — enforced even for *tracked* files); and user globs (`path_ignored`) from per-project `signals.ignore_globs` and `privacy.ignore_globs`. A multi-file commit diff is decomposed per-file (`split_diff_by_file`) and each hunk gated independently, so a committed `.env` hunk can't ride along.
 - **Transients are process-local.** `_`-prefixed payload keys are dropped by `schema.py::to_dict`/`to_json` **and** by `from_dict`, so a transient can never serialize and an ingested report cannot inject one (`_first_party`). That symmetry is what makes the namespace usable as a trust channel.
 - **Never crash, never drop.** `scrub_diff` is fully `try`-guarded and degrades to "no diff" (binary/PEM-block/oversized/non-string all suppress, never raise); `digest_diff`/`digest_file`/`render_digest` are guarded the same way and degrade to an empty digest, including on a malformed payload read back from an older store. The event itself is always persisted.
 
@@ -287,7 +289,7 @@ Nothing called `make_git_commit` live and `.git` is in `_NOISE_DIR_PARTS`, so a 
 - **First sight of a repo starts at *now* and emits nothing.** `CommitTracker.bootstrap` records the watermark and returns. Importing months of history as if it happened today would corrupt every day it landed in, and nothing would raise — retroactive import is `tl adopt`'s job, which is an explicit user action.
 - **The poll window is overlapped and capped** (`since_arg`): overlapped by 5 minutes because commit timestamps come from a committer clock this process does not own, capped at 30 days because a daemon that was off for a year must not come back and import a year. An unparseable or naive watermark takes the cap rather than raising.
 - **Re-emission is waste, not corruption.** The per-repo sha memory is bounded (`SEEN_PER_REPO` 200), so a forgotten sha can be emitted twice — which is safe *only* because the id is derived from the sha and `reconcile` de-dups it. The bound leans on that; don't make the id non-deterministic.
-- **Detail follows the same switches as file changes** (`commit_wants` → `DiffPolicy.wants_body`/`wants_diffstat`/`diff_digest`). Note the digest toggle alone is enough to read the patch: the digest is *derived* from it, and the gate is what discards the text.
+- **Detail follows the privacy switches** (`commit_wants` → `DiffPolicy.wants_body`/`wants_diffstat`/`diff_digest`). Note the digest toggle alone is enough to read the patch: the digest is *derived* from it, and the gate is what discards the text.
 - Watermarks live in `data/git_watermarks.json` (atomic tmp+`replace`, unreadable → start fresh). Every failure in the poll loop is swallowed per-repo: one broken repo must not stop the sweep, and config/git problems must never stop capture.
 
 ### Terminal capture — `throughlog/sources/shell.py` (`SHELL_COMMAND`)
