@@ -123,7 +123,9 @@ def _redact_walk(obj: Any, found: set[str]) -> Any:
         found.update(reds)
         return cleaned
     if isinstance(obj, dict):
-        return {k: _redact_walk(v, found) for k, v in obj.items()}
+        # A commit id is as random as a key; the field name is what says it isn't one.
+        return {k: v if k == "sha" and isinstance(v, str) and redactors.is_commit_id(v)
+                else _redact_walk(v, found) for k, v in obj.items()}
     if isinstance(obj, list):
         return [_redact_walk(v, found) for v in obj]
     return obj
