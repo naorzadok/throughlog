@@ -81,12 +81,25 @@ def reconcile(events, *, drop_rejected: bool = True, dedup: bool = True) -> list
     return merged
 
 
+def _duration(ev: dict) -> float:
+    try:
+        return float((ev.get("payload") or {}).get("duration_sec") or 0.0)
+    except (TypeError, ValueError, AttributeError):
+        return 0.0
+
+
 def _prefer(candidate: dict, incumbent: dict) -> bool:
     """Prefer higher trust; tie-break on earlier receipt (the original, not a retry)."""
     ct = _TRUST_RANK.get(candidate.get("trust", "validated"), 1)
     it = _TRUST_RANK.get(incumbent.get("trust", "validated"), 1)
     if ct != it:
         return ct > it
+    if candidate.get("type") == "SHELL_COMMAND":
+        # A long command is saved while it runs and again when it ends, under one id.
+        # The longest is the most complete.
+        cd, id_ = _duration(candidate), _duration(incumbent)
+        if cd != id_:
+            return cd > id_
     cr = candidate.get("recv_ts") or ""
     ir = incumbent.get("recv_ts") or ""
     return bool(cr) and (not ir or cr < ir)

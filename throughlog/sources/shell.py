@@ -36,6 +36,7 @@ weaker copy of that judgement living in an adapter is the thing that drifts.
 
 from __future__ import annotations
 
+import hashlib
 import os
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -143,6 +144,17 @@ class ProcTick:
     procs: list[ShellProc] = field(default_factory=list)
 
 
+# First save of a command that is still running.
+CHECKPOINT_SEC = 60.0
+
+
+def command_event_id(pid: int, started: str, command: str) -> str:
+    """The same process always gets the same id, so a command seen before and after a
+    restart is one record once ``timeline.reconcile`` has run."""
+    digest = hashlib.sha256(f"{pid}|{started}|{command}".encode("utf-8", "replace"))
+    return f"cmd-{digest.hexdigest()[:24]}"
+
+
 class CommandTracker:
     """Turns ticks of live processes into finished-command events.
 
@@ -160,7 +172,8 @@ class CommandTracker:
         self.trivial = DEFAULT_TRIVIAL if trivial is None else frozenset(trivial)
         self.shells = DEFAULT_SHELLS if shells is None else frozenset(shells)
         self._open: dict[tuple[int, str], dict] = {}
-        self._pending: dict[tuple[str, str], dict] = {}   # (cwd, command) -> record
+        self._pending: dict[tuple[str, ...], dict] = {}   # (cwd, command[, id]) -> record
+        self._since = ""                # first tick: anything older outlived a restart
 
     # -- observation -------------------------------------------------------- #
     def _interesting(self, p: ShellProc) -> bool:
@@ -176,6 +189,8 @@ class CommandTracker:
         return tool not in self.shells
 
     def feed(self, tick: ProcTick) -> list[NormalizedEvent]:
+        self._since = self._since or tick.ts
+        saved: list[NormalizedEvent] = []
         alive: dict[tuple[int, str], ShellProc] = {
             (p.pid, p.started): p for p in tick.procs if self._interesting(p)}
 
@@ -187,32 +202,48 @@ class CommandTracker:
                                    "last": tick.ts}
             else:
                 rec["last"] = tick.ts
+                ran = _elapsed(rec["start"], tick.ts)
+                if ran >= rec.get("next_save", CHECKPOINT_SEC):
+                    # Saved while it runs, at doubling intervals, so a killed capture
+                    # loses at most half of a long command and never the command.
+                    rec["next_save"] = ran * 2
+                    rec["saved"] = True
+                    saved.append(self._build(self._record(rec, tick.ts)))
 
         for key in [k for k in self._open if k not in alive]:
             self._finish(self._open.pop(key), tick.ts)
 
-        return self._flush(tick.ts)
+        return saved + self._flush(tick.ts)
 
     def close(self) -> list[NormalizedEvent]:
         """Finish every in-flight command and release everything still pending."""
-        last = max((r["last"] for r in self._open.values()), default="")
-        for rec in list(self._open.values()):
-            self._finish(rec, rec["last"])
+        out = self._flush("", force=True)
+        # Still running: the next capture may see these same processes finish, so each
+        # goes out under its own id and is never folded into another command's record.
+        out += [self._build(self._record(rec, rec["last"])) for rec in self._open.values()]
         self._open.clear()
-        out = self._flush(last, force=True)
         return out
 
     # -- coalescing --------------------------------------------------------- #
+    @staticmethod
+    def _record(rec: dict, ts: str) -> dict:
+        proc: ShellProc = rec["proc"]
+        return {"proc": proc, "command": proc.cmdline.strip()[:MAX_COMMAND_CHARS],
+                "start": rec["start"], "ended": rec["last"],
+                "duration": _elapsed(rec["start"], rec["last"]),
+                "repeats": 1, "settled": ts or rec["last"]}
+
     def _finish(self, rec: dict, ts: str) -> None:
         proc: ShellProc = rec["proc"]
-        command = proc.cmdline.strip()[:MAX_COMMAND_CHARS]
-        key = (proc.cwd, command)
+        new = self._record(rec, ts)
+        key: tuple[str, ...] = (proc.cwd, new["command"])
+        if rec.get("saved") or _elapsed(rec["start"], self._since) > 0:
+            # Already on disk under its own id (or may be, from before a restart).
+            # Folding it into a neighbour would count it twice.
+            key += (command_event_id(proc.pid, rec["start"], new["command"]),)
         pend = self._pending.get(key)
         if pend is None:
-            self._pending[key] = {"proc": proc, "command": command,
-                                  "start": rec["start"], "ended": rec["last"],
-                                  "duration": _elapsed(rec["start"], rec["last"]),
-                                  "repeats": 1, "settled": ts or rec["last"]}
+            self._pending[key] = new
         else:
             pend["repeats"] += 1
             pend["ended"] = max(pend["ended"], rec["last"])
@@ -240,8 +271,10 @@ class CommandTracker:
         }
         if rec["repeats"] > 1:
             payload["repeats"] = rec["repeats"]
-        return make_event(SHELL_COMMAND, kind="os", adapter="shell",
-                          payload=payload, ts_wall=rec["start"])
+        ev = make_event(SHELL_COMMAND, kind="os", adapter="shell",
+                        payload=payload, ts_wall=rec["start"])
+        ev.event_id = command_event_id(proc.pid, rec["start"], rec["command"])
+        return ev
 
 
 # --------------------------------------------------------------------------- #

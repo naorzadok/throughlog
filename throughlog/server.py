@@ -2586,8 +2586,21 @@ def make_server(host: str, port: int, *, journal_dir: Path, data_dir_path: Path,
                 csrf_token: str | None = None):
     """Construct (but do not start) the HTTPServer. Pass port 0 for an ephemeral
     port (used by tests)."""
+    import os
+    import socket
     from http.server import HTTPServer
-    return HTTPServer((host, port),
+
+    class _OneServer(HTTPServer):
+        """On Windows the address reuse HTTPServer asks for lets a second dashboard
+        bind the same port, and requests then reach either one."""
+        allow_reuse_address = os.name != "nt"
+
+        def server_bind(self) -> None:
+            if os.name == "nt":
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            super().server_bind()
+
+    return _OneServer((host, port),
                       build_handler(journal_dir, data_dir_path, registry,
                                     projects=projects, controller=controller,
                                     csrf_token=csrf_token))

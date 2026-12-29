@@ -33,6 +33,7 @@ from typing import Any
 
 from throughlog import config as cfgmod
 from throughlog.capture import build_runtime
+from throughlog.lock import AlreadyRecording
 from throughlog.proc import NO_WINDOW
 from throughlog.sources import intent_bridge
 
@@ -97,6 +98,10 @@ def journal_line(data_dir: Any) -> str:
     return f"Journal: {line or 'never written yet'}"
 
 
+# How long a new tray waits for the one it replaces to finish closing.
+RESTART_WAIT_SEC = 5.0
+
+
 def _relaunch() -> None:
     """Start a fresh detached tray with the same arguments. Called only once the old
     one has released its port and watches; a failure is logged, never raised."""
@@ -124,7 +129,11 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
                        enable_git=enable_git, enable_shell=enable_shell,
                        heartbeat_sec=heartbeat_sec)
     sup, bus = rt.sup, rt.bus
-    sup.start()
+    try:
+        sup.start(wait_sec=RESTART_WAIT_SEC)
+    except AlreadyRecording:
+        bus.close()
+        raise
 
     hb_stop = threading.Event()
 

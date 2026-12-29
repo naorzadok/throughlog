@@ -41,6 +41,7 @@ from typing import Any, Callable
 
 from throughlog.schema import NormalizedEvent, now_iso
 from throughlog.bus import EventBus
+from throughlog.lock import CaptureLock
 from throughlog.privacy.allowlist import Allowlist
 from throughlog import config as cfgmod
 from throughlog.sources import (os_focus, proc_monitor, fs_git, intent_bridge,
@@ -214,6 +215,8 @@ class Supervisor:
         self.emitter = ThreadSafeEmitter(bus, paused=self.paused)
         self.sources = list(sources)
         self.status_path = Path(status_path) if status_path else None
+        # Taken in start(), so every way of starting capture goes through it.
+        self.lock = CaptureLock(self.status_path.parent) if self.status_path else None
         self.heartbeat_sec = float(heartbeat_sec)
         # `on_tick` runs once per heartbeat on the supervisor's own thread. It is how
         # config/registry reload is injected without Supervisor knowing about config.
@@ -229,7 +232,11 @@ class Supervisor:
         self.errors: dict[str, str] = {}
 
     # -- lifecycle ---------------------------------------------------------- #
-    def start(self) -> None:
+    def start(self, *, wait_sec: float = 0.0) -> None:
+        """Start every source. Raises `lock.AlreadyRecording`, having started nothing,
+        when another process records into the same data folder."""
+        if self.lock is not None:
+            self.lock.acquire(wait_sec=wait_sec)
         self.started_at = now_iso()
         with self._lifecycle:
             for spec in self.sources:
@@ -287,6 +294,10 @@ class Supervisor:
     def join(self, timeout: float | None = 10.0) -> None:
         for t in self._threads:
             t.join(timeout)
+        # A source that will not stop may still write, so it keeps the lock until the
+        # process ends.
+        if self.lock is not None and not any(t.is_alive() for t in self._threads):
+            self.lock.release()
 
     @property
     def stopped(self) -> bool:

@@ -760,9 +760,15 @@ def cmd_retention(args: argparse.Namespace) -> int:
 def cmd_serve(args: argparse.Namespace) -> int:
     """Serve the local dashboard over the already-synthesized journal."""
     from throughlog.server import serve, DEFAULT_PORT
-    serve(host=args.host, port=args.port if args.port is not None else DEFAULT_PORT,
-          journal_dir=args.journal_dir, data_dir_path=args.data,
-          open_browser=not args.no_browser)
+    port = args.port if args.port is not None else DEFAULT_PORT
+    try:
+        serve(host=args.host, port=port,
+              journal_dir=args.journal_dir, data_dir_path=args.data,
+              open_browser=not args.no_browser)
+    except OSError as exc:
+        print(f"[tl] cannot open the dashboard on {args.host}:{port} ({exc}). "
+              "Is one already running?")
+        return 1
     return 0
 
 
@@ -793,7 +799,8 @@ def cmd_up(args: argparse.Namespace) -> int:
     With `schedule.synthesize_at` set, an in-process timer also synthesizes nightly."""
     import threading
 
-    from throughlog.server import serve, DEFAULT_PORT, Controller, capture_is_live
+    from throughlog.lock import AlreadyRecording
+    from throughlog.server import serve, DEFAULT_PORT, Controller
     host = args.host
     port = args.port if args.port is not None else DEFAULT_PORT
     url = f"http://{host}:{port}/"
@@ -808,45 +815,45 @@ def cmd_up(args: argparse.Namespace) -> int:
 
     cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
     projects = load_projects()
-    datadir = Path(args.data) if args.data else data_dir(cfg)
 
     rt = None
     hb_stop: threading.Event | None = None
     if not args.no_capture:
-        if capture_is_live(datadir):
+        try:
+            from throughlog.capture import build_runtime
+            rt = build_runtime(enable_clipboard=not args.no_clipboard,
+                               enable_agents=not args.no_agents,
+                               enable_git=not args.no_git,
+                               enable_shell=not args.no_shell,
+                               heartbeat_sec=args.heartbeat, cfg=cfg,
+                               projects=projects)
+            rt.sup.start()
+            hb_stop = threading.Event()
+
+            def _heartbeat() -> None:
+                while not hb_stop.is_set():
+                    try:
+                        rt.sup.write_status()
+                    except Exception:
+                        pass
+                    hb_stop.wait(args.heartbeat)
+
+            threading.Thread(target=_heartbeat, name="tl-up-heartbeat",
+                             daemon=True).start()
+            print(f"[tl] capture started — {len(rt.roots)} allowlist root(s), "
+                  f"data: {rt.data_dir}")
+            if not rt.roots:
+                print("[tl] no project folders yet — open Settings in the "
+                      "dashboard to add one.")
+        except AlreadyRecording:
             print("[tl] capture is already running (tray or `tl capture`) — serving "
                   "the dashboard only; the badge shows that live capture.")
-        else:
-            try:
-                from throughlog.capture import build_runtime
-                rt = build_runtime(enable_clipboard=not args.no_clipboard,
-                                   enable_agents=not args.no_agents,
-                                   enable_git=not args.no_git,
-                                   enable_shell=not args.no_shell,
-                                   heartbeat_sec=args.heartbeat, cfg=cfg,
-                                   projects=projects)
-                rt.sup.start()
-                hb_stop = threading.Event()
-
-                def _heartbeat() -> None:
-                    while not hb_stop.is_set():
-                        try:
-                            rt.sup.write_status()
-                        except Exception:
-                            pass
-                        hb_stop.wait(args.heartbeat)
-
-                threading.Thread(target=_heartbeat, name="tl-up-heartbeat",
-                                 daemon=True).start()
-                print(f"[tl] capture started — {len(rt.roots)} allowlist root(s), "
-                      f"data: {rt.data_dir}")
-                if not rt.roots:
-                    print("[tl] no project folders yet — open Settings in the "
-                          "dashboard to add one.")
-            except Exception as exc:
-                print(f"[tl] capture unavailable ({exc}). Serving read-only.")
-                print("[tl] install capture extras with:  pip install -e .[capture]")
-                rt = None
+            rt.bus.close()
+            rt = None
+        except Exception as exc:
+            print(f"[tl] capture unavailable ({exc}). Serving read-only.")
+            print("[tl] install capture extras with:  pip install -e .[capture]")
+            rt = None
 
     # In-app nightly synthesis (no-admin): runs while this process is alive.
     from throughlog import appconfig, nightly as nightlymod
@@ -860,6 +867,9 @@ def cmd_up(args: argparse.Namespace) -> int:
         serve(host=host, port=port, journal_dir=args.journal_dir, data_dir_path=args.data,
               projects=projects, controller=controller,
               open_browser=not args.no_browser)
+    except OSError as exc:      # another copy took the port since the check above
+        print(f"[tl] cannot open the dashboard at {url} ({exc}).")
+        return 1
     finally:
         nightly.stop()
         if rt is not None:
@@ -1083,23 +1093,33 @@ def cmd_sync(args: argparse.Namespace) -> int:
 def cmd_capture(args: argparse.Namespace) -> int:
     """Run the live capture supervisor until Ctrl+C."""
     from throughlog.capture import run_capture
-    run_capture(enable_clipboard=not args.no_clipboard,
-                enable_agents=not args.no_agents,
-                enable_git=not args.no_git,
-                enable_shell=not args.no_shell,
-                hotkeys=not args.no_hotkeys,
-                heartbeat_sec=args.heartbeat)
+    from throughlog.lock import AlreadyRecording
+    try:
+        run_capture(enable_clipboard=not args.no_clipboard,
+                    enable_agents=not args.no_agents,
+                    enable_git=not args.no_git,
+                    enable_shell=not args.no_shell,
+                    hotkeys=not args.no_hotkeys,
+                    heartbeat_sec=args.heartbeat)
+    except AlreadyRecording as exc:
+        print(f"[tl] {exc}. Nothing was started.")
+        return 1
     return 0
 
 
 def cmd_tray(args: argparse.Namespace) -> int:
     """Run live capture behind a system-tray icon (needs the `capture` extra)."""
+    from throughlog.lock import AlreadyRecording
     from throughlog.tray import run_tray
-    run_tray(enable_clipboard=not args.no_clipboard,
-             enable_agents=not args.no_agents,
-             enable_git=not args.no_git,
-             enable_shell=not args.no_shell,
-             heartbeat_sec=args.heartbeat)
+    try:
+        run_tray(enable_clipboard=not args.no_clipboard,
+                 enable_agents=not args.no_agents,
+                 enable_git=not args.no_git,
+                 enable_shell=not args.no_shell,
+                 heartbeat_sec=args.heartbeat)
+    except AlreadyRecording as exc:
+        print(f"[tl] {exc}. Nothing was started.")
+        return 1
     return 0
 
 
