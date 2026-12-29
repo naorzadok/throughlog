@@ -1,7 +1,7 @@
 """Timeline reconciliation — deterministic ordering of a multi-source thin log.
 
 Events are persisted in *arrival* order (the bus appends as it gets them), but a
-journal needs them in *real* order. Reconciliation reads the thin JSONL log and
+journal needs them in *real* order. Reconciliation reads the captured events and
 produces a single ordered, de-duplicated timeline:
 
   * order by effective wall time = ts_wall corrected by clock_offset_sec, so a
@@ -12,9 +12,7 @@ produces a single ordered, de-duplicated timeline:
   * drop rejected events from the trusted timeline (A5) while leaving them in the
     log for audit.
 
-Pure functions over plain dicts — JSONL is enough; no database required. (The
-plan's deferred SQLite index would only become worthwhile for incremental
-cross-day reconciliation at scale; the correctness here does not need it.)
+Pure functions over plain dicts. Where the events are stored is ``store.py``'s business.
 """
 
 from __future__ import annotations
