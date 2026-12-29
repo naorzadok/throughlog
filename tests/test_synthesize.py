@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -42,6 +43,13 @@ def focus(anchor, *, pid, process="Code.exe", active_file=None, intent_label="",
     if intent_label:
         payload["intent"] = {"label": intent_label, "method": "title", "confidence": 0.8}
     return attributed(make_event(FOCUS_SESSION, kind="os", adapter="os_focus",
+                                 payload=payload, ts_wall=ts), pid)
+
+
+def filechange(path, *, pid="logger", action="modified", ts=TS, **extra):
+    payload = {"path": path, "action": action}
+    payload.update(extra)
+    return attributed(make_event(FILE_CHANGE, kind="fs", adapter="fs_git",
                                  payload=payload, ts_wall=ts), pid)
 
 
@@ -411,20 +419,117 @@ class SkipUnchanged(unittest.TestCase):
                 PROJECTS, journal_dir=self.out, client=c2, today="2026-06-21", options=opts)
         self.assertGreater(c2.calls, 0)             # content changed -> re-synthesized
 
-    def test_default_off_rebills_and_writes_no_state(self):
+    def test_unchanged_day_is_never_rebilled_even_without_the_flag(self):
+        # The per-day watermark is the pipeline's contract, not an opt-in: `skip_unchanged`
+        # is only the coarser whole-batch guard layered on top. Before this, every run
+        # re-synthesized the entire corpus, which is what made a nightly run unfinishable.
+        events = [focus("logger editor", pid="logger")]
+        syn.run(events, PROJECTS, journal_dir=self.out,
+                client=FakeClient(_overview_reply()), today="2026-06-21")
+        self.assertTrue((self.out / syn.SYNTH_STATE_FILE).exists())
+        c2 = FakeClient(_overview_reply())
+        syn.run(events, PROJECTS, journal_dir=self.out, client=c2, today="2026-06-21")
+        self.assertEqual(c2.calls, 0)               # same day, same events -> nothing to do
+
+    def test_redo_ignores_the_watermark(self):
         events = [focus("logger editor", pid="logger")]
         syn.run(events, PROJECTS, journal_dir=self.out,
                 client=FakeClient(_overview_reply()), today="2026-06-21")
         c2 = FakeClient(_overview_reply())
-        syn.run(events, PROJECTS, journal_dir=self.out, client=c2, today="2026-06-21")
-        self.assertGreater(c2.calls, 0)             # no guard -> re-billed as before
-        self.assertFalse((self.out / syn.SYNTH_STATE_FILE).exists())   # no new artifact
+        syn.run(events, PROJECTS, journal_dir=self.out, client=c2, today="2026-06-21",
+                options=SynthesisOptions(redo=True))
+        self.assertGreater(c2.calls, 0)             # the escape hatch for improved prompts
 
     def test_state_file_written_when_enabled(self):
         syn.run([focus("x", pid="logger")], PROJECTS, journal_dir=self.out,
                 client=FakeClient(_overview_reply()), today="2026-06-21",
                 options=SynthesisOptions(skip_unchanged=True))
         self.assertTrue((self.out / syn.SYNTH_STATE_FILE).exists())
+
+
+# --------------------------------------------------------------------------- #
+class WatermarkRecordsOnlyRealEntries(unittest.TestCase):
+    """A day is recorded as entried only when an entry was really written for it.
+
+    The watermark's whole value is that it is never revisited, which is exactly why
+    it must not accept a degrade. An entry that falls back to its archive section
+    (no key, or the provider's daily cap spent) still lands in the journal — and the
+    old code recorded that as done, so the fallback became permanent and the day
+    could only be rescued with `--redo` over the whole window. Every test here is the
+    same shape: degrade, then come back with a working model and check the day is
+    still owed."""
+
+    def setUp(self):
+        self.out = Path(tempfile.mkdtemp(prefix="tl_watermark_test_"))
+        self.opts = SynthesisOptions(write_entries=True)
+        self.events = [focus("logger editor", pid="logger",
+                             active_file="throughlog/synthesize.py")]
+
+    def tearDown(self):
+        shutil.rmtree(self.out, ignore_errors=True)
+
+    def _entries(self):
+        p = self.out / "project_logger" / "entries" / "2026-06.md"
+        return p.read_text(encoding="utf-8") if p.exists() else ""
+
+    def _entered_days(self):
+        state = json.loads((self.out / syn.SYNTH_STATE_FILE).read_text(encoding="utf-8"))
+        return (state.get("logger") or {}).get("entered_days") or {}
+
+    def _run(self, client, **kw):
+        return syn.run(self.events, PROJECTS, journal_dir=self.out, client=client,
+                       today="2026-06-21", options=replace(self.opts, **kw))
+
+    def test_a_keyless_run_never_claims_the_day_was_entried(self):
+        # The one that actually bit: a `--no-llm` sweep to rebuild the archives marked a
+        # month of days done, so the prose could never arrive once a key was available.
+        self._run(None)
+        self.assertEqual(self._entered_days(), {})
+        fake = TieredFake("Worked on the packer; the budget maths was the problem.")
+        self._run(fake)
+        self.assertGreater(fake.entry_calls, 0)
+        self.assertIn("budget maths", self._entries())
+
+    def test_a_degraded_entry_is_retried_rather_than_locked_in(self):
+        down = TieredFake("unused", fail_entry=True)
+        self._run(down)
+        self.assertGreater(down.entry_calls, 0)         # it tried
+        self.assertEqual(self._entered_days(), {})      # and does not claim success
+        back = TieredFake("Real prose about the day.")
+        self._run(back)
+        self.assertGreater(back.entry_calls, 0)
+        self.assertIn("Real prose about the day.", self._entries())
+
+    def test_skip_unchanged_cannot_swallow_a_day_still_owed_an_entry(self):
+        # The batch fingerprint says "nothing arrived", which is true and beside the
+        # point: the cheapest run and the one that never recovers were the same run.
+        self._run(TieredFake("unused", fail_entry=True), skip_unchanged=True)
+        back = TieredFake("Recovered prose.")
+        self._run(back, skip_unchanged=True)
+        self.assertGreater(back.entry_calls, 0)
+        self.assertIn("Recovered prose.", self._entries())
+
+    def test_a_day_written_properly_is_still_never_written_twice(self):
+        # The other half of the contract — the retry must not become a re-run.
+        first = TieredFake("The day, written once.")
+        self._run(first)
+        self.assertEqual(list(self._entered_days()), ["20260621"])
+        second = TieredFake("SHOULD NOT APPEAR")
+        self._run(second)
+        self.assertEqual(second.entry_calls, 0)
+        self.assertNotIn("SHOULD NOT APPEAR", self._entries())
+
+    def test_entries_off_still_watermarks_the_day(self):
+        # Nothing is owed per-day when there are no entries, so the watermark goes on
+        # guarding the tier that does run. Without this the overview is re-billed nightly.
+        first = FakeClient(_overview_reply())
+        syn.run(self.events, PROJECTS, journal_dir=self.out, client=first,
+                today="2026-06-21", options=SynthesisOptions(write_entries=False))
+        self.assertEqual(list(self._entered_days()), ["20260621"])
+        second = FakeClient(_overview_reply())
+        syn.run(self.events, PROJECTS, journal_dir=self.out, client=second,
+                today="2026-06-21", options=SynthesisOptions(write_entries=False))
+        self.assertEqual(second.calls, 0)
 
 
 # --------------------------------------------------------------------------- #
@@ -836,6 +941,129 @@ class PeriodSummary(unittest.TestCase):
         body, err = syn.summarize_period(self.out, "2026-W01", "week", client=None)
         self.assertEqual(body, "")
         self.assertIsNone(err)
+
+
+class RolledFileRuns(unittest.TestCase):
+    """The day block the entry prompt sees, once file saves are rolled up per run.
+
+    Measured on the real store: 2,186 ``FILE_CHANGE`` events behind 163 distinct paths —
+    13.4 saves per file — were 97.9% of that day's prompt. The rollup keeps which files,
+    how many times, in which folder, over what span; ``archive.md`` and the raw store are
+    untouched, so this is one consumer getting a denser view, not data leaving the system.
+    """
+
+    ROOTS = ("~/proj/app",)
+
+    def _at(self, hhmm):
+        return f"2026-06-21T{hhmm}:00+03:00"
+
+    # -- A: noise never reaches the prompt ---------------------------------- #
+    def test_generated_output_is_not_a_line(self):
+        block = syn._raw_day_block([filechange("~/proj/app/build/x.class")], self.ROOTS)
+        self.assertEqual(block, "")
+
+    def test_save_scratch_is_not_a_line(self):
+        block = syn._raw_day_block(
+            [filechange("~/proj/app/src/client.py.tmp.19992.27f0a4208")], self.ROOTS)
+        self.assertEqual(block, "")
+
+    def test_marked_generated_payload_is_not_a_line(self):
+        # The capture-time mark, not the path rule — a file under no known build folder.
+        block = syn._raw_day_block(
+            [filechange("~/proj/app/gen/out.txt", generated=True)], self.ROOTS)
+        self.assertEqual(block, "")
+
+    def test_single_summarize_event_drops_noise_too(self):
+        p = {"path": "~/proj/app/build/x.class", "action": "modified"}
+        self.assertEqual(syn.summarize_event(
+            make_event(FILE_CHANGE, kind="fs", adapter="fs_git", ts_wall=TS, payload=p)), "")
+
+    # -- B: project-relative paths ------------------------------------------ #
+    def test_paths_render_project_relative_and_group_by_folder(self):
+        evs = [filechange("~/proj/app/throughlog/gate.py"),
+               filechange("~/proj/app/tests/gate.py")]
+        block = syn._raw_day_block(evs, self.ROOTS)
+        self.assertIn("throughlog/: gate.py", block)
+        self.assertIn("tests/: gate.py", block)
+        self.assertNotIn("proj/app", block)          # the root prefix is not repeated
+
+    def test_without_roots_paths_fall_back_to_basenames(self):
+        block = syn._raw_day_block([filechange("~/proj/app/throughlog/gate.py")])
+        self.assertIn("gate.py", block)
+        self.assertNotIn("throughlog", block)
+
+    # -- C: the rollup itself ----------------------------------------------- #
+    def test_repeated_saves_collapse_to_one_counted_entry(self):
+        evs = [filechange("~/proj/app/throughlog/a.py", ts=self._at(f"10:{m:02d}"))
+               for m in range(12)]
+        block = syn._raw_day_block(evs, self.ROOTS)
+        self.assertEqual(block.count("a.py"), 1)
+        self.assertIn("a.py x12", block)
+        self.assertIn("[10:00-10:11] 12 file changes:", block)
+
+    def test_a_non_modify_action_is_flagged_not_flattened(self):
+        evs = [filechange("~/proj/app/a.py"),
+               filechange("~/proj/app/a.py", action="deleted", ts=self._at("10:01"))]
+        block = syn._raw_day_block(evs, self.ROOTS)
+        self.assertIn("a.py x2 (deleted)", block)
+
+    def test_most_touched_file_is_named_first(self):
+        evs = ([filechange("~/proj/app/quiet.py")]
+               + [filechange("~/proj/app/busy.py", ts=self._at(f"10:{m:02d}"))
+                  for m in range(5)])
+        line = [l for l in syn._raw_day_block(evs, self.ROOTS).splitlines()
+                if l.startswith("  ./")][0]
+        self.assertLess(line.index("busy.py"), line.index("quiet.py"))
+
+    def test_a_run_breaks_on_an_intervening_event(self):
+        evs = [filechange("~/proj/app/a.py", ts=self._at("10:00")),
+               attributed(make_event(GIT_COMMIT, kind="git", adapter="fs_git",
+                                     ts_wall=self._at("10:05"),
+                                     payload={"repo": "app", "actor": "human",
+                                              "message": "feat: land it"}), "logger"),
+               filechange("~/proj/app/a.py", ts=self._at("10:10"))]
+        block = syn._raw_day_block(evs, self.ROOTS)
+        self.assertEqual(block.count("1 file change:"), 2)   # two runs, not one
+        self.assertIn("feat: land it", block)
+        self.assertLess(block.index("feat: land it"), block.rindex("1 file change:"))
+
+    def test_a_run_breaks_on_a_long_gap(self):
+        evs = [filechange("~/proj/app/a.py", ts=self._at("10:00")),
+               filechange("~/proj/app/a.py", ts=self._at("11:00"))]   # > 15 min
+        self.assertEqual(syn._raw_day_block(evs, self.ROOTS).count("1 file change:"), 2)
+
+    def test_a_short_gap_keeps_one_run(self):
+        evs = [filechange("~/proj/app/a.py", ts=self._at("10:00")),
+               filechange("~/proj/app/a.py", ts=self._at("10:10"))]   # < 15 min
+        self.assertEqual(syn._raw_day_block(evs, self.ROOTS).count("file change"), 1)
+
+    def test_an_unreadable_timestamp_does_not_split_a_run(self):
+        evs = [filechange("~/proj/app/a.py", ts="not-a-time"),
+               filechange("~/proj/app/a.py", ts="also-not-a-time")]
+        self.assertEqual(syn._raw_day_block(evs, self.ROOTS).count("file change"), 1)
+
+    # -- C5: nothing is ever dropped ---------------------------------------- #
+    def test_segments_partition_the_day_exactly(self):
+        evs = [filechange("~/proj/app/build/x.class"),          # renders to nothing
+               make_event(IDLE_START, kind="os", adapter="os_focus", ts_wall=TS,
+                          payload={"away_sec": 600}),           # renders to nothing
+               filechange("~/proj/app/a.py"),
+               focus("editing a.py", pid="logger"),
+               filechange("~/proj/app/b.py.tmp.1.ff")]          # trailing carry
+        segs = syn._day_segments(evs, self.ROOTS)
+        self.assertEqual([e for s, _ in segs for e in s], evs)
+
+    def test_chunking_still_partitions_and_respects_the_budget(self):
+        evs = []
+        for h in range(9, 18):                                  # 9 runs, hourly
+            evs += [filechange(f"~/proj/app/mod_{h}/file_{i}.py", ts=self._at(f"{h}:{i:02d}"))
+                    for i in range(6)]
+        budget = max(1, syn.est_tokens(syn._raw_day_block(evs, self.ROOTS)) // 3)
+        chunks = syn.chunk_day_by_budget(evs, budget, self.ROOTS)
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual([e for c in chunks for e in c], evs)   # C5 — nothing dropped
+        for c in chunks[:-1]:
+            self.assertLessEqual(syn.est_tokens(syn._raw_day_block(c, self.ROOTS)), budget)
 
 
 class Helpers(unittest.TestCase):

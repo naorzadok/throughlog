@@ -28,13 +28,12 @@ no GUI deps. No LLM is touched here; *Synthesize now* shells out to ``synthesize
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
 import threading
 from typing import Any
 
 from throughlog import config as cfgmod
 from throughlog.capture import build_runtime
+from throughlog.proc import NO_WINDOW
 from throughlog.sources import intent_bridge
 
 _GREEN = (46, 160, 67, 255)     # recording
@@ -70,13 +69,49 @@ def _icon_image(color: tuple[int, int, int, int]):
     return img
 
 
-def _run_synthesis_async() -> None:
-    """Synthesize today's captured events in a subprocess (never blocks the UI)."""
+def _run_synthesis_async(data_dir: Any) -> None:
+    """Synthesize the recent window in a subprocess (never blocks the UI).
+
+    Routed through :mod:`throughlog.synthrun` rather than spawned here, so a tray
+    press is bounded, single-flight and *logged* like every other trigger. This
+    used to be a bare ``tl synthesize`` under ``pythonw``: unbounded (it globbed
+    the whole corpus), and silent in both directions — no output could reach a
+    console that does not exist, and the spawn itself was wrapped in a bare
+    ``except: pass``. Pressing the button and not pressing it looked the same."""
+    from throughlog import synthrun
+
+    started, msg = synthrun.spawn(cfgmod.BASE_DIR, data_dir)
+    synthrun.append_log(data_dir, f"tray: {msg}")
+    if not started:
+        print(f"[tl] {msg}")
+
+
+def journal_line(data_dir: Any) -> str:
+    """The last synthesis result, for the menu. Capture running is not the same fact as
+    the journal being written, and only the first used to be shown here."""
+    from throughlog import synthrun
+
+    line = synthrun.status_line(synthrun.read_status(data_dir))
+    if len(line) > 120:
+        line = line[:119] + "…"
+    return f"Journal: {line or 'never written yet'}"
+
+
+def _relaunch() -> None:
+    """Start a fresh detached tray with the same arguments. Called only once the old
+    one has released its port and watches; a failure is logged, never raised."""
+    import subprocess
+    import sys
+
+    flags = NO_WINDOW | (0x00000008 | 0x00000200 if os.name == "nt" else 0)  # DETACHED|NEW_GROUP
     try:
-        subprocess.run([sys.executable, "-m", "throughlog.cli", "synthesize"],
-                       cwd=str(cfgmod.BASE_DIR))
-    except Exception:
-        pass
+        subprocess.Popen([sys.executable, "-m", "throughlog.cli", *sys.argv[1:]],
+                         cwd=str(cfgmod.BASE_DIR), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=flags)
+        print("[tl] tray restarting.")
+    except Exception as exc:                       # noqa: BLE001
+        print(f"[tl] tray restart failed: {exc}")
 
 
 def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
@@ -102,6 +137,21 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
             hb_stop.wait(heartbeat_sec)
 
     threading.Thread(target=_heartbeat, name="tl-tray-heartbeat", daemon=True).start()
+
+    # In-app nightly synthesis, exactly as ``cmd_up`` runs it. The tray is what
+    # autostart actually launches, so without this the whole no-admin scheduling
+    # story — ``schedule.synthesize_at`` — was dead config on the one process that
+    # is running at 22:30. Nothing fires it but this timer and a manual press.
+    from throughlog import appconfig, nightly as nightlymod
+
+    try:
+        cfg = cfgmod.load_config()
+    except Exception:
+        cfg = {}
+    nightly = nightlymod.NightlyTimer(appconfig.nightly_time(cfg), base_dir=cfgmod.BASE_DIR)
+    nightly.start()
+    if nightly.target:
+        print(f"[tl] nightly synthesis at {nightly.target} (while the tray is open).")
 
     # In-process dashboard, bound to *this* supervisor, so the tray is a complete
     # front-end: Pause/Resume/Synthesize work from the browser (``has_capture`` is
@@ -166,7 +216,8 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
         print(f"[tl] hotkeys unavailable ({exc}); menu items still work by click.")
 
     def on_synthesize(_icon: Any, _item: Any) -> None:
-        threading.Thread(target=_run_synthesis_async, daemon=True).start()
+        threading.Thread(target=_run_synthesis_async, args=(rt.data_dir,),
+                         daemon=True).start()
 
     def on_open(_icon: Any, _item: Any) -> None:
         try:
@@ -181,8 +232,17 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
         except Exception:
             pass
 
+    restart = threading.Event()
+
+    def on_restart(_icon: Any, _item: Any) -> None:
+        # Relaunch happens *after* teardown (below): the new tray must not race this
+        # one for the dashboard port or the capture watches.
+        restart.set()
+        on_quit(_icon, _item)
+
     def on_quit(_icon: Any, _item: Any) -> None:
         hb_stop.set()
+        nightly.stop()
         if httpd is not None:
             try:
                 httpd.shutdown()   # from this (non-serving) thread — unblocks serve_forever
@@ -193,6 +253,7 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
 
     icon.menu = pystray.Menu(
         pystray.MenuItem(lambda _i: status_line(sup.status()), None, enabled=False),
+        pystray.MenuItem(lambda _i: journal_line(rt.data_dir), None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(lambda _i: menu_label(
             "Resume capture" if sup.paused.is_set() else "Pause capture", pause_hk),
@@ -202,6 +263,7 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
         pystray.MenuItem("Open dashboard", on_open_dashboard, default=True),
         pystray.MenuItem("Open journal folder", on_open),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Restart", on_restart),
         pystray.MenuItem("Quit", on_quit),
     )
 
@@ -217,6 +279,7 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
         icon.run()
     finally:
         hb_stop.set()
+        nightly.stop()
         if pause_hk:
             try:
                 import keyboard
@@ -237,3 +300,5 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
         sup.write_status(alive=False)
         bus.close()
         print(f"[tl] tray stopped. {bus.stats()}")
+        if restart.is_set():
+            _relaunch()

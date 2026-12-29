@@ -13,8 +13,8 @@ as :mod:`throughlog.deploy` (used there for autostart/schedule):
   * ``install_hook`` / ``uninstall_hook`` / ``hook_status`` are the thin drivers:
     resolve the settings path for ``scope`` (``user`` -> ``~/.claude/settings.json``
     / ``~/.cursor/hooks.json``, ``project`` -> the repo's ``.claude/``/``.cursor/``),
-    read-or-``{}``, call the pure function, write atomically (tmp-file + replace,
-    same trick as ``appconfig._atomic_write_json``).
+    read (missing -> ``{}``, unreadable -> refuse and leave it alone), call the pure
+    function, write atomically (both through ``safejson``).
 
 Claude Code's shape is nested (``{"hooks": {EVENT: [{"matcher"?, "hooks": [...]}]}}``);
 Cursor's is flat (``{"version": 1, "hooks": {EVENT: [{"command", "matcher"?}]}}``) —
@@ -28,12 +28,12 @@ through a small registry.
 
 from __future__ import annotations
 
-import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from throughlog import config as cfgmod
-from throughlog import deploy
+from throughlog import deploy, safejson
 
 # Substring identifying "our" hook command entries, so re-running install replaces
 # a stale prior path instead of duplicating, and strip only ever touches ours.
@@ -179,20 +179,31 @@ def settings_path(tool: str, *, scope: str = "user") -> Path:
 
 
 def _read_json(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
+    """The settings in ``path`` (``{}`` when missing); raises on an unreadable file."""
+    return safejson.read_object(path) or {}
+
+
+def _rewrite(path: Path, change: Callable[[dict[str, Any]], dict[str, Any]]) -> str:
+    """Apply ``change`` and save; returns why it was refused, or ``""``. These files
+    belong to another program, so one we cannot fully understand is never replaced."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {}
+        new = change(_read_json(path))
+        safejson.write_atomic(path, new)
+    except safejson.UnreadableFile as exc:
+        return str(exc)
+    except OSError as exc:
+        return f"{path} could not be saved ({exc.strerror or type(exc).__name__})."
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return str(safejson.UnreadableFile(path, "its hooks section has an unexpected shape"))
+    return ""
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n",
-                   encoding="utf-8")
-    tmp.replace(path)
+def is_installed(tool: str, path: Path) -> bool:
+    """Whether ``path`` holds our hook; a file we cannot read counts as no."""
+    try:
+        return bool(_INSTALLED[tool](_read_json(path)))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
 
 
 def install_hook(tool: str, *, scope: str = "user",
@@ -200,8 +211,9 @@ def install_hook(tool: str, *, scope: str = "user",
     if tool not in TOOLS:
         return False, f"unknown tool {tool!r} — choose one of {', '.join(TOOLS)}"
     path = settings_path(tool, scope=scope)
-    merged = _MERGE[tool](_read_json(path), hook_command(tool, python=python))
-    _atomic_write_json(path, merged)
+    refused = _rewrite(path, lambda cur: _MERGE[tool](cur, hook_command(tool, python=python)))
+    if refused:
+        return False, refused
     return True, f"installed {tool} hook -> {path}"
 
 
@@ -211,7 +223,9 @@ def uninstall_hook(tool: str, *, scope: str = "user") -> tuple[bool, str]:
     path = settings_path(tool, scope=scope)
     if not path.exists():
         return True, f"{tool} hook was not installed ({path} not found)."
-    _atomic_write_json(path, _STRIP[tool](_read_json(path)))
+    refused = _rewrite(path, _STRIP[tool])
+    if refused:
+        return False, refused
     return True, f"removed {tool} hook -> {path}"
 
 
@@ -221,6 +235,10 @@ def hook_status(tool: str, *, scope: str = "user") -> tuple[bool, str]:
     path = settings_path(tool, scope=scope)
     if not path.exists():
         return False, f"not installed ({path} not found)."
-    installed = _INSTALLED[tool](_read_json(path))
+    try:
+        _read_json(path)
+    except safejson.UnreadableFile as exc:
+        return False, str(exc)
+    installed = is_installed(tool, path)
     return installed, (f"installed at {path}" if installed
                        else f"not installed ({path} has no {tool} hook entry)")

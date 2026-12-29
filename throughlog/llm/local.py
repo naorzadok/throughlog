@@ -34,6 +34,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from throughlog.proc import NO_WINDOW
+
 HF_ENDPOINT = "https://huggingface.co"
 # 127.0.0.1, not "localhost": where Ollama binds, and it dodges the Windows IPv6-first
 # ("::1") connect delay that makes a refused "localhost" probe take ~1s per call.
@@ -75,7 +77,7 @@ def load_registry(path: Path | None = None) -> dict[str, Any]:
     registry so the escape hatch (`hf.co/<org>/<repo>`) still works."""
     try:
         return json.loads((path or _REGISTRY_PATH).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return {"default": "", "default_quant": DEFAULT_QUANT, "models": []}
 
 
@@ -417,7 +419,7 @@ def read_serve_status(path: Path | None = None) -> dict[str, Any]:
     re-checked, so a crashed server reads as stopped). Never raises — {} when unknown."""
     try:
         data = json.loads((path or serve_status_path()).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return {}
     if not isinstance(data, dict):
         return {}
@@ -511,7 +513,7 @@ def stop_server(*, path: Path | None = None) -> bool:
     try:
         if os.name == "nt":
             subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                           capture_output=True, timeout=15)
+                           capture_output=True, timeout=15, creationflags=NO_WINDOW)
         else:
             import signal
             os.kill(pid, signal.SIGTERM)

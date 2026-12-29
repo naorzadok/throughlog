@@ -19,16 +19,18 @@ skipped or falls back to a concatenation of the per-project notes.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from throughlog import synthesize
-from throughlog.schema import NormalizedEvent
+from throughlog import catchup, daystatus, synthesize
+from throughlog.safejson import UnreadableFile
+from throughlog.schema import GIT_COMMIT, NormalizedEvent
 from throughlog.categorize import categorize_events
 from throughlog.config import (
-    load_config, load_projects, data_dir, synthesis_options_from, BASE_DIR,
+    load_config, load_projects, data_dir, diff_policy_from, synthesis_options_from, BASE_DIR,
 )
 
 
@@ -38,15 +40,32 @@ from throughlog.config import (
 def gather_events(paths: list[Path]) -> list[NormalizedEvent]:
     """Load one or more thin-log JSONL files and reconcile to a single ordered,
     de-duplicated timeline of NormalizedEvents."""
-    from throughlog.timeline import load_jsonl, reconcile
+    from throughlog.store import read_day
+    from throughlog.timeline import reconcile
     raw: list[dict] = []
     for p in paths:
         if p.exists():
-            raw.extend(load_jsonl(p))
+            events, damaged = read_day(p)
+            raw.extend(events)
+            if damaged:
+                print(f"[tl] {p.name}: skipped {damaged} damaged line(s); "
+                      f"the other {len(events)} event(s) were read.")
     return [NormalizedEvent.from_dict(d) for d in reconcile(raw)]
 
 
 def _resolve_sources(args: argparse.Namespace, cfg: dict[str, Any]) -> list[Path]:
+    """The day-files this run covers.
+
+    The bare, no-flags case is deliberately NOT "every file on disk" any more. Every
+    automatic trigger takes this branch, and globbing the whole corpus meant a
+    nightly run re-billed the LLM for a month of already-written days and never
+    finished — so the default is the last ``synthesis.run_window_days`` days, and
+    the whole corpus is the explicit ``--all``. This is safe because
+    ``synthesize._merge_dated_sections`` replaces a day's section in place: a
+    narrow window rewrites the days it covers and cannot erase the ones it skips.
+    """
+    from throughlog import synthrun
+
     if args.events:
         return [Path(args.events)]
     if args.replay:
@@ -54,7 +73,13 @@ def _resolve_sources(args: argparse.Namespace, cfg: dict[str, Any]) -> list[Path
     events_dir = data_dir(cfg) / "events"
     if args.date:
         return [events_dir / f"{args.date}.jsonl"]
-    return sorted(events_dir.glob("*.jsonl"))
+    if getattr(args, "all", False):
+        days = 0
+    elif getattr(args, "days", None) is not None:
+        days = args.days
+    else:
+        days = synthrun.window_days(cfg)
+    return synthrun.select_window(sorted(events_dir.glob("*.jsonl")), days)
 
 
 # --------------------------------------------------------------------------- #
@@ -76,7 +101,36 @@ def build_client(cfg: dict[str, Any], *, enable: bool):
               "(set llm.api_key in config.json or $OPENROUTER_API_KEY, or use a local "
               "model — see `tl local`).")
         return None
+    else:
+        _warn_cloud_window(cfg)
     return LLMClient(llm_cfg)
+
+
+def _warn_cloud_window(cfg: dict[str, Any]) -> None:
+    """Name the cloud model's window and where the number came from.
+
+    The same argument ``_warn_local_preflight`` makes about an *assumed* 2048: a budget
+    guessed from the model id is invisible, and the only symptom is thin entries. This is
+    also the one deliberate point where the provider catalog is refreshed — before options
+    are resolved, so this run gets the benefit — because budget resolution itself must never
+    open a socket. A failed fetch prints nothing and changes nothing.
+    """
+    raw = (cfg.get("synthesis", {}) or {}).get("max_input_tokens", "auto")
+    if not (isinstance(raw, str) and raw.strip().lower() == "auto"):
+        return                                  # an explicit number is not derived from this
+    from throughlog.config import ensure_model_catalog
+    try:
+        budget, source = ensure_model_catalog(cfg)
+    except Exception:
+        return
+    model = ((cfg.get("llm", {}) or {}).get("model") or "?")
+    if source == "tier":
+        print(f"[tl] {model}: could not read the provider's context window — budgeting "
+              f"{budget} tokens per call from the model id alone. Set llm.context_window "
+              f"if that is wrong (a too-small budget splits days that would have fit).")
+    else:
+        print(f"[tl] {model}: budgeting {budget} input tokens per call "
+              f"(half the window, from {source}).")
 
 
 def _warn_local_preflight(llm_cfg: Any, cfg: dict[str, Any] | None = None) -> None:
@@ -152,12 +206,31 @@ def _host_port(endpoint: str) -> tuple[str, int]:
 # --------------------------------------------------------------------------- #
 def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], *,
                  journal_dir: str | Path, client: Any, today: str | None = None,
-                 options: synthesize.SynthesisOptions | None = None
+                 options: synthesize.SynthesisOptions | None = None,
+                 use_commit_bodies: bool = True,
+                 day_sizes: dict[str, int] | None = None,
+                 catch_up: bool = False
                  ) -> synthesize.SynthesisRun:
-    """Phase 1 (categorize, in place) then Phase 2 (synthesize)."""
+    """Phase 0 (mark build output) then Phase 1 (categorize) then Phase 2 (synthesize).
+
+    All three recompute derived facts from the current configuration and write none
+    of them back to the event store — which is what lets a `.gitignore` edit, an
+    adopted project or an improved rule reach the days already on disk.
+
+    ``use_commit_bodies=False`` (``privacy.commit_body`` is off) leaves bodies out of
+    this run, in memory only. The gate stops new ones being stored; this stops the
+    ones stored earlier from still being sent to the model.
+    """
+    from throughlog import generated
+    if not use_commit_bodies:
+        for ev in events:
+            if ev.type == GIT_COMMIT:
+                ev.payload.pop("body", None)
+    generated.mark_generated(events)
     categorize_events(events, projects, client=client)
     return synthesize.run(events, projects, journal_dir=journal_dir,
-                          client=client, today=today, options=options)
+                          client=client, today=today, options=options,
+                          day_sizes=day_sizes, catch_up=catch_up)
 
 
 def _attribution_counts(events: list[NormalizedEvent]) -> dict[str, int]:
@@ -168,29 +241,106 @@ def _attribution_counts(events: list[NormalizedEvent]) -> dict[str, int]:
     return counts
 
 
+def _catch_up(cfg: dict[str, Any], ddir: Path, projects: list[dict[str, Any]],
+              done: list[Path], res: synthesize.SynthesisRun, client: Any, say: Any, *,
+              journal_dir: Path, today: str, options: Any) -> None:
+    """After the default run's window, go back for older days that still owe something.
+
+    Never fails the run it follows: that run's days are already written."""
+    from throughlog import synthrun
+    limit = synthrun.catch_up_days(cfg)
+    if not limit:
+        return
+    ran = {p.stem for p in done}
+    files = {p.stem: p for p in sorted((data_dir(cfg) / "events").glob("*.jsonl"))
+             if p.stem not in ran and len(p.stem) == 8 and p.stem.isdigit()}
+    if not files:
+        return
+
+    def run_day(path: Path, sizes: dict[str, int], day_client: Any) -> synthesize.SynthesisRun:
+        return run_pipeline(gather_events([path]), projects, journal_dir=journal_dir,
+                            client=day_client, today=today, options=options,
+                            use_commit_bodies=diff_policy_from(cfg, projects).wants_body,
+                            day_sizes=sizes, catch_up=True)
+
+    try:
+        report = catchup.run(
+            files, journal_dir=journal_dir, client=client, options=options, limit=limit,
+            model_ok=not synthrun.model_problems(res, client)[0], run_day=run_day, total=res)
+    except Exception as exc:                    # noqa: BLE001
+        import traceback
+        synthrun.append_log(ddir, traceback.format_exc())
+        say(f"[tl] going back for missed days stopped: {exc.__class__.__name__}: {exc}")
+        res.problems.append(f"missed days: {exc.__class__.__name__}: {exc}")
+        return
+    if report.days or report.waiting:
+        say(f"[tl] missed days: went back for {len(report.days)}, "
+            f"{report.waiting} still waiting")
+
+
 def cmd_synthesize(args: argparse.Namespace) -> int:
+    from throughlog import synthrun
+
     cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
+    ddir = data_dir(cfg)
+
+    # Everything this command says goes to `data/synthesize.log` as well as stdout.
+    # Under `pythonw` — which is how all three automatic triggers launch it —
+    # `sys.stdout` is None and `print()` is a silent no-op, so without this file a
+    # scheduled run leaves no evidence at all of having succeeded or failed.
+    def say(msg: str) -> None:
+        print(msg)
+        synthrun.append_log(ddir, msg)
+
+    started_at = datetime.now().isoformat(timespec="seconds")
+    window = ("--events" if args.events else "--replay" if args.replay
+              else f"--date {args.date}" if args.date
+              else "--all" if getattr(args, "all", False)
+              else f"--days {args.days}" if getattr(args, "days", None) is not None
+              else f"last {synthrun.window_days(cfg)} day(s)")
+    synthrun.write_status(ddir, state="running", started=started_at, finished=None,
+                          window=window, pid=os.getpid(), last_error=None,
+                          days_written=None, days_skipped=None, days_failed=None,
+                          days_facts_only=None, failed_calls=None, last_reason=None)
+
+    def finish(code: int, error: str | None = None, run: Any = None,
+               failed_calls: int = 0, reason: str | None = None) -> int:
+        synthrun.write_status(
+            ddir, state="error" if error else "incomplete" if failed_calls else "done",
+            finished=datetime.now().isoformat(timespec="seconds"),
+            last_error=error,
+            days_written=getattr(run, "days_written", None),
+            days_skipped=getattr(run, "days_skipped", None),
+            days_failed=getattr(run, "days_failed", None),
+            days_facts_only=getattr(run, "days_facts_only", None),
+            failed_calls=failed_calls, last_reason=reason)
+        return code
+
     projects = load_projects()
     sources = _resolve_sources(args, cfg)
 
     # Fresh-clone fallback: `--replay` with no captured corpus on disk (the
     # data/ thin-log is gitignored runtime output) falls back to the built-in
     # demo day, so the documented first command always produces something.
+    sizes: dict[str, int] = {}
     if args.replay and not sources:
         from throughlog import demo as demomod
-        print("[tl] no corpus in data/events_replay — using the built-in demo "
-              "day (run `tl demo` for the guided dashboard).")
+        say("[tl] no corpus in data/events_replay — using the built-in demo "
+            "day (run `tl demo` for the guided dashboard).")
         events = demomod.build_demo_events()
         projects = demomod.DEMO_PROJECTS
     else:
         if not sources:
-            print("[tl] no event files found for the requested source.")
-            return 1
+            say("[tl] no event files found for the requested source.")
+            return finish(1, "no event files found")
+        # Measured before reading: an event landing in between then shows as "outdated",
+        # never as a day that silently looks complete.
+        sizes = daystatus.day_sizes(sources)
         events = gather_events(sources)
 
     if not events:
-        print(f"[tl] sources had no events: {[str(s) for s in sources]}")
-        return 1
+        say(f"[tl] sources had no events: {[str(s) for s in sources]}")
+        return finish(1, "sources had no events")
 
     journal_dir = Path(args.journal_dir) if args.journal_dir \
         else BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
@@ -205,37 +355,54 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         options = replace(options, summary_cadence=args.summary)
     if args.skip_unchanged is not None:         # --skip-unchanged / --no-skip-unchanged
         options = replace(options, skip_unchanged=args.skip_unchanged)
+    if getattr(args, "redo", False):            # --redo ignores the per-day watermark
+        options = replace(options, redo=True, skip_unchanged=False)
 
     batch = options.entry_batch
     if batch != "day" and options.max_input_tokens > 0:
         batch += f"~{options.max_input_tokens}tok/≤{options.max_batch_days}d"
-    print(f"[tl] {len(events)} events from {len(sources)} file(s) "
-          f"-> journal: {journal_dir}  (llm={'on' if client else 'off'}, "
-          f"entries={'on' if options.write_entries else 'off'}/{options.entry_period}, "
-          f"batch={batch}, summary={options.summary_cadence}, "
-          f"skip_unchanged={'on' if options.skip_unchanged else 'off'})")
-    res = run_pipeline(events, projects, journal_dir=journal_dir,
-                       client=client, today=today, options=options)
+    say(f"[tl] {len(events)} events from {len(sources)} file(s) [{window}] "
+        f"-> journal: {journal_dir}  (llm={'on' if client else 'off'}, "
+        f"entries={'on' if options.write_entries else 'off'}/{options.entry_period}, "
+        f"batch={batch}, summary={options.summary_cadence}, "
+        f"skip_unchanged={'on' if options.skip_unchanged else 'off'}"
+        f"{', redo' if options.redo else ''})")
+    try:
+        res = run_pipeline(events, projects, journal_dir=journal_dir,
+                           client=client, today=today, options=options,
+                           use_commit_bodies=diff_policy_from(cfg, projects).wants_body,
+                           day_sizes=sizes or None)
+    except Exception as exc:                    # noqa: BLE001 — must not vanish silently
+        import traceback
+        say(f"[tl] FAILED: {exc.__class__.__name__}: {exc}")
+        synthrun.append_log(ddir, traceback.format_exc())
+        return finish(1, f"{exc.__class__.__name__}: {exc}")
 
-    print(f"[tl] attribution: {_attribution_counts(events)}")
+    say(f"[tl] attribution: {_attribution_counts(events)}")
     for pd in res.projects:
         flag = f"  [!] {pd.error or pd.entry_error}" if (pd.error or pd.entry_error) else ""
         jcalls = f" + {pd.entry_calls} entries" if pd.entry_calls else ""
-        print(f"  {pd.project_id}: {pd.event_count} events, "
-              f"{pd.llm_calls} llm call(s){jcalls}{flag}")
+        say(f"  {pd.project_id}: {pd.event_count} events, "
+            f"{pd.llm_calls} llm call(s){jcalls}{flag}")
+    if not (args.events or args.replay or args.date or options.redo
+            or getattr(args, "all", False) or getattr(args, "days", None) is not None):
+        _catch_up(cfg, ddir, projects, sources, res, client, say, journal_dir=journal_dir,
+                  today=today, options=options)
+    say(f"[tl] days: {res.days_written} written, {res.days_facts_only} saved as facts only, "
+        f"{res.days_failed} failed, {res.days_skipped} already current")
     if res.summaries:
-        print(f"[tl] period summaries: {', '.join(res.summaries)}")
+        say(f"[tl] period summaries: {', '.join(res.summaries)}")
     if res.summary_error:
-        print(f"[tl] summary: {res.summary_error}")
+        say(f"[tl] summary: {res.summary_error}")
     if res.exec_error:
-        print(f"[tl] exec summary: {res.exec_error}")
+        say(f"[tl] exec summary: {res.exec_error}")
     if client is not None:                          # per-run LLM metering (tokens + latency)
         m = client.metrics_summary()
-        print(f"[tl] llm: {m['calls']} call(s) "
-              f"({m['degraded']} degraded, {m['fallbacks']} via fallback), "
-              f"{m['total_tokens']} tokens "
-              f"({m['prompt_tokens']} in / {m['completion_tokens']} out), "
-              f"{m['latency_sec']}s")
+        say(f"[tl] llm: {m['calls']} call(s) "
+            f"({m['degraded']} degraded, {m['fallbacks']} via fallback), "
+            f"{m['total_tokens']} tokens "
+            f"({m['prompt_tokens']} in / {m['completion_tokens']} out), "
+            f"{m['latency_sec']}s")
 
     # Report-only retention. This is the *automatic* path the plan calls for, and it
     # lives here rather than in nightly.py because every scheduled route — the
@@ -251,12 +418,17 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
                                       today=_date.today())
         notice = retmod.retention_notice(rplan, rpolicy)
         if notice:
-            print(notice)
+            say(notice)
     except Exception:
         pass                                # a retention report must never fail a run
 
-    print(f"[tl] done ({res.today}).")
-    return 0
+    failed_calls, reason = synthrun.model_problems(res, client)
+    if failed_calls:
+        say(f"[tl] INCOMPLETE ({res.today}): {failed_calls} failed model call(s), "
+            f"last reason: {reason}")
+    else:
+        say(f"[tl] done ({res.today}).")
+    return finish(0, run=res, failed_calls=failed_calls, reason=reason)
 
 
 def cmd_summarize(args: argparse.Namespace) -> int:
@@ -451,7 +623,8 @@ def cmd_adopt(args: argparse.Namespace) -> int:
             continue
         today = f"{day[:4]}-{day[4:6]}-{day[6:8]}" if len(day) == 8 else day
         run_pipeline(events, projects, journal_dir=journal_dir,
-                     client=client, today=today, options=options)
+                     client=client, today=today, options=options,
+                     use_commit_bodies=diff_policy_from(cfg, projects).wants_body)
         hit = sum(1 for e in events
                   if e.attribution and e.attribution.project_id in
                   {p.get("id") for p in targets})
@@ -1323,6 +1496,14 @@ def build_parser() -> argparse.ArgumentParser:
     src.add_argument("--date", metavar="YYYYMMDD", help="data/events/<date>.jsonl")
     src.add_argument("--replay", action="store_true",
                      help="the bundled real-day corpus in data/events_replay/")
+    src.add_argument("--days", type=int, metavar="N",
+                     help="the most recent N day-files (default: config "
+                          "synthesis.run_window_days)")
+    src.add_argument("--all", action="store_true",
+                     help="every day-file on disk (the old default; a full backfill)")
+    syn.add_argument("--redo", action="store_true",
+                     help="re-write days the watermark already covers (use after "
+                          "improving prompts, or to repair a journal)")
     syn.add_argument("--journal-dir", help="output directory (default: config paths.journal_dir)")
     syn.add_argument("--today", metavar="YYYY-MM-DD", help="date label for this run")
     syn.add_argument("--no-llm", action="store_true",
@@ -1639,7 +1820,11 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         pass
     args = build_parser().parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except UnreadableFile as exc:      # a damaged settings file is a message, not a traceback
+        print(f"[tl] {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

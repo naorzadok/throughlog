@@ -93,13 +93,7 @@ def _prefer(candidate: dict, incumbent: dict) -> bool:
 
 
 def load_jsonl(path) -> list[dict]:
-    """Read a persisted thin-log file into a list of event dicts."""
-    import json
-    from pathlib import Path
-
-    out: list[dict] = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line:
-            out.append(json.loads(line))
-    return out
+    """Read a persisted thin-log file into a list of event dicts. Damaged lines are
+    skipped; use ``store.read_day`` where the count matters."""
+    from throughlog.store import read_day
+    return read_day(path)[0]

@@ -76,7 +76,7 @@ def detect_state(*, home: Path | None = None, cfg: dict[str, Any] | None = None,
         path = _tool_settings_path(home, tool)
         if path.parent.exists():
             tools_present.append(tool)
-            installed[tool] = hooks._INSTALLED[tool](hooks._read_json(path))
+            installed[tool] = hooks.is_installed(tool, path)
 
     projects_path = base_dir / "projects.json"
     project_count = len(cfgmod.load_projects(projects_path)) if projects_path.exists() else 0

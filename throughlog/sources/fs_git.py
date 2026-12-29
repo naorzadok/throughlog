@@ -42,9 +42,15 @@ from throughlog.schema import NormalizedEvent, make_event, FILE_CHANGE, GIT_COMM
 # Noise filtering (ported from capture_daemon: ~$ locks, ignore exts, hex temp)
 # --------------------------------------------------------------------------- #
 _NOISE_EXTS = {
-    ".pyc", ".pyo", ".pyd", ".jsonl", ".log", ".tmp", ".temp", ".bak", ".swp",
+    ".pyc", ".pyo", ".pyd", ".log", ".tmp", ".temp", ".bak", ".swp",
     ".swo", ".swx", ".lock", ".crdownload", ".part", ".partial", ".old", ".orig",
 }
+# Data files that a running job appends to line by line. `.jsonl` used to sit in the
+# ignore list above, which threw away the only record a data project outside git has.
+# It is recorded by name and time only: its rows are data, not code, so no diff is ever
+# read from one, and a job writing for an hour is one save a minute, not one every 2s.
+_DATA_EXTS = {".jsonl"}
+_DATA_COALESCE_SEC = 60.0
 _NOISE_NAME_PREFIXES = ("~$", ".~", "~")          # Office / editor lock files
 _NOISE_DIR_PARTS = {
     "__pycache__", ".git", "node_modules", ".idea", ".vs", "appdata",
@@ -122,6 +128,37 @@ def is_noise(path: str) -> bool:
     return bool(lowered & _NOISE_DIR_PARTS)
 
 
+def is_data_file(path: str) -> bool:
+    return PureWindowsPath(path).suffix.lower() in _DATA_EXTS
+
+
+def make_excluder(dirs):
+    """``excluded(path) -> bool`` for the subtrees in ``dirs``.
+
+    This is what stops the tool recording itself: `data/events/<day>.jsonl` is written
+    for every event, so if the watcher saw that write each event would create the next.
+    Judged by location, never by file type, and each folder is matched both as written
+    and with links resolved, because a watched root may reach it by either name."""
+    import os
+
+    def norm(p) -> str:
+        return os.path.normcase(os.path.abspath(str(p)))
+
+    roots = {norm(d) for d in dirs or ()} | {norm(os.path.realpath(str(d))) for d in dirs or ()}
+
+    def under(p: str) -> bool:
+        return any(p == r or p.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
+
+    def excluded(path) -> bool:
+        if under(norm(path)):
+            return True
+        # Resolving links costs a disk read per event, so only the one type that could
+        # feed back into the store pays for it.
+        return bool(roots) and is_data_file(str(path)) and under(norm(os.path.realpath(str(path))))
+
+    return excluded
+
+
 # --------------------------------------------------------------------------- #
 # Actor attribution (human vs agent)
 # --------------------------------------------------------------------------- #
@@ -183,7 +220,7 @@ def should_capture_diff(rel_path: str, policy) -> bool:
     if policy is None or not getattr(policy, "capture_diffs", False):
         return False
     from throughlog.privacy.diff_policy import is_secret_file, path_ignored
-    if is_secret_file(rel_path):
+    if is_data_file(rel_path) or is_secret_file(rel_path):
         return False
     if path_ignored(rel_path, getattr(policy, "ignore_globs", ())):
         return False
@@ -243,7 +280,10 @@ class FileChurnFilter:
         if is_noise(path):
             return []                              # drop lock / temp / backup churn
         last = self._last_emit.get(path)
-        if last is not None and _elapsed(last, ev.ts) < self.coalesce_sec:
+        window = self.coalesce_sec
+        if ev.action == "modified" and is_data_file(path):
+            window = max(window, _DATA_COALESCE_SEC)   # an append loop, not many edits
+        if last is not None and _elapsed(last, ev.ts) < window:
             return []                              # coalesce repeats of the same real file
         self._last_emit[path] = ev.ts
 
@@ -476,13 +516,14 @@ def _save_tracker_state(path, state: dict) -> None:
 def poll_commits_once(emitter, repos, tracker: CommitTracker, *, policy=None,
                       actor_config: ActorConfig | None = None,
                       runner=None, now: str | None = None,
-                      max_commits: int = 200) -> int:
+                      max_commits: int = 200, fingerprints: dict | None = None) -> int:
     """One sweep over `repos`. Returns how many commit events were emitted.
 
     Separate from the loop so the whole behaviour is testable with a fake runner and
     no threads. One unreadable repo never aborts the others — the same discipline as
     ``adopt.backfill_commits``, for the same reason."""
-    from throughlog.gitlog import read_commits, read_commit_detail, since_arg
+    from throughlog.gitlog import (read_commits, read_commit_detail, repo_fingerprint,
+                                   since_arg)
     from throughlog.schema import now_iso
 
     ts = now or now_iso()
@@ -494,6 +535,11 @@ def poll_commits_once(emitter, repos, tracker: CommitTracker, *, policy=None,
         if not tracker.knows(repo):
             tracker.bootstrap(repo, ts)        # first sight: start at now, import nothing
             continue
+        # Nothing moved in .git since the last sweep -> no commit can be new, so
+        # skip the ``git log`` spawn. An unreadable fingerprint (None) never skips.
+        fp = repo_fingerprint(repo) if fingerprints is not None else None
+        if fp is not None and fingerprints.get(repo) == fp:
+            continue
         window = since_arg(tracker.last_seen(repo), ts,
                            overlap_sec=COMMIT_POLL_OVERLAP_SEC,
                            cap_days=COMMIT_BACKLOG_CAP_DAYS)
@@ -502,6 +548,8 @@ def poll_commits_once(emitter, repos, tracker: CommitTracker, *, policy=None,
                                    runner=runner)
         except Exception:
             continue
+        if fingerprints is not None and fp is not None:
+            fingerprints[repo] = fp
         for c in tracker.new_commits(repo, commits, ts):
             detail = {}
             for what, wanted in (("body", want_body), ("diffstat", want_stat),
@@ -539,11 +587,13 @@ def watch_commits_live(emitter, roots, *, stop=None, poll_sec: float = 30.0,
     if not repos:
         return
     tracker = CommitTracker(_load_tracker_state(state_path) if state_path else None)
+    fingerprints: dict = {}
     try:
         while not stop.is_set():
             try:
                 poll_commits_once(emitter, repos, tracker, policy=policy,
-                                  actor_config=actor_config, runner=runner)
+                                  actor_config=actor_config, runner=runner,
+                                  fingerprints=fingerprints)
             except Exception:
                 pass
             if state_path:
@@ -605,10 +655,12 @@ def _git_diff_worktree(repo: str, rel: str, max_bytes: int, timeout: float = 5.0
     injection, flag-like paths treated as pathspec. Any failure (no git, non-repo,
     decode error) degrades to None."""
     import subprocess
+    from throughlog.proc import NO_WINDOW
     try:
         proc = subprocess.Popen(
             ["git", "-C", repo, "--no-pager", "diff", "--no-color", "--", rel],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW)
     except Exception:
         return None
     try:
@@ -675,11 +727,7 @@ def watch_live(emitter, roots, *, stop=None, human_active_fn=lambda: False,
     churn = FileChurnFilter(diff_fn=_make_diff_fn(policy), policy=policy,
                             exists_fn=os.path.exists,
                             generated_fn=GitIgnoreOracle(), **cfg)
-    excl = [os.path.normcase(os.path.abspath(str(e))) for e in (exclude or [])]
-
-    def _excluded(path: str) -> bool:
-        np = os.path.normcase(os.path.abspath(str(path)))
-        return any(np == e or np.startswith(e + os.sep) for e in excl)
+    _excluded = make_excluder(exclude)
 
     class _Handler(FileSystemEventHandler):
         def on_any_event(self, event):

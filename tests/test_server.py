@@ -1158,6 +1158,25 @@ class ControlBar(unittest.TestCase):
         self.assertNotIn("tl up", out)
         self.assertNotIn("in the ThroughLog tray", out)
 
+    def test_synth_status_renders_next_to_the_button(self):
+        # Synthesis runs for minutes in ANOTHER process; without this the button was
+        # a no-op as far as the page was concerned, which is what made a working
+        # pipeline look broken.
+        out = server.control_bar_html("t", has_capture=True, paused=False,
+                                      synth_status="last run 22:31 — 3 days written")
+        self.assertIn("3 days written", out)
+
+    def test_a_machine_that_never_synthesized_shows_no_furniture(self):
+        out = server.control_bar_html("t", has_capture=True, paused=False)
+        self.assertIn("Synthesize now", out)
+        self.assertNotIn("last run", out)
+
+    def test_synth_status_is_escaped(self):
+        out = server.control_bar_html("t", has_capture=True, paused=False,
+                                      synth_status="failed: <script>x</script>")
+        self.assertNotIn("<script>", out)
+        self.assertIn("&lt;script&gt;", out)
+
 
 if __name__ == "__main__":
     unittest.main()

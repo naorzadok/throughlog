@@ -241,7 +241,8 @@ class Scheduling(unittest.TestCase):
         syn.run(ev3, [proj], journal_dir=self.dir, client=c1, today="2026-06-16", options=opts)
         self.assertGreaterEqual(c1.n("entry"), 1)
         state = json.loads((self.dir / ".synth_state.json").read_text())
-        self.assertEqual(set(state["p1"]["synth_days"]), {"20260601", "20260602", "20260603"})
+        self.assertEqual(set(state["p1"]["entered_days"]),
+                         {"20260601", "20260602", "20260603"})
 
         # Wednesday, not due -> reuse, zero LLM calls; archive still refreshed.
         c2 = LabeledFake()
@@ -258,7 +259,7 @@ class Scheduling(unittest.TestCase):
         self.assertIn("2026-06-04", joined)
         self.assertNotIn("2026-06-01", joined)           # old days not re-billed
         state3 = json.loads((self.dir / ".synth_state.json").read_text())
-        self.assertIn("20260604", state3["p1"]["synth_days"])
+        self.assertIn("20260604", state3["p1"]["entered_days"])
 
 
 if __name__ == "__main__":

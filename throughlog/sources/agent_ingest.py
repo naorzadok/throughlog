@@ -154,7 +154,7 @@ def ingest_drop_folder(emitter, folder, *, cfg: AgentIngestConfig | None = None,
     for f in sorted(folder.glob("*.json")):
         try:
             data = json.loads(f.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+        except (ValueError, OSError):
             emitter.emit(_rejected_stub({"source": {"identity": f.name}},
                                         ["unreadable_report_file"], now_iso()))
             count += 1

@@ -42,6 +42,7 @@ from throughlog.privacy.allowlist import Allowlist
 from throughlog.privacy.gate import gate as default_gate, Dropped
 from throughlog.sources.agent_ingest import ingest_report, AgentIngestConfig
 from throughlog.bus import _date_key
+from throughlog.store import read_day
 from throughlog.sync import rescrub_event_dict
 
 
@@ -97,10 +98,7 @@ class AccountStore:
     def read_since(self, since: str | None = None) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for f in sorted(self.dir.glob("*.jsonl")):
-            for line in f.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                d = json.loads(line)
+            for d in read_day(f)[0]:
                 if since and str(d.get("ts_wall", "")) < since:
                     continue
                 out.append(d)
@@ -200,7 +198,7 @@ def build_relay_handler(relay: Relay):
             raw = self.rfile.read(length) if length else b""
             try:
                 return json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
+            except ValueError:
                 return None
 
         def do_GET(self):  # noqa: N802

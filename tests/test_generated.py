@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -216,6 +217,102 @@ class Archive(unittest.TestCase):
         md = self._md([self._fc("app/build/a.dex", gen=True)])
         self.assertNotIn("### Files changed", md)
         self.assertIn("### Generated files: 1", md)
+
+
+class ReadSidePass(unittest.TestCase):
+    """`mark_generated` — capture's own predicate, applied to days that predate it.
+
+    The static folder list cannot know that *this* repo generates `graphify-out/`;
+    only the repo's `.gitignore` knows. Measured on the real store, that one subtree
+    was 809 surviving file events and the fourth-largest thing reaching the prompt.
+    """
+
+    def _fc(self, path, **payload):
+        p = {"path": path, "action": "modified"}
+        p.update(payload)
+        return make_event(FILE_CHANGE, kind="fs", adapter="fs_git", payload=p,
+                          ts_wall="2026-08-09T10:00:00+00:00")
+
+    def test_a_gitignored_path_the_folder_list_cannot_know_gets_marked(self):
+        ev = self._fc("/repo/graphify-out/cache/ast/x.json")
+        n = generated.mark_generated([ev], oracle=lambda p: "graphify-out" in p)
+        self.assertEqual(n, 1)
+        self.assertTrue(ev.payload[generated.PAYLOAD_KEY])
+        self.assertTrue(generated.is_noise_event(ev.payload))
+
+    def test_ordinary_source_is_left_exactly_as_it_was(self):
+        ev = self._fc("/repo/throughlog/synthesize.py")
+        before = dict(ev.payload)
+        self.assertEqual(generated.mark_generated([ev], oracle=lambda p: False), 0)
+        self.assertEqual(ev.payload, before)      # the key is not even added as False
+
+    def test_an_already_marked_event_is_never_re_asked(self):
+        asked: list[str] = []
+
+        def oracle(p):
+            asked.append(p)
+            return True
+        ev = self._fc("/repo/a/b.js", **{generated.PAYLOAD_KEY: True})
+        self.assertEqual(generated.mark_generated([ev], oracle=oracle), 0)
+        self.assertEqual(asked, [])
+
+    def test_only_file_changes_are_asked_about(self):
+        asked: list[str] = []
+        ev = make_event("git_commit", kind="git", adapter="fs_git",
+                        payload={"repo": "r", "message": "m"},
+                        ts_wall="2026-08-09T10:00:00+00:00")
+        generated.mark_generated([ev], oracle=lambda p: asked.append(p) or True)
+        self.assertEqual(asked, [])
+
+    def test_save_scratch_costs_no_subprocess(self):
+        asked: list[str] = []
+        ev = self._fc("/repo/src/client.py.tmp.19992.27f0a4208")
+        generated.mark_generated([ev], oracle=lambda p: asked.append(p) or True)
+        self.assertEqual(asked, [])               # already noise by name
+
+    def test_what_the_folder_list_already_knows_costs_no_subprocess(self):
+        asked: list[str] = []
+        ev = self._fc("/repo/node_modules/react/index.js")
+        n = generated.mark_generated([ev], oracle=lambda p: asked.append(p) or True)
+        self.assertEqual(asked, [])
+        self.assertEqual(n, 0)                    # the count means "only git knew"
+
+    def test_the_gates_home_normalization_is_undone_before_asking(self):
+        asked: list[str] = []
+        ev = self._fc(os.path.join("~", "Desktop", "proj", "x.py"))
+        generated.mark_generated([ev], oracle=lambda p: asked.append(p) or False)
+        self.assertEqual(len(asked), 1)
+        self.assertNotIn("~", asked[0])
+        self.assertTrue(asked[0].endswith(os.path.join("proj", "x.py")))
+
+    def test_an_oracle_that_throws_costs_a_mark_never_an_event(self):
+        def boom(p):
+            raise OSError("git is not installed")
+        ev = self._fc("/repo/a/b.js")
+        self.assertEqual(generated.mark_generated([ev], oracle=boom), 0)
+        self.assertNotIn(generated.PAYLOAD_KEY, ev.payload)
+
+    def test_a_verdict_that_changes_reaches_the_days_already_on_disk(self):
+        """Derived every run, never persisted — the same posture as attribution.
+
+        The stored line is untouched, so the run after a `.gitignore` edit (or a
+        file finally being committed) re-derives and changes its mind about every
+        day in the corpus. Persisting the mark would freeze the first answer.
+        """
+        stored = {"schema_version": 2, "event_id": "e1", "type": FILE_CHANGE,
+                  "ts_wall": "2026-08-09T10:00:00+00:00",
+                  "source": {"kind": "fs", "adapter": "fs_git"},
+                  "payload": {"path": "/repo/graphify-out/x.json"}}
+        from throughlog.schema import NormalizedEvent
+
+        first = NormalizedEvent.from_dict(stored)
+        generated.mark_generated([first], oracle=lambda p: True)
+        self.assertTrue(generated.is_noise_event(first.payload))
+        self.assertNotIn(generated.PAYLOAD_KEY, stored["payload"])   # store untouched
+
+        second = NormalizedEvent.from_dict(stored)                   # the next run
+        generated.mark_generated([second], oracle=lambda p: False)
+        self.assertNotIn(generated.PAYLOAD_KEY, second.payload)
 
 
 class NoRegression(unittest.TestCase):

@@ -83,6 +83,21 @@ OVERVIEW_SYSTEM = (
 # Phase 2, tier 2 — the append-only, day-by-day DETAILED entries. These are the
 # permanent fine-grained record (the layer the living overview deliberately rolls up),
 # so their instructions are the inverse: keep every concrete specific, never round away.
+# Shared by both entry system prompts (single-day and batched) so the two contracts
+# cannot drift apart. Deliberately phrased as "you MAY be given", and deliberately
+# unconditional: the system message stays one constant string per tier, which keeps it
+# identifiable and cacheable, and puts the only conditional part — the context itself —
+# in the user message, where the rest of the data already lives.
+CONTINUITY_RULES = (
+    "\n\nYou may be given PROJECT CONTEXT SO FAR: the project's standing state and the "
+    "immediately preceding entries. Use it to write this day as a CONTINUATION — refer to "
+    "an ongoing thread by the name it already has instead of re-introducing it, say when "
+    "work carries on from (or reverses) a previous day, and note when a named thread is "
+    "finished. The context is BACKGROUND ONLY: it is not this day's work. Never restate it "
+    "as if it happened today, never repeat its prose, and never report anything as done, "
+    "tried or decided unless THIS day's events show it."
+)
+
 ENTRY_SYSTEM = (
     "You write one day's entry in an append-only, detailed engineering journal for "
     "someone who was NOT present. This entry is the PERMANENT fine-grained record, so "
@@ -93,7 +108,7 @@ ENTRY_SYSTEM = (
     "statement ONLY in the supplied events; never invent work. Output plain markdown prose "
     "(short paragraphs, with bullets for parameter/result lists) and NO top-level heading — "
     "the date heading is added for you."
-)
+) + CONTINUITY_RULES
 
 EXEC_SYSTEM = (
     "You write a concise cross-project executive summary of a single day's work for a "
@@ -142,19 +157,35 @@ def build_overview_prompt(project: dict[str, Any], current_overview: str,
     return OVERVIEW_SYSTEM, user
 
 
+def _context_block(journal_context: str) -> str:
+    """The optional continuity preamble. Placed AHEAD of the day's activity so the model
+    reads the standing state before the events it has to interpret — and returned empty
+    when there is no context, which is what keeps the context-free prompt unchanged."""
+    ctx = (journal_context or "").strip()
+    if not ctx:
+        return ""
+    return ("PROJECT CONTEXT SO FAR (background — NOT this day's work):\n"
+            f"{ctx}\n\n")
+
+
 def build_entry_prompt(project: dict[str, Any], event_summaries: str, date_label: str,
-                         extract_hints: list[str] | None = None) -> tuple[str, str]:
+                         extract_hints: list[str] | None = None,
+                         journal_context: str = "") -> tuple[str, str]:
     """Return (system, user) for one day's DETAILED entry. ``extract_hints`` are
     per-project things to be sure to capture (from ``signals.entry_extract``, else the
-    project description + keywords)."""
+    project description + keywords). ``journal_context`` is the project's standing state
+    and preceding entries, so the day is written as a continuation rather than in
+    isolation; empty (the default) reproduces the original prompt exactly."""
     name = project.get("name", project["id"])
     hints = ""
     if extract_hints:
         hints = ("For THIS project, be especially sure to capture:\n"
                  + "\n".join(f"- {h}" for h in extract_hints) + "\n\n")
+    context = _context_block(journal_context)
     user = (
         f'PROJECT: "{name}"\n'
         f"DATE: {date_label}\n\n"
+        f"{context}"
         f"{hints}"
         f"ACTIVITY ON {date_label}:\n{event_summaries}\n\n"
         "=== TASK ===\n"
@@ -182,12 +213,13 @@ BATCHED_ENTRY_SYSTEM = (
     "followed by that day's entry as plain markdown prose (bullets are fine for "
     "value/result lists). Cover EVERY day listed, in order, and never merge two days "
     "into one section."
-)
+) + CONTINUITY_RULES
 
 
 def build_batched_entry_prompt(project: dict[str, Any], days_block: str,
                                date_labels: list[str],
-                               extract_hints: list[str] | None = None) -> tuple[str, str]:
+                               extract_hints: list[str] | None = None,
+                               journal_context: str = "") -> tuple[str, str]:
     """Return (system, user) for a batch of one-or-more days of DETAILED entries in a
     single call. ``days_block`` is the raw (un-condensed) event lines grouped under
     ``## YYYY-MM-DD`` sub-headers; ``date_labels`` is the ordered list of dates the reply
@@ -198,9 +230,11 @@ def build_batched_entry_prompt(project: dict[str, Any], days_block: str,
     if extract_hints:
         hints = ("For THIS project, be especially sure to capture:\n"
                  + "\n".join(f"- {h}" for h in extract_hints) + "\n\n")
+    context = _context_block(journal_context)
     user = (
         f'PROJECT: "{name}"\n'
         f"DAYS IN THIS BATCH ({len(date_labels)}): {', '.join(date_labels)}\n\n"
+        f"{context}"
         f"{hints}"
         f"ACTIVITY, GROUPED BY DAY:\n{days_block}\n\n"
         "=== TASK ===\n"

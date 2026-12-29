@@ -31,6 +31,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
+from throughlog.proc import NO_WINDOW
+
 #: Field/record separators in the fixed ``git log`` *output*. NUL starts each
 #: record and 0x1f separates fields, so neither can be produced by a commit
 #: subject or an author name and the parse cannot be knocked out of alignment.
@@ -182,6 +184,34 @@ def since_arg(last_seen: str, now: str, *, overlap_sec: float = 300.0,
     return (start if start > floor else floor).isoformat()
 
 
+def repo_fingerprint(repo: str | Path) -> tuple | None:
+    """Cheap "did any ref move?" token: (mtime_ns, size) of ``HEAD``, ``logs/HEAD``,
+    ``packed-refs`` and every loose ref under ``refs/`` — a few stats, no subprocess.
+
+    ``None`` whenever it cannot be trusted (``.git`` is a file as in a linked
+    worktree or submodule, or anything unreadable), which callers treat as "poll".
+    """
+    import os
+    git = os.path.join(str(repo), ".git")
+    if not os.path.isdir(git):
+        return None
+    parts: list = []
+    try:
+        for name in ("HEAD", os.path.join("logs", "HEAD"), "packed-refs"):
+            try:
+                st = os.stat(os.path.join(git, name))
+                parts.append((name, st.st_mtime_ns, st.st_size))
+            except FileNotFoundError:
+                parts.append((name, None, None))
+        for base, _dirs, files in os.walk(os.path.join(git, "refs")):
+            for f in files:
+                st = os.stat(os.path.join(base, f))
+                parts.append((os.path.join(base, f), st.st_mtime_ns, st.st_size))
+    except OSError:
+        return None
+    return tuple(sorted(parts, key=lambda t: str(t[0])))
+
+
 # --------------------------------------------------------------------------- #
 # Thin driver (subprocess)
 # --------------------------------------------------------------------------- #
@@ -189,7 +219,9 @@ def run_git(argv: list[str], *, max_bytes: int = 8_000_000,
             timeout: float = 30.0) -> str:
     """Bounded, shell-free ``git`` read. See the module docstring for the contract."""
     try:
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        # pythonw (the tray) has no console: without NO_WINDOW git.exe gets a visible one.
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                creationflags=NO_WINDOW)
     except Exception:
         return ""
     try:

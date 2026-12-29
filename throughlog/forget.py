@@ -30,13 +30,13 @@ be a false assurance.
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from throughlog.store import iter_lines, referenced_diffs
 from throughlog.timeline import effective_dt
 
 # Payload keys whose values name an application/executable, for ``--app``.
@@ -194,6 +194,7 @@ class DayPlan:
     path: Path
     total: int = 0
     matched: int = 0
+    damaged: int = 0                # lines nobody could read, so nobody could match
     types: dict[str, int] = field(default_factory=dict)
     samples: list[str] = field(default_factory=list)
 
@@ -202,6 +203,9 @@ class DayPlan:
 class ForgetPlan:
     days: list[DayPlan] = field(default_factory=list)
     unreadable: list[str] = field(default_factory=list)
+    # Per searched day, matched or not: "nothing matches" is not the whole truth when
+    # part of the day could not be searched.
+    damaged: dict[str, int] = field(default_factory=dict)
 
     @property
     def matched(self) -> int:
@@ -240,19 +244,15 @@ def plan_forget(events_dir: Path | str, criteria: Criteria, *,
             continue
         day = DayPlan(date=date, path=path)
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
+            data = path.read_bytes()
         except OSError:
             plan.unreadable.append(str(path))
             continue
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
+        for _, ev in iter_lines(data):
             day.total += 1
-            try:
-                ev = json.loads(line)
-            except json.JSONDecodeError:
-                continue                    # unparseable lines are left strictly alone
+            if ev is None:                  # damaged lines are left strictly alone
+                day.damaged += 1
+                continue
             # A date-only selection means "this whole day"; anything else is per-event.
             hit = matches(ev, criteria) if criteria.has_event_predicate else True
             if not hit:
@@ -262,14 +262,27 @@ def plan_forget(events_dir: Path | str, criteria: Criteria, *,
             day.types[t] = day.types.get(t, 0) + 1
             if len(day.samples) < samples_per_day:
                 day.samples.append(_describe(ev))
+        if day.damaged:
+            plan.damaged[date] = day.damaged
         if day.matched:
             plan.days.append(day)
     return plan
 
 
+def _unchecked_lines(plan: ForgetPlan) -> list[str]:
+    """What this command could not look inside. Said out loud because the text someone
+    wants gone may be sitting in exactly the line that could not be read."""
+    out = [f"  warning: {date} has {n} damaged line(s) that could not be checked; "
+           f"they are kept." for date, n in sorted(plan.damaged.items())]
+    out.extend(f"  warning: could not read {bad} — left untouched."
+               for bad in plan.unreadable)
+    return out
+
+
 def format_plan(plan: ForgetPlan, criteria: Criteria) -> str:
     if not plan.matched:
-        return "[tl] nothing matches — nothing to forget."
+        return "\n".join(["[tl] nothing matches — nothing to forget.",
+                          *_unchecked_lines(plan)])
     out: list[str] = [f"[tl] would remove {plan.matched} event(s) "
                       f"from {len(plan.days)} day(s):"]
     for d in plan.days:
@@ -280,8 +293,7 @@ def format_plan(plan: ForgetPlan, criteria: Criteria) -> str:
             out.append(f"    … and {d.matched - len(d.samples)} more")
     for d in plan.emptied:
         out.append(f"  note: {d.date} would be emptied completely and its day file removed.")
-    for bad in plan.unreadable:
-        out.append(f"  warning: could not read {bad} — left untouched.")
+    out.extend(_unchecked_lines(plan))
     return "\n".join(out)
 
 
@@ -295,34 +307,14 @@ class ForgetOutcome:
     files_rewritten: int = 0
     files_deleted: int = 0
     sidecars_removed: int = 0
+    damaged_kept: int = 0
     errors: list[str] = field(default_factory=list)
 
 
 def _referenced_diffs(events_dir: Path) -> set[str] | None:
-    """Every ``diff_ref`` still named by a surviving event, across all day files.
-
-    ``None`` means "the answer is unknown" — one day file could not be read, so the
-    reference set is incomplete. That is deliberately *not* an empty set: an empty
-    set reads as "nothing is referenced" and would delete every sidecar, i.e. exactly
-    the opposite of failing toward keeping data. The caller skips the sweep instead.
-    """
-    refs: set[str] = set()
-    for path in sorted(events_dir.glob("*.jsonl")):
-        try:
-            text = path.read_text(encoding="utf-8")
-        except OSError:
-            return None
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                ref = (json.loads(line).get("payload") or {}).get("diff_ref")
-            except json.JSONDecodeError:
-                continue
-            if isinstance(ref, str) and ref:
-                refs.add(ref)
-    return refs
+    """Shared with retention through ``store.referenced_diffs``. ``None`` means "unknown",
+    never "nothing is referenced": the caller skips the sidecar sweep."""
+    return referenced_diffs(events_dir)
 
 
 def apply_forget(events_dir: Path | str, criteria: Criteria, *,
@@ -349,20 +341,16 @@ def apply_forget(events_dir: Path | str, criteria: Criteria, *,
         if criteria.dates and path.stem not in criteria.dates:
             continue
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
+            data = path.read_bytes()
         except OSError as exc:
             out.errors.append(f"{path}: {exc}")
             continue
-        keep: list[str] = []
-        removed = 0
-        for line in lines:
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                ev = json.loads(s)
-            except json.JSONDecodeError:
+        keep: list[bytes] = []
+        removed = damaged = 0
+        for s, ev in iter_lines(data):
+            if ev is None:
                 keep.append(s)              # never silently drop what we can't read
+                damaged += 1
                 continue
             hit = matches(ev, criteria) if criteria.has_event_predicate else True
             if hit:
@@ -374,7 +362,7 @@ def apply_forget(events_dir: Path | str, criteria: Criteria, *,
         try:
             if keep:
                 tmp = path.with_suffix(path.suffix + ".tmp")
-                tmp.write_text("\n".join(keep) + "\n", encoding="utf-8")
+                tmp.write_bytes(b"\n".join(keep) + b"\n")
                 tmp.replace(path)
                 out.files_rewritten += 1
             else:
@@ -385,6 +373,7 @@ def apply_forget(events_dir: Path | str, criteria: Criteria, *,
             continue
         out.removed += removed
         out.kept += len(keep)
+        out.damaged_kept += damaged
 
     ddir = Path(diffs_dir) if diffs_dir is not None else root.parent / "diffs"
     if out.removed and ddir.is_dir():
@@ -421,6 +410,9 @@ def format_outcome(outcome: ForgetOutcome, plan: ForgetPlan) -> str:
                    + (" …" if len(days) > 3 else ""))
         out.append("[tl] LLM prose already written (overview.md, entries/) is not "
                    "regenerated without a key — check it if it may mention this.")
+    if outcome.damaged_kept:
+        out.append(f"[tl] {outcome.damaged_kept} damaged line(s) in the rewritten day(s) "
+                   "could not be checked and were kept as they were.")
     for e in outcome.errors:
         out.append(f"  error: {e}")
     return "\n".join(out)

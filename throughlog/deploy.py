@@ -42,6 +42,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from throughlog import config as cfgmod
+from throughlog.proc import NO_WINDOW
 
 CAPTURE_TASK = "SmartActivityLogger-Capture"
 SYNTHESIS_TASK = "SmartActivityLogger-NightlySynthesis"
@@ -473,7 +474,8 @@ def strip_crontab(existing: str, marker: str) -> str:
 # =========================================================================== #
 def _run(args: list[str], *, stdin: str | None = None) -> tuple[bool, str]:
     try:
-        proc = subprocess.run(args, capture_output=True, text=True, input=stdin)
+        proc = subprocess.run(args, capture_output=True, text=True, input=stdin,
+                              creationflags=NO_WINDOW)
     except FileNotFoundError:
         return False, f"{args[0]} not found."
     out = ((proc.stdout or "") + (proc.stderr or "")).strip()

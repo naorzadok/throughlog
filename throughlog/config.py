@@ -8,10 +8,11 @@ that belong to a project you are actually tracking.
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 from typing import Any
+
+from throughlog import safejson
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -21,8 +22,10 @@ PROJECTS_EXAMPLE_PATH = BASE_DIR / "projects.example.json"
 
 def load_config(path: str | Path | None = None) -> dict[str, Any]:
     p = Path(path) if path else CONFIG_PATH
-    with open(p, encoding="utf-8") as f:
-        return json.load(f)
+    data = safejson.read_object(p)
+    if data is None:
+        raise FileNotFoundError(f"No such file: {p}")
+    return data
 
 
 def load_projects(path: str | Path | None = None) -> list[dict[str, Any]]:
@@ -32,13 +35,11 @@ def load_projects(path: str | Path | None = None) -> list[dict[str, Any]]:
     example's paths don't exist on the user's machine, so the allowlist fails
     closed (nothing observed) until they configure or run `tl init`."""
     if path:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f).get("projects", [])
+        if not Path(path).exists():
+            raise FileNotFoundError(f"No such file: {path}")
+        return safejson.read_projects(path)[1]
     src = PROJECTS_PATH if PROJECTS_PATH.exists() else PROJECTS_EXAMPLE_PATH
-    if not src.exists():
-        return []
-    with open(src, encoding="utf-8") as f:
-        return json.load(f).get("projects", [])
+    return safejson.read_projects(src)[1]
 
 
 def allowlist_roots(config: dict[str, Any] | None = None,
@@ -79,13 +80,16 @@ def data_dir(config: dict[str, Any] | None = None) -> Path:
 
 
 def budget_for_model(model: str) -> int:
-    """Resolve the ``"auto"`` per-call input budget from the configured model's tier.
-    Chunking is a fidelity tax paid only to protect a WEAK model — a strong long-context
-    model should be fed raw detail — so the budget scales with model capability:
+    """The ``"auto"`` input budget guessed from the model *id string* — the last resort.
 
-    * free tier (``:free``, the default Nemotron/Qwen) -> 6000 (conservative);
-    * a known frontier long-context family -> ~200000 (effectively "never chunk");
-    * anything else (a capable paid/local model) -> 16000.
+    Chunking is a fidelity tax paid only to protect a WEAK model, so the budget scales with
+    what the id suggests: ``:free`` -> 6000 (conservative), a known frontier long-context
+    family -> ~200000 (effectively "never chunk"), anything else -> 16000.
+
+    Every one of those is a guess about a *capability* made from a *name*, and the shipped
+    default proves how badly that can go: ``nvidia/nemotron-3-super-120b-a12b:free`` is a
+    262,144-token model filed under 6,000 because its id ends in a billing suffix. So this
+    is now the fallback and :func:`cloud_input_budget` asks the provider first.
     """
     m = (model or "").lower()
     if ":free" in m:
@@ -95,6 +99,63 @@ def budget_for_model(model: str) -> int:
     if any(k in m for k in frontier):
         return 200000
     return 16000
+
+
+def ensure_model_catalog(config: dict[str, Any], *, opener: Any = None) -> tuple[int, str]:
+    """Refresh the cached provider catalog if it is stale, and report what this model got.
+
+    Split out from :func:`cloud_input_budget_detail` because budget resolution is a hot,
+    synchronous path called from everywhere including tests, and a path that *might* open a
+    socket is not one. Only a command that has already decided to talk to a provider calls
+    this — once, up front, before options are resolved so the same run gets the benefit.
+    """
+    return cloud_input_budget_detail(config, allow_fetch=True, opener=opener)
+
+
+def cloud_input_budget_detail(config: dict[str, Any], *, allow_fetch: bool = False,
+                              opener: Any = None) -> tuple[int, str]:
+    """``(budget, source)`` for a cloud model, preferring what the provider actually says.
+
+    Three rungs, each strictly better informed than the one below it:
+
+    1. ``llm.context_window`` — an explicit number the user set, honoured verbatim;
+    2. the provider's own ``/models`` catalog (``llm/catalog.py``, cached for a week),
+       times :data:`LOCAL_BUDGET_FRACTION`;
+    3. :func:`budget_for_model`, the id-string guess, unchanged and byte-identical.
+
+    ``allow_fetch`` defaults **off** here: this is reached from ``"auto"`` budget resolution,
+    which happens on every run and in every test, and it must never open a socket. The
+    refresh is :func:`ensure_model_catalog`, called deliberately by the commands that were
+    going to talk to a provider anyway.
+
+    The same fraction as the local path, for the same reason: ``est_tokens`` is calibrated
+    on prose and under-counts our path-heavy event lines by a measured 1.43x, so half a
+    window is what actually lands inside it once the reply and the chat template are paid
+    for. On a 262k window that costs nothing anyone will notice; on a small one it is the
+    difference between an entry and an HTTP 400.
+    """
+    llm = (config.get("llm", {}) or {})
+    override = 0
+    try:
+        override = int(llm.get("context_window", 0) or 0)
+    except (TypeError, ValueError):
+        override = 0
+    if override > 0:
+        return max(512, int(override * LOCAL_BUDGET_FRACTION)), "config"
+
+    from throughlog.llm import catalog
+    from throughlog.llm.client import _derive_mode
+    mode = _derive_mode(llm.get("mode"), str(llm.get("provider", "") or ""))
+    window, source = catalog.context_window(
+        str(llm.get("model", "") or ""), str(llm.get("endpoint", "") or ""),
+        data_dir=data_dir(config), mode=mode, opener=opener, allow_fetch=allow_fetch)
+    if window > 0:
+        return max(512, int(window * LOCAL_BUDGET_FRACTION)), source
+    return budget_for_model(llm.get("model", "")), "tier"
+
+
+def cloud_input_budget(config: dict[str, Any]) -> int:
+    return cloud_input_budget_detail(config)[0]
 
 
 #: Fraction of a local window the ``"auto"`` budget hands to the prompt. Deliberately *half*,
@@ -168,7 +229,7 @@ def _resolve_input_budget(raw: Any, config: dict[str, Any]) -> int:
             from throughlog.llm.client import _derive_mode
             if _derive_mode(llm.get("mode"), str(llm.get("provider", "") or "")) != "cloud":
                 return local_input_budget(config)
-            return budget_for_model(llm.get("model", ""))
+            return cloud_input_budget(config)
         try:
             explicit = int(raw.strip())
         except ValueError:
@@ -208,7 +269,13 @@ def synthesis_options_from(config: dict[str, Any] | None = None):
         entry_max_tokens=int(syn.get("entry_max_tokens", 1500)),
         entry_period=period if period in ("month", "week") else "month",
         summary_cadence=cadence if cadence in ("off", "weekly", "monthly") else "off",
-        skip_unchanged=bool(syn.get("skip_unchanged", False)),
+        # Also a PRODUCT default of ON (library default stays OFF, as above): a project
+        # whose whole batch is byte-identical has nothing new to say, and re-billing its
+        # overview every night is the difference between a nightly run that fits inside a
+        # free tier's daily request cap and one that spends it on repetition. Safe to turn
+        # on only because it no longer outranks a day still owed an entry — see the
+        # `unchanged` short-circuit in synthesize.run.
+        skip_unchanged=bool(syn.get("skip_unchanged", True)),
         entry_batch=batch if batch in ("day", "week", "adaptive") else "day",
         max_input_tokens=_resolve_input_budget(syn.get("max_input_tokens", 0), config),
         max_batch_days=max(1, int(syn.get("max_batch_days", 7) or 7)),
