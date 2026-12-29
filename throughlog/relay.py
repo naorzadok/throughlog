@@ -63,7 +63,9 @@ class AccountRegistry:
     @classmethod
     def from_config(cls, cfg: dict[str, Any]) -> "AccountRegistry":
         rc = (cfg or {}).get("relay", {}) or {}
-        return cls(dict(rc.get("tokens", {}) or {}))
+        from throughlog.config import is_sample_value
+        return cls({t: a for t, a in dict(rc.get("tokens", {}) or {}).items()
+                    if not is_sample_value(t)})
 
 
 _SAFE_ACCOUNT = re.compile(r"[^A-Za-z0-9_.-]")

@@ -1,0 +1,31 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        packages: [none, optional]
+    name: Windows, ${{ matrix.packages == 'none' && 'without' || 'with' }} optional packages
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Nothing private in the repository
+        run: python scripts/check_repo.py
+      - name: Install the optional packages
+        if: matrix.packages == 'optional'
+        run: python -m pip install --quiet -e ".[capture]"
+      - name: All tests and scenarios
+        run: python scripts/run_tests.py

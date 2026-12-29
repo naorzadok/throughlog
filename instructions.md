@@ -265,7 +265,7 @@ fill them in):
 
   "report":       { "slack_webhook": "", "github_token": "" },
   "integrations": { "github": { "token": "" } },
-  "relay":        { "tokens": { "CHANGE-ME-secret-token": "my-account" } },
+  "relay":        { "tokens": {} },
   "sync":         { "endpoint": "", "token": "" }
 }
 ```

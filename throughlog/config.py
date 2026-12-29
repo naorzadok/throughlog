@@ -28,6 +28,14 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     return data
 
 
+def is_sample_value(value: Any) -> bool:
+    """Is this credential a placeholder copied from an example? One shipped in
+    `config.example.json` until this check existed, so anyone could have known it. A sample
+    value is treated as no credential at all, never as one that happens to be public."""
+    return any(mark in str(value or "").lower()
+               for mark in ("change-me", "changeme", "your-key", "your_key", "sk-or-..."))
+
+
 def load_projects(path: str | Path | None = None) -> list[dict[str, Any]]:
     """Load the project registry. `projects.json` is user-specific and gitignored
     (like config.json) because its signal paths define the privacy allowlist; on a

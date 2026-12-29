@@ -75,9 +75,7 @@
     }
   },
   "relay": {
-    "tokens": {
-      "CHANGE-ME-secret-token": "my-account"
-    }
+    "tokens": {}
   },
   "sync": {
     "endpoint": "",

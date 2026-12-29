@@ -147,7 +147,9 @@ class LLMConfig:
 
     def resolve_key(self) -> str:
         """Inline key wins (local, gitignored); else the named environment var."""
-        return self.api_key or os.environ.get(self.api_key_env, "")
+        from throughlog.config import is_sample_value
+        inline = "" if is_sample_value(self.api_key) else self.api_key
+        return inline or os.environ.get(self.api_key_env, "")
 
     @property
     def is_local(self) -> bool:

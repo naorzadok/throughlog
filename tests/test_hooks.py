@@ -22,7 +22,7 @@ class MergeClaudeCode(unittest.TestCase):
                 "PreToolUse": [
                     {"matcher": "Edit|Write|MultiEdit",
                      "hooks": [{"type": "command",
-                                "command": "python3 C:/Users/naorz/.claude/hooks/security_reminder_hook.py"}]}
+                                "command": "python3 C:/Users/dev/.claude/hooks/security_reminder_hook.py"}]}
                 ]
             },
         }
@@ -60,7 +60,7 @@ class StripClaudeCode(unittest.TestCase):
                 "PreToolUse": [
                     {"matcher": "Edit|Write|MultiEdit",
                      "hooks": [{"type": "command",
-                                "command": "python3 C:/Users/naorz/.claude/hooks/security_reminder_hook.py"}]}
+                                "command": "python3 C:/Users/dev/.claude/hooks/security_reminder_hook.py"}]}
                 ]
             },
         }
