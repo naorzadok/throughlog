@@ -46,7 +46,7 @@ tl up                           # start capture + open the dashboard
    key ThroughLog still records and builds the deterministic archive + timeline —
    it just skips the written prose. A free key works: https://openrouter.ai/keys
    (default model `nvidia/nemotron-3-super-120b-a12b:free`). Let the user paste it into
-   `tl setup` (stored write-only in `config.json`, never echoed) or the dashboard
+   `tl setup` (kept in Windows Credential Manager, or in `config.json` on other systems; never echoed) or the dashboard
    Settings page. **Never ask the user to paste a key into the chat; never log it.**
 4. **Nightly synthesis** — "Rebuild your journal automatically each night?"
    `tl setup --nightly` (default 22:30; runs in-process while `tl up` is open — no

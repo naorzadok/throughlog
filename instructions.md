@@ -268,8 +268,10 @@ fill them in):
 
 **Setting your LLM API key** — pick one (don't paste a key into a chat or commit it):
 
-- **Inline:** put it in `"api_key": "sk-or-..."` in `config.json` (gitignored).
-- **Environment variable (preferred):** set `OPENROUTER_API_KEY` and leave `api_key` blank.
+- **Settings page or `tl setup` (preferred):** on Windows the key is kept in Windows Credential
+  Manager, not in a file. Moving a key you already have in `config.json`: `tl key move`.
+- **Inline:** put it in `"api_key": "sk-or-..."` in `config.json` (gitignored, plain text).
+- **Environment variable:** set `OPENROUTER_API_KEY` and leave `api_key` blank.
   ```powershell
   setx OPENROUTER_API_KEY "sk-or-...your-key..."     # Windows; open a new terminal after
   # export OPENROUTER_API_KEY="sk-or-..."             # macOS / Linux
@@ -605,7 +607,7 @@ keys, and your project list never leave the machine via git.
 |---|---|
 | `ModuleNotFoundError: psutil` (or watchdog/keyboard/pystray) when capturing | You're on the system Python. Use `.\venv\Scripts\python.exe -m throughlog.cli capture`, or `pip install -e .[capture]` into your active environment. |
 | "no allowlist roots — fs watching is off" | No project in `projects.json` has a `signals.paths` entry (and `privacy.allowlist_extra` is empty). Add at least one folder, or run `tl init`. |
-| "no API key resolved — running deterministic-only" | Expected without a key. Set `OPENROUTER_API_KEY` or `llm.api_key`, or just keep using `--no-llm`. The archive is still written. |
+| "no API key resolved — running deterministic-only" | Expected without a key. Save a key in Settings or set `OPENROUTER_API_KEY`, or just keep using `--no-llm`. The archive is still written. |
 | Diaries have an `archive.md` but no `overview.md` prose | The LLM was off/unreachable. Events are safe; re-run `synthesize` once the key/connection is sorted. |
 | `tl serve` shows nothing | You haven't synthesized yet. Run `tl demo` (builds a demo day and serves it), or `synthesize` then `serve`. |
 | `tl report --slack/--github` says "no webhook/token" | Provide it via the flag, the env var (`$TL_SLACK_WEBHOOK` / `$GITHUB_TOKEN`), or the `report.*` section of `config.json`. |

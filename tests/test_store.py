@@ -11,6 +11,7 @@ import unittest
 import urllib.request
 from datetime import date
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -125,7 +126,8 @@ class Readers(_DamagedDay):
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         for page in ("/", "/timeline", "/timeline?date=20260624",
                      "/timeline?date=20260624&raw=1", "/settings"):
-            with urllib.request.urlopen(base + page, timeout=20) as resp:
+            with mock.patch("throughlog.diskcrypt._shell_property", return_value=1), \
+                    urllib.request.urlopen(base + page, timeout=20) as resp:
                 self.assertEqual(resp.status, 200, page)
         with urllib.request.urlopen(base + "/timeline?date=20260624&raw=1",
                                     timeout=20) as resp:

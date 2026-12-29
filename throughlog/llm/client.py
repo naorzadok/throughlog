@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import http.client
 import json
-import os
 import re
 import time
 import urllib.error
@@ -29,6 +28,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from throughlog import keystore
 from throughlog.privacy import egress
 from throughlog.llm.prompts import est_tokens
 from throughlog.llm.ratelimit import RateLimiter
@@ -153,10 +153,8 @@ class LLMConfig:
         )
 
     def resolve_key(self) -> str:
-        """Inline key wins (local, gitignored); else the named environment var."""
-        from throughlog.config import is_sample_value
-        inline = "" if is_sample_value(self.api_key) else self.api_key
-        return inline or os.environ.get(self.api_key_env, "")
+        """The key to use, from wherever it is kept (:func:`throughlog.keystore.find_key`)."""
+        return keystore.find_key(self.api_key, self.api_key_env)[0]
 
     @property
     def is_local(self) -> bool:
@@ -694,7 +692,7 @@ class LLMClient:
                 f"{_host_of(target.base_url) or target.base_url!r}. Point llm.local_endpoint "
                 f"at 127.0.0.1, or set llm.mode to \"hybrid\" to allow a remote model.")
         if not target.key and not target.is_local:
-            return f"no API key — set ${self.cfg.api_key_env} or llm.api_key in config.json"
+            return f"no API key — save one in Settings, or set ${self.cfg.api_key_env}"
         return ""
 
     def _post(self, body: bytes, target: _Target) -> tuple[str, dict[str, Any]]:
@@ -781,13 +779,13 @@ def _classify_error(msg: str) -> tuple[str, int]:
     is never masked as merely transient."""
     low = msg.lower()
     if "no api key" in low:
-        return ("NO KEY - set $OPENROUTER_API_KEY or llm.api_key in config.json", SMOKE_NO_KEY)
+        return ("NO KEY - save one in Settings, or set $OPENROUTER_API_KEY", SMOKE_NO_KEY)
     if "http 429" in low or "rate-limit" in low or "rate limit" in low:
         return ("RATE-LIMITED (429) - reachable but throttled; transient. "
                 "Retry later, or add OpenRouter credits to draw on your own quota.",
                 SMOKE_RATELIMIT)
     if "http 401" in low or "http 403" in low:
-        return ("AUTH ERROR - key rejected. Check llm.api_key / the API-key env var.",
+        return ("AUTH ERROR - key rejected. `tl key status` says which key is used.",
                 SMOKE_HARD)
     if "http 404" in low:
         return ("CONFIG ERROR (404) - check llm.base_url and the model id.", SMOKE_HARD)

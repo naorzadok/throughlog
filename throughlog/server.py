@@ -24,13 +24,14 @@ import json
 import os
 import re
 import secrets
+import sys
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from throughlog import store
+from throughlog import diskcrypt, keystore, store
 from throughlog.config import BASE_DIR, data_dir, load_config, load_projects
 from throughlog.safejson import UnreadableFile
 from throughlog.schema import (
@@ -1412,6 +1413,17 @@ def local_settings_card(cfg: dict[str, Any], token: str, *,
     return "".join(parts)
 
 
+def _disk_notice(state: str) -> str:
+    """Whether the drive holding the journal is encrypted, and what to do if it is not."""
+    if not state:
+        return ""
+    if state == diskcrypt.UNKNOWN:
+        return f'<p class="empty" style="font-size:13px">{diskcrypt.ADVICE[state]}</p>'
+    css = "note" if state == diskcrypt.OFF else "ok"
+    return (f'<p class="{css}" style="font-size:13px">Disk encryption is {state}. '
+            f'{html.escape(diskcrypt.ADVICE[state])}</p>')
+
+
 def _mode_notice(mode: str, llm: dict[str, Any]) -> str:
     """The one-line consequence of the selected egress mode, in plain language.
 
@@ -1475,7 +1487,7 @@ def untracked_card_html(suggestions: list[Any], token: str) -> str:
 
 
 def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
-                  token: str, key_set: bool = False,
+                  token: str, key_source: str = "", disk_encryption: str = "",
                   automation: dict[str, Any] | None = None, saved: str = "",
                   added: str = "", error: str = "", note: str = "",
                   untracked: list[Any] | None = None, recovered: int = 0,
@@ -1526,7 +1538,11 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
                   f'{html.escape(extra)}</p>')
 
     key_hint = ("•••• key is set (leave blank to keep it)"
-                if key_set else "paste your OpenRouter / OpenAI-compatible key")
+                if key_source else "paste your OpenRouter / OpenAI-compatible key")
+    key_note = f"The key in use comes from {key_source}." if key_source else ""
+    if key_source == keystore.CONFIG_FILE and sys.platform == "win32":
+        key_note += (f" It is plain text there. Run `tl key move`, or save the key again, "
+                     f"to keep it in {keystore.CREDENTIALS}.")
 
     parts = ["<h1>Settings</h1>", banner]
 
@@ -1550,6 +1566,8 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         f'<span class="empty" style="font-weight:400">(cloud / fallback only)</span></label>'
         f'<input type="password" id="api_key" name="api_key" autocomplete="off" '
         f'placeholder="{html.escape(key_hint, quote=True)}"></span>'
+        + (f'<p class="empty" style="font-size:13px">{html.escape(key_note)}</p>'
+           if key_note else "") +
         f'<span class="fld"><label for="model">Model</label>'
         f'<input type="text" id="model" name="model" value="{_t(llm.get("model"))}"></span>'
         f'<span class="fld"><label for="base_url">Base URL</label>'
@@ -1587,7 +1605,7 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         'scrubbing, so it can only ever describe text that already survived the '
         'secret filters. The text of a change is never stored. '
         'Everything here is scrubbed and size-capped, and none of it leaves your '
-        'machine.</p>'
+        'machine.</p>' + _disk_notice(disk_encryption) +
         '<form method="post" action="/settings/privacy">' + _hidden_token(token) +
         _checkbox("deny_sensitive_apps",
                   "Record banking, messaging and password apps as an anonymous time "
@@ -2139,7 +2157,8 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
             plist = _safe_load_projects()
             self._page("Settings",
                        settings_html(cfg, plist, token=token,
-                                     key_set=appconfig.key_is_set(cfg),
+                                     key_source=appconfig.key_source(cfg),
+                                     disk_encryption=diskcrypt.protection(data_dir_path),
                                      automation=automation_state(),
                                      saved=saved, added=added, error=error, note=note,
                                      untracked=untracked_work(data_dir_path, cfg, plist),
@@ -2273,10 +2292,14 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                     if rpm.isdigit():                          # 0 = no limit
                         patch["max_requests_per_min"] = int(rpm)
                     key = field("api_key").strip()
-                    if key:                       # blank -> keep the existing key
-                        patch["api_key"] = key
                     appconfig.update_llm(patch)
-                    self._redirect("/settings?saved=model")
+                    # Blank keeps the existing key.
+                    problem = appconfig.save_key(key) if key else ""
+                    if problem:
+                        self._render_settings(note="Saved model settings. The key is plain "
+                                                   f"text in config.json: {problem}.")
+                    else:
+                        self._redirect("/settings?saved=model")
                 elif path == "/settings/local/use":
                     self._handle_local_use(field("choice").strip())
                 elif path == "/settings/local/pull":

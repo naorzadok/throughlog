@@ -179,7 +179,7 @@ On Windows, **`autostart`** installs a per-user **Startup-folder launcher** (no 
 
 ### Configure the LLM
 
-Copy `config.example.json` to `config.json` (gitignored) and set your key — either inline in `llm.api_key`, or via the `OPENROUTER_API_KEY` environment variable (the inline key wins if both are set). Get a free key at [openrouter.ai](https://openrouter.ai/). The default model `nvidia/nemotron-3-super-120b-a12b:free` is free-tier. Optionally set `llm.reasoning_effort` (`low`/`medium`/`high`; empty = provider default) to turn up thinking on models that support it — it's sent as OpenRouter's unified `reasoning` param and safely ignored by models that don't.
+Save your key in the dashboard **Settings** or with `tl setup`. On Windows it is kept in Windows Credential Manager, not in a file; elsewhere it goes to `config.json` (gitignored). A key typed into `llm.api_key` and the `OPENROUTER_API_KEY` environment variable work too: `config.json` is used first, then Credential Manager, then the variable. `tl key status` says which one is in use, `tl key move` moves an old key out of `config.json`, and `tl key remove` deletes the saved one. Get a free key at [openrouter.ai](https://openrouter.ai/). The default model `nvidia/nemotron-3-super-120b-a12b:free` is free-tier. Optionally set `llm.reasoning_effort` (`low`/`medium`/`high`; empty = provider default) to turn up thinking on models that support it — it's sent as OpenRouter's unified `reasoning` param and safely ignored by models that don't.
 
 ### Run it fully locally (no key, no egress)
 

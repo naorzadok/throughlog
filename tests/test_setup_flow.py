@@ -53,7 +53,7 @@ class DetectState(unittest.TestCase):
         return sf.detect_state(
             home=home, base_dir=base_dir, cfg=cfg if cfg is not None else NO_KEY_CFG,
             data=base_dir, autostart_probe=lambda: autostart,
-            capture_probe=lambda: capture)
+            capture_probe=lambda: capture, disk_probe=lambda path: 2)
 
     def test_fresh_machine_detects_nothing(self):
         with tempfile.TemporaryDirectory() as td:
@@ -119,9 +119,17 @@ class DetectState(unittest.TestCase):
             def boom() -> bool:
                 raise RuntimeError("probe blew up")
             state = sf.detect_state(home=home, base_dir=root, cfg=NO_KEY_CFG,
-                                    data=root, autostart_probe=boom, capture_probe=boom)
+                                    data=root, autostart_probe=boom, capture_probe=boom,
+                                    disk_probe=lambda path: boom())
             self.assertFalse(state.autostart_on)
             self.assertFalse(state.capture_live)
+            self.assertEqual(state.disk_encryption, "unknown")
+
+    def test_disk_encryption_is_asked_about_the_data_folder(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = self._detect(_make_home(root), root)
+            self.assertEqual(state.disk_encryption, "off")
 
 
 def _state(**over) -> sf.SetupState:

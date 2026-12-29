@@ -782,6 +782,9 @@ class PostRoutes(unittest.TestCase):
         cls.port = cls.httpd.server_address[1]
         cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
         cls.thread.start()
+        disk = mock.patch("throughlog.diskcrypt._shell_property", return_value=1)
+        disk.start()
+        cls.addClassCleanup(disk.stop)
 
     @classmethod
     def tearDownClass(cls):

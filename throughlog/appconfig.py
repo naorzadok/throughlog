@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from throughlog import config as cfgmod
-from throughlog import safejson
+from throughlog import keystore, safejson
 
 # The only keys the settings UI may write, per config section. Anything else on
 # disk is preserved untouched.
@@ -101,6 +101,35 @@ def update_llm(patch: dict[str, Any], *,
         raise ValueError(f"llm.mode must be one of {sorted(LLM_MODES)}, got {mode!r}")
     return update_config_section("llm", patch, allowed=ALLOWED_LLM,
                                  config_path=config_path)
+
+
+def save_key(key: str, *, config_path: str | Path | None = None) -> str:
+    """Save a model key where it belongs. Returns "" when Windows Credential Manager took
+    it, or why it had to go into ``config.json`` instead.
+
+    An old key in the file is erased, or it would go on being used instead of this one."""
+    path = Path(config_path) if config_path else cfgmod.CONFIG_PATH
+    cfg = _load_config_or_seed(path)        # an unreadable file stops us before any change
+    problem = keystore.save(key)
+    if problem:
+        update_llm({"api_key": key}, config_path=path)
+    elif path.exists() and (cfg.get("llm") or {}).get("api_key"):
+        update_llm({"api_key": ""}, config_path=path)
+    return problem
+
+
+def move_key(*, config_path: str | Path | None = None) -> str:
+    """Move a key from ``config.json`` to Windows Credential Manager. Returns "" or why
+    not, in which case the file is untouched."""
+    path = Path(config_path) if config_path else cfgmod.CONFIG_PATH
+    llm = (_load_config_or_seed(path).get("llm") or {}) if path.exists() else {}
+    key, source = keystore.find_key(str(llm.get("api_key") or "").strip(), "")
+    if source != keystore.CONFIG_FILE:
+        return "there is no key in config.json to move"
+    problem = keystore.save(key)
+    if not problem:
+        update_llm({"api_key": ""}, config_path=path)
+    return problem
 
 
 def update_privacy(patch: dict[str, Any], *,
@@ -191,15 +220,17 @@ def nightly_time(config: dict[str, Any] | None = None) -> str | None:
 
 
 def key_is_set(config: dict[str, Any] | None = None) -> bool:
-    """True if an LLM key is resolvable (inline ``llm.api_key`` or its env var), so
-    the UI can show "key is set" without ever echoing the secret back."""
+    """Whether a model key is available, so the UI can say so without ever showing it."""
+    return bool(key_source(config))
+
+
+def key_source(config: dict[str, Any] | None = None) -> str:
+    """The name of the place the model key comes from, or "" without one."""
     cfg = config if config is not None else (
         cfgmod.load_config() if cfgmod.CONFIG_PATH.exists() else {})
     llm = cfg.get("llm") or {}
-    if (llm.get("api_key") or "").strip():
-        return True
-    env_name = llm.get("api_key_env") or "OPENROUTER_API_KEY"
-    return bool(os.environ.get(env_name))
+    return keystore.find_key(str(llm.get("api_key") or ""),
+                             llm.get("api_key_env") or "OPENROUTER_API_KEY")[1]
 
 
 # --------------------------------------------------------------------------- #

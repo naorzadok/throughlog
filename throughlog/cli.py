@@ -25,7 +25,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from throughlog import catchup, daystatus, store, synthesize
+from throughlog import catchup, daystatus, diskcrypt, store, synthesize
 from throughlog.safejson import UnreadableFile
 from throughlog.schema import GIT_COMMIT, NormalizedEvent
 from throughlog.categorize import categorize_events
@@ -99,7 +99,7 @@ def build_client(cfg: dict[str, Any], *, enable: bool):
     # A local endpoint needs no key; only the cloud path requires one.
     elif not llm_cfg.resolve_key():
         print("[tl] no API key resolved — running deterministic-only "
-              "(set llm.api_key in config.json or $OPENROUTER_API_KEY, or use a local "
+              "(save a key in Settings or set $OPENROUTER_API_KEY, or use a local "
               "model — see `tl local`).")
         return None
     else:
@@ -1320,6 +1320,35 @@ def _setup_run_init(root: Path) -> list[str]:
     return [f"{len(discovered)} project(s)"]
 
 
+def cmd_key(args: argparse.Namespace) -> int:
+    """Say where the model key is kept, move an old one out of config.json, or delete the
+    saved one. Moving is a command because nothing rewrites config.json unasked."""
+    from throughlog import appconfig, keystore
+
+    if args.action == "move":
+        problem = appconfig.move_key()
+        print(f"[tl] key not moved: {problem}." if problem else
+              f"[tl] key moved to {keystore.CREDENTIALS} and erased from config.json.")
+        return 1 if problem else 0
+    if args.action == "remove":
+        keys = keystore.system_store()
+        try:
+            if keys is None:
+                raise OSError(keystore.UNAVAILABLE)
+            print(f"[tl] key deleted from {keystore.CREDENTIALS}." if keys.delete()
+                  else f"[tl] there was no key in {keystore.CREDENTIALS}.")
+        except OSError as exc:
+            print(f"[tl] {exc}.")
+            return 1
+    source = appconfig.key_source()
+    print(f"[tl] The model key in use comes from {source}." if source
+          else "[tl] No model key is set.")
+    if source == keystore.CONFIG_FILE and args.action == "status":
+        print("[tl] It is plain text there. `tl key move` puts it in "
+              f"{keystore.CREDENTIALS}.")
+    return 0
+
+
 def _setup_print_plan(state, steps) -> None:
     """Read-only: print the detected machine state + recommended steps. This is what
     ``tl setup --plan`` emits — the call an agent makes to surface options to the
@@ -1334,6 +1363,9 @@ def _setup_print_plan(state, steps) -> None:
     print(f"     nightly       : {state.nightly_at or 'off'}")
     print(f"     capture@logon : {'on' if state.autostart_on else 'off'}")
     print(f"     recording now : {'yes' if state.capture_live else 'no'}")
+    print(f"     disk encryption: {state.disk_encryption}")
+    if diskcrypt.ADVICE[state.disk_encryption]:
+        print(f"         {diskcrypt.ADVICE[state.disk_encryption]}")
     print("\n[tl] Recommended steps:")
     for s in steps:
         mark = "[done]" if s.done else ("[n/a] " if not s.applicable else "[todo]")
@@ -1419,8 +1451,9 @@ def cmd_setup(args: argparse.Namespace) -> int:
         key = sf.ask_text("Paste your API key (blank to skip):", default="", secret=True)
         if key:
             from throughlog import appconfig
-            appconfig.update_llm({"api_key": key})
-            print("[tl] API key saved to config.json (write-only — never shown again).")
+            problem = appconfig.save_key(key)
+            print(f"[tl] API key saved as plain text in config.json: {problem}." if problem
+                  else "[tl] API key saved in Windows Credential Manager.")
             enabled.append("LLM key")
         else:
             print("[tl] no key entered — add one any time in the dashboard Settings.")
@@ -1583,6 +1616,12 @@ def build_parser() -> argparse.ArgumentParser:
     sg.add_argument("--limit", type=int, default=20, metavar="N",
                     help="max folders to list (default 20)")
     sg.set_defaults(func=cmd_suggest)
+
+    kp = sub.add_parser("key", help="where the model API key is kept (never shows it)")
+    kp.add_argument("action", nargs="?", choices=["status", "move", "remove"], default="status",
+                    help="move: from config.json to Windows Credential Manager; "
+                         "remove: delete it from there")
+    kp.set_defaults(func=cmd_key)
 
     fg = sub.add_parser("forget",
                         help="permanently remove already-captured events from the log")

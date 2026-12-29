@@ -10,7 +10,7 @@ of them:
 
   * agent hooks   -> :func:`throughlog.hooks.install_hook`
   * project scan  -> :func:`throughlog.onboard.init_registry`  (widens the allowlist)
-  * LLM key       -> :func:`throughlog.appconfig.update_llm`    (write-only)
+  * LLM key       -> :func:`throughlog.appconfig.save_key`      (write-only)
   * nightly       -> :func:`throughlog.appconfig.update_schedule` (no-admin in-app)
   * capture@logon -> :func:`throughlog.deploy.enable_autostart`
   * start the app -> ``tl up``
@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from throughlog import config as cfgmod
-from throughlog import deploy, hooks
+from throughlog import deploy, diskcrypt, hooks
 
 
 # --------------------------------------------------------------------------- #
@@ -50,6 +50,7 @@ class SetupState:
     nightly_at: str | None
     autostart_on: bool
     capture_live: bool
+    disk_encryption: str = diskcrypt.UNKNOWN  # of the drive holding the data folder
 
 
 def _tool_settings_path(home: Path, tool: str) -> Path:
@@ -62,7 +63,8 @@ def _tool_settings_path(home: Path, tool: str) -> Path:
 def detect_state(*, home: Path | None = None, cfg: dict[str, Any] | None = None,
                  base_dir: Path | None = None, data: Path | None = None,
                  autostart_probe: Callable[[], bool] | None = None,
-                 capture_probe: Callable[[], bool] | None = None) -> SetupState:
+                 capture_probe: Callable[[], bool] | None = None,
+                 disk_probe: Callable[[str], int | None] | None = None) -> SetupState:
     """Compose the reused detectors into one snapshot. Every OS-touching input is
     injectable so the whole thing runs offline in a test with a fake home dir."""
     home = home or Path.home()
@@ -84,8 +86,8 @@ def detect_state(*, home: Path | None = None, cfg: dict[str, Any] | None = None,
     from throughlog import appconfig
     if autostart_probe is None:
         autostart_probe = lambda: deploy.task_status(deploy.CAPTURE_TASK)[0]
+    data_dir = data or cfgmod.data_dir(cfg)
     if capture_probe is None:
-        data_dir = data or cfgmod.data_dir(cfg)
         def capture_probe() -> bool:  # lazy: importing server pulls http.server
             from throughlog.server import capture_is_live
             return capture_is_live(data_dir)
@@ -99,6 +101,7 @@ def detect_state(*, home: Path | None = None, cfg: dict[str, Any] | None = None,
         nightly_at=appconfig.nightly_time(cfg),
         autostart_on=_safe(autostart_probe),
         capture_live=_safe(capture_probe),
+        disk_encryption=diskcrypt.protection(data_dir, probe=disk_probe),
     )
 
 

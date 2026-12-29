@@ -73,6 +73,9 @@ python -m throughlog.cli retention --purge --yes           # both flags required
 # Drop-in AI-agent hooks — safe, idempotent install into the host tool's own settings file
 python -m throughlog.cli hook enable|disable|status claude-code|cursor [--scope user|project]
 
+# Where the model key is kept (never shows it)
+python -m throughlog.cli key status|move|remove
+
 # Guided, approval-gated onboarding (hooks → projects → key → nightly → autostart → launch)
 python -m throughlog.cli setup                            # interactive; per-step opt-in
 python -m throughlog.cli setup --plan                     # read-only: detected state + recommended steps
@@ -172,6 +175,13 @@ The bounded window never went back, so a day missed while the machine was off st
 - **`safejson` refuses to save over a file it could not read** (`config.json`, `projects.json`, and the host tool's own settings in `hooks.py`). Missing is not the same as unreadable: never treat a parse failure as `{}` before a write.
 - **`.jsonl` files are recorded, `.log` files are not.** ThroughLog's own data folder is excluded, or it would record itself recording.
 - **Full commit messages reach the prompt and the archive** when `privacy.commit_body` is on.
+
+### The model key and the disk — `throughlog/keystore.py`, `throughlog/diskcrypt.py`
+
+- **A saved key goes to Windows Credential Manager** (`appconfig.save_key`, used by Settings and `tl setup`). It is read back before the old copy in `config.json` is erased. Where the store is missing or refuses, the key goes to `config.json` as before and the reason is shown.
+- **An old inline key is moved only when asked**: saving a key, or `tl key move`.
+- **`keystore.system_store()` returns None under a test runner**, so no test can reach the real store. Tests patch it with a fake. Never print a key, or an error that carries one.
+- **Disk encryption is `on`, `off` or `unknown`**, shown by `tl setup --plan` and Settings. It comes from an undocumented shell property, because the official query needs an administrator. Only its two plain values are believed. Tests replace `diskcrypt._shell_property`.
 
 ### The database — `throughlog/store.py`, `data/throughlog.db`
 
@@ -421,7 +431,7 @@ The shipped default model is a reasoning model, which is why `config.example.jso
 
 ## Config & data layout
 
-- **`config.json`** is gitignored (copy from `config.example.json`). LLM key resolves as inline `llm.api_key` first, else `$OPENROUTER_API_KEY`. Default model `nvidia/nemotron-3-super-120b-a12b:free`. The pipeline runs deterministically with no key (prints a notice, behaves like `--no-llm`).
+- **`config.json`** is gitignored (copy from `config.example.json`). LLM key resolves as inline `llm.api_key` first, then Windows Credential Manager, then `$OPENROUTER_API_KEY` (`keystore.find_key`). Default model `nvidia/nemotron-3-super-120b-a12b:free`. The pipeline runs deterministically with no key (prints a notice, behaves like `--no-llm`).
 - **`projects.json`** — the project registry. `signals.*` drive both categorization *and* the privacy allowlist, so the registry is security-relevant, not just a hint. Like `config.json` it is **gitignored and user-specific**; `projects.example.json` ships as the template and `load_projects()` falls back to it when `projects.json` is absent (fails closed: the example's paths don't exist, so nothing is observed until you configure or run `tl init`).
 - **`throughlog/demo.py`** — the built-in demo day. `tl demo` generates a small, deterministic, synthetic corpus (two projects + a Claude Code agent thread), synthesizes it keylessly, and serves the dashboard. Because the keyless run produces no LLM tiers, `seed_demo_journal()` also writes hand-authored *illustrative* `overview.md` + `entries/<YYYY-MM>.md` fixtures (clearly labeled synthetic) so the tour shows all three tiers and the entries↔overview detail contrast. This is the zero-config first run; nothing personal or large is committed. `synthesize --replay` falls back to it when no corpus exists on disk.
 - **`data/`** and **`journal/`** are gitignored runtime output (so nothing captured ever lands in the repo). `data/events/YYYYMMDD.jsonl` is the live thin-log; `data/diffs/<sha256>.patch` exists only in stores written by older versions (still purgeable); `data/demo/` holds the regenerated demo store + journal. Per-project output is a **three-tier journal**: `journal/project_<id>/{archive.md (append-only, deterministic, raw), entries/<period>.md (append-by-day, LLM, detail-preserving — the opt-in tier-2 detailed entries; one file per period — `<YYYY-MM>` monthly by default or `<YYYY-Www>` weekly per `synthesis.entry_period`; entries stay per-day either way), overview.md (LLM living doc, rewritten each run, high-level)}`, plus `journal/daily.md`, `journal/executive_summary.md`, and `journal/summaries/<period>.md` (the cross-project weekly/monthly retrospective tier — `2026-W26.md` / `2026-06.md`, idempotently overwritten). `journal/shapes/<YYYY-MM-DD>.json` holds the persisted `blocks.DayShape` per day — numbers and enums only, no title/path/anchor (a real 2,686-event day is ~5KB), written on every synthesis so the timeline and the home board still draw a day after retention has aged `data/events/` out.

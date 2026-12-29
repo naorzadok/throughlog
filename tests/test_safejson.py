@@ -158,6 +158,9 @@ class CommandLine(TempCase):
 class SettingsPage(TempCase):
     def setUp(self):
         super().setUp()
+        disk = mock.patch("throughlog.diskcrypt._shell_property", return_value=1)
+        disk.start()
+        self.addCleanup(disk.stop)
         httpd = server.make_server(
             "127.0.0.1", 0, journal_dir=self.dir / "journal", data_dir_path=self.dir / "data",
             registry={}, projects=[], controller=server.Controller(on_synthesize=lambda: None),
