@@ -106,7 +106,17 @@ def _prefer(candidate: dict, incumbent: dict) -> bool:
 
 
 def load_jsonl(path) -> list[dict]:
-    """Read a persisted thin-log file into a list of event dicts. Damaged lines are
-    skipped; use ``store.read_day`` where the count matters."""
-    from throughlog.store import read_day
-    return read_day(path)[0]
+    """One day's event dicts, from its day file and the database beside it (the rule is in
+    ``store.Captured``). Damaged records are skipped; use ``store.Captured`` where the
+    count matters."""
+    from throughlog.store import read_captured
+    return read_captured(path)[0]
+
+
+def save_count(payload: dict) -> int:
+    """How many file saves an event stands for. The store hands saves back as one event
+    per stretch of saving; an event from anywhere else is one save."""
+    try:
+        return max(1, int(payload.get("saves") or 1))
+    except (TypeError, ValueError):
+        return 1

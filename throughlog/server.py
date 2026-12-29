@@ -32,6 +32,7 @@ from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from throughlog import diskcrypt, keystore, store
+from throughlog.timeline import save_count
 from throughlog.config import BASE_DIR, data_dir, load_config, load_projects
 from throughlog.safejson import UnreadableFile
 from throughlog.schema import (
@@ -692,12 +693,9 @@ def timeline_events(data_dir_path: Path, date_key: str) -> list[Any]:
     live capture exists yet, so the dashboard demos out of the box."""
     from throughlog import synthesize
     events_dir = data_dir_path / "events"
-    candidates: list[Path] = []
     day_file = events_dir / f"{date_key}.jsonl"
-    if day_file.exists():
-        candidates = [day_file]
-    elif events_dir.exists():
-        candidates = sorted(events_dir.glob("*.jsonl"))
+    days = store.captured_days(events_dir)
+    candidates = [day_file] if day_file in days else days
     if not candidates:
         candidates = sorted((BASE_DIR / "data" / "events_replay").glob("*.jsonl"))
     events: list[Any] = []
@@ -715,7 +713,7 @@ def day_files(data_dir_path: Path) -> dict[str, Path]:
     one is not a shape.
     """
     ev = Path(data_dir_path) / "events"
-    files = sorted(ev.glob("*.jsonl")) if ev.exists() else []
+    files = store.captured_days(ev)
     if not files:
         files = sorted((BASE_DIR / "data" / "events_replay").glob("*.jsonl"))
     return {f.stem: f for f in files if f.stem.isdigit() and len(f.stem) == 8}
@@ -802,7 +800,7 @@ def untracked_work(data_dir_path: Path, cfg: dict[str, Any],
     from throughlog.timeline import load_jsonl
 
     try:
-        files = sorted((Path(data_dir_path) / "events").glob("*.jsonl"))[-max(1, days):]
+        files = store.captured_days(Path(data_dir_path) / "events")[-max(1, days):]
         raw: list[dict] = []
         for p in files:
             raw.extend(load_jsonl(p))
@@ -934,6 +932,10 @@ def _event_row(ev: Any) -> str:
     from throughlog.synthesize import summarize_event
     line = (summarize_event(ev) or "").split("\n", 1)[0]
     text = _LEADING_TIME.sub("", line) or ev.type
+    p = ev.payload or {}
+    if p.get("folder"):
+        n = save_count(p)
+        text = f"build output in {p.get('path', '')}: {n} save{'' if n == 1 else 's'}"
     tm = ev.ts_wall[11:16] if len(ev.ts_wall) >= 16 else ev.ts_wall
     cls = _TYPE_CLASS.get(ev.type, "other")
     return (f'<div class="ev {cls}"><span class="evt">{html.escape(tm)}</span>'

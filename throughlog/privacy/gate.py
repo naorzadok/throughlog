@@ -252,6 +252,10 @@ def _audit_main(argv: list[str] | None = None) -> int:
     prove nothing in the store would leak if sent to a model, and inventory what the
     store actually holds — key names and frequencies, never values.
 
+    The day's records in the database beside the file are checked too, and a day that is
+    only in the database is named by the path its file would have. Nothing captured is
+    printed, leaks included: a finding says where it is, not what it says.
+
         python -m throughlog.privacy.gate --audit data/events_replay/20260506.jsonl
 
     The inventory is the half that answers "what is collected?", which the leak check
@@ -262,10 +266,12 @@ def _audit_main(argv: list[str] | None = None) -> int:
     """
     import argparse
     import json
+    from throughlog import schema
     from throughlog.privacy import inventory as inv_mod
     from throughlog.privacy import redactors
 
     from pathlib import Path
+    from throughlog.store import Captured
 
     # A *residual* leak: scrubbing actually changes the text, i.e. a real secret
     # survived. This is idempotent-safe — re-scrubbing an already-redacted
@@ -280,53 +286,88 @@ def _audit_main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=_audit_main.__doc__)
     ap.add_argument("--audit", required=True, metavar="FILE",
                     help="persisted v2 JSONL events file to audit")
-    ap.add_argument("--show", type=int, default=5, help="sample N leaks if any")
+    ap.add_argument("--show", type=int, default=5, help="say where the first N leaks are")
     ap.add_argument("--no-inventory", action="store_true",
                     help="skip the what-is-collected inventory")
     args = ap.parse_args(argv)
 
-    total = leaks = shown = damaged = 0
+    day = Path(args.audit)
+    with Captured(day.parent) as captured:
+        in_database = captured.texts(day)
+        try:
+            events, _ = captured.read(day)
+        except OSError:
+            print(f"Nothing could be read for {day.name}.")
+            if captured.problem:
+                print(captured.problem)
+            return 2
+        problem = captured.problem
+    lines = list(iter_lines(day.read_bytes())) if day.exists() else []
+
+    leaks = shown = damaged = 0
     leak_types: dict[str, int] = {}
     red_hist: dict[str, int] = {}
-    inv = inv_mod.Inventory()
-    for raw, ev in iter_lines(Path(args.audit).read_bytes()):
+    raw_keys: dict[str, int] = {}
+
+    def _check(where: str, text: str, ev: dict | None) -> None:
+        nonlocal leaks, shown
+        payload = (ev or {}).get("payload")
+        fields: list[str] = []
+        if ev is None or not isinstance(payload, dict):
+            found = _residual(text)
+        else:
+            # diff_ref is a content-address (sha256), not content — exclude it.
+            payload = {k: v for k, v in payload.items() if k != "diff_ref"}
+            found = _residual(json.dumps(payload, ensure_ascii=False))
+            if found:
+                # A field name is only repeated when it is one of ours: a sender chooses
+                # the keys of a report, and its id.
+                fields = sorted({k if k in inv_mod.KEY_MEANING else "another field"
+                                 for k, v in payload.items()
+                                 if _residual(json.dumps({k: v}, ensure_ascii=False))})
+        if not found:
+            return
+        leaks += 1
+        for t in found:
+            leak_types[t] = leak_types.get(t, 0) + 1
+        if shown < args.show:
+            print(f"LEAK {where}: {found}" + (f" in {', '.join(fields)}" if fields else ""))
+            shown += 1
+
+    def _kind(ev: dict) -> str:
+        return ev["type"] if ev.get("type") in schema.EVENT_TYPES else "event"
+
+    for n, (raw, ev) in enumerate(lines, 1):
         if ev is None:
             # Unreadable as an event, still readable as text by whoever opens the
             # file, so it is scanned like everything else.
             damaged += 1
-            text = raw.decode("utf-8", errors="replace")
-            found = _residual(text)
-            if found:
-                leaks += 1
-                for t in found:
-                    leak_types[t] = leak_types.get(t, 0) + 1
-                if shown < args.show:
-                    print(f"LEAK damaged line: {found} :: {text[:160]}")
-                    shown += 1
+            _check(f"damaged line {n}", raw.decode("utf-8", errors="replace"), None)
             continue
-        total += 1
-        inv_mod.observe([ev], inv)
+        _check(f"line {n} ({_kind(ev)})", "", ev)
         for r in (ev.get("privacy") or {}).get("redactions", []):
             red_hist[r] = red_hist.get(r, 0) + 1
-        # diff_ref is a content-address (sha256), not content — exclude it.
-        payload = {k: v for k, v in (ev.get("payload") or {}).items() if k != "diff_ref"}
-        blob = json.dumps(payload, ensure_ascii=False)
-        found = _residual(blob)
-        if found:
-            leaks += 1
-            for t in found:
-                leak_types[t] = leak_types.get(t, 0) + 1
-            if shown < args.show:
-                print(f"LEAK {ev.get('event_id')}: {found} :: {blob[:160]}")
-                shown += 1
+        for key in set(inv_mod.SHOULD_NEVER_PERSIST) & set(ev.get("payload") or {}):
+            raw_keys[key] = raw_keys.get(key, 0) + 1
+    for n, (text, ev) in enumerate(in_database, 1):
+        _check(f"database record {n}" + (f" ({_kind(ev)})" if ev else ""), text, ev)
 
+    inv = inv_mod.observe(events)
+    for key, n in raw_keys.items():       # a stretch of saves shows only its last save's
+        inv.unexpected[key] = max(n, inv.unexpected.get(key, 0))
+    total = inv.events
     print(f"audited events     : {total}")
     if damaged:
         print(f"damaged lines      : {damaged} (scanned as plain text)")
+    if in_database:
+        print(f"database records   : {len(in_database)} (the same day, checked as well)")
     print(f"redaction histogram: {red_hist}")
     print(f"egress leaks found : {leaks}  {leak_types}")
     if not args.no_inventory:
         print(inv_mod.render_text(inv))
+    if problem:
+        print(f"RESULT: INCOMPLETE - {problem}")
+        return 1 if leaks else 2
     print("RESULT: " + ("CLEAN - nothing in the store would leave the machine"
                          if leaks == 0 else "LEAKS PRESENT - gate bug"))
     return 0 if leaks == 0 else 1

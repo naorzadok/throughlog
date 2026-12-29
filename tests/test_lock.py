@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from throughlog.lock import AlreadyRecording, CaptureLock
+from throughlog.store import read_day
 from throughlog.timeline import load_jsonl, reconcile
 
 ROUTES = ("capture", "tray", "up")
@@ -177,9 +178,9 @@ class OneRecorder(unittest.TestCase):
             c.start("capture", "b", mode="finish")
             c.wait_for(lambda: c.started("b"), "b")
             files = list((c.base / "data" / "events").glob("*.jsonl"))
-            events = [e for f in files for e in load_jsonl(f)]
-            runs = [e for e in events if e["type"] == "SHELL_COMMAND"]
-            self.assertGreater(len(runs), 1)
+            written = [e for f in files for e in read_day(f)[0]]
+            self.assertGreater(len([e for e in written if e["type"] == "SHELL_COMMAND"]), 1)
+            runs = [e for f in files for e in load_jsonl(f) if e["type"] == "SHELL_COMMAND"]
             self.assertEqual([e["payload"]["duration_sec"] for e in reconcile(runs)],
                              [300.0])
 

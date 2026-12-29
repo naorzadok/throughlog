@@ -39,18 +39,26 @@ from throughlog.config import (
 # Event sourcing
 # --------------------------------------------------------------------------- #
 def gather_events(paths: list[Path]) -> list[NormalizedEvent]:
-    """Load one or more thin-log JSONL files and reconcile to a single ordered,
-    de-duplicated timeline of NormalizedEvents."""
-    from throughlog.store import read_day
+    """Load one or more captured days and reconcile to a single ordered, de-duplicated
+    timeline of NormalizedEvents. A day nothing holds is skipped."""
     from throughlog.timeline import reconcile
     raw: list[dict] = []
+    problems: list[str] = []
     for p in paths:
-        if p.exists():
-            events, damaged = read_day(p)
+        with store.Captured(p.parent) as captured:
+            try:
+                events, damaged = captured.read(p)
+            except FileNotFoundError:
+                continue
+            finally:
+                if captured.problem and captured.problem not in problems:
+                    problems.append(captured.problem)
             raw.extend(events)
             if damaged:
                 print(f"[tl] {p.name}: skipped {damaged} damaged line(s); "
                       f"the other {len(events)} event(s) were read.")
+    for problem in problems:
+        print(f"[tl] {problem}")
     return [NormalizedEvent.from_dict(d) for d in reconcile(raw)]
 
 
@@ -80,7 +88,7 @@ def _resolve_sources(args: argparse.Namespace, cfg: dict[str, Any]) -> list[Path
         days = args.days
     else:
         days = synthrun.window_days(cfg)
-    return synthrun.select_window(sorted(events_dir.glob("*.jsonl")), days)
+    return synthrun.select_window(store.captured_days(events_dir), days)
 
 
 # --------------------------------------------------------------------------- #
@@ -253,7 +261,7 @@ def _catch_up(cfg: dict[str, Any], ddir: Path, projects: list[dict[str, Any]],
     if not limit:
         return
     ran = {p.stem for p in done}
-    files = {p.stem: p for p in sorted((data_dir(cfg) / "events").glob("*.jsonl"))
+    files = {p.stem: p for p in store.captured_days(data_dir(cfg) / "events")
              if p.stem not in ran and len(p.stem) == 8 and p.stem.isdigit()}
     if not files:
         return
@@ -520,7 +528,7 @@ def _load_raw_events(events_dir: Path) -> list[dict]:
     does — de-duplication would not change any answer here."""
     from throughlog.timeline import load_jsonl
     raw: list[dict] = []
-    for p in sorted(events_dir.glob("*.jsonl")):
+    for p in store.captured_days(events_dir):
         raw.extend(load_jsonl(p))
     return raw
 

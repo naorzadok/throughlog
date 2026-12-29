@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from throughlog import safejson
+from throughlog.store import Captured
 
 STATUS_FILE = "day_status.json"
 
@@ -124,13 +125,13 @@ def current_status(record: dict[str, Any] | None, size: int | None = None) -> st
 
 
 def day_sizes(paths: list[Any]) -> dict[str, int]:
-    """``{YYYYMMDD: bytes}`` for the files named after a day. Taken *before* reading:
+    """``{YYYYMMDD: size}`` for the paths named after a day. Taken *before* reading:
     an event that lands in between then makes the day outdated, not silently missed."""
     out: dict[str, int] = {}
     for p in map(Path, paths):
         if len(p.stem) == 8 and p.stem.isdigit():
-            try:
-                out[p.stem] = p.stat().st_size
-            except OSError:
-                continue
+            with Captured(p.parent) as captured:
+                size = captured.size(p)
+            if size is not None:
+                out[p.stem] = size
     return out

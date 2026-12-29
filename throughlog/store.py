@@ -918,6 +918,24 @@ class Database:
             "SELECT day FROM events UNION SELECT day FROM file_days"
             " UNION SELECT day FROM folder_counts ORDER BY 1")]
 
+    def texts(self, day: str) -> Iterator[tuple[str, dict[str, Any] | None]]:
+        """Everything readable that is stored for a day, record by record, for the audit:
+        ``(text, event or None when it is not a readable event)``."""
+        for (body,) in self._rows("SELECT body FROM events WHERE day = ? ORDER BY id", (day,)):
+            yield _text(body), _load_event(body)
+        for path, spans, last in self._rows(
+                "SELECT path, spans, last_event FROM file_days WHERE day = ?", (day,)):
+            yield json.dumps({"path": _text(path)}, ensure_ascii=False), None
+            yield _text(spans), None
+            yield _text(last), _load_event(last)
+        for (folder,) in self._rows("SELECT folder FROM folder_counts WHERE day = ?", (day,)):
+            yield json.dumps({"path": _text(folder)}, ensure_ascii=False), None
+
+    def commit_ids(self) -> set[str]:
+        """The ids of every commit recorded here."""
+        return {r[0] for r in self._rows(
+            "SELECT event_id FROM events WHERE event_id GLOB 'gitc-*'")}
+
     def day_counts(self) -> dict[str, dict[str, int]]:
         """``{day: {event type: how many}}``, each file save counted as one."""
         out: dict[str, dict[str, int]] = {}
@@ -1208,6 +1226,10 @@ class Captured:
         found |= {self.events_dir / f"{day}.jsonl" for day in self._ask(Database.days) or []}
         return sorted(found)
 
+    def texts(self, path: Path | str) -> list[tuple[str, dict[str, Any] | None]]:
+        """``Database.texts`` for the day a path names."""
+        return self._ask(lambda db: list(db.texts(Path(path).stem))) or []
+
     def read(self, path: Path | str) -> tuple[list[dict[str, Any]], int]:
         """``(events, damaged count)`` for one day. ``OSError`` when nothing holds it."""
         day = Path(path).stem
@@ -1227,12 +1249,19 @@ class Captured:
         events, more = _combine(day, lines, rows, known)
         return events, damaged + more
 
-    def size(self, path: Path | str) -> int:
-        """How big a day is; a different number means the day changed. 0 when unknown."""
+    def size(self, path: Path | str) -> int | None:
+        """How big a day is; a different number means the day changed. None when nothing
+        holds it."""
         try:
             return Path(path).stat().st_size
         except OSError:
-            return self._ask(lambda db: db.day_size(Path(path).stem)) or 0
+            return self._ask(lambda db: db.day_size(Path(path).stem)) or None
+
+
+def captured_days(events_dir: Path | str) -> list[Path]:
+    """``Captured.paths`` on its own."""
+    with Captured(events_dir) as captured:
+        return captured.paths()
 
 
 def read_captured(path: Path | str) -> tuple[list[dict[str, Any]], int]:

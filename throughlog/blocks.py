@@ -60,6 +60,7 @@ from throughlog.schema import (
     AGENT_REPORT, CLIPBOARD, DEEP_WORK, FILE_CHANGE, FOCUS_SESSION, GIT_COMMIT,
     IDLE_END, IDLE_START, LONG_RUN, NARRATION, SHELL_COMMAND,
 )
+from throughlog.timeline import save_count
 
 # Fifteen minutes. Short enough that lunch is a break, long enough that reading a
 # page, thinking, or a build finishing is not.
@@ -243,6 +244,10 @@ def _span(ev: Any) -> tuple[datetime, datetime] | None:
                 return start, ended
         return start, start + timedelta(
             seconds=max(0.0, _as_float(p.get("duration_sec"))))
+    if etype == FILE_CHANGE:              # a stretch of saves carries when it ended
+        until = _parse(p.get("until"))
+        if until is not None:
+            return start, max(start, until - off)
     return start, start
 
 
@@ -302,16 +307,18 @@ class _Open:
         self.members.append(ev)
         etype = getattr(ev, "type", "")
         p = _payload(ev)
+        count = 1
         if etype in _TIMED_TYPES:
             self.active += max(0.0, _as_float(p.get("duration_sec")))
         elif etype == FILE_CHANGE:
-            self.files += 1
+            count = save_count(p)
+            self.files += count
         elif etype == GIT_COMMIT:
             self.commits += 1
         elif etype == SHELL_COMMAND:
             # A coalesced loop is one event and forty runs (`sources/shell.py`).
             self.commands += max(1, _as_int(p.get("repeats")))
-        self.events += 1
+        self.events += count
 
     def freeze(self) -> Block:
         return Block(start=self.start.isoformat(), end=self.end.isoformat(),

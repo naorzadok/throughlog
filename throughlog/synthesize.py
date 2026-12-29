@@ -35,6 +35,7 @@ from throughlog.schema import (
     NARRATION, CLIPBOARD, IDLE_START, IDLE_END, AGENT_REPORT, SHELL_COMMAND,
 )
 from throughlog.llm.client import LLMError
+from throughlog.timeline import save_count
 from throughlog.llm.prompts import (
     DAILY_SEP, build_overview_prompt, build_chunk_summary_prompt,
     build_exec_summary_prompt, build_entry_prompt, build_batched_entry_prompt,
@@ -380,7 +381,9 @@ def summarize_event(ev: NormalizedEvent) -> str:
         # exactly like work — `sim/scenarios/<hex>.json x34` in a single day.
         if generated.is_noise_event(p):
             return ""
-        return f"[{tm}] file {p.get('action', 'changed')}: {p.get('path', '')}{diff_mark}"
+        n = save_count(p)
+        many = f" x{n}" if n > 1 else ""
+        return f"[{tm}] file {p.get('action', 'changed')}: {p.get('path', '')}{many}{diff_mark}"
 
     if t == GIT_COMMIT:
         actor = p.get("actor")
@@ -522,14 +525,18 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
     files: list[str] = []
     gen_folders: dict[str, int] = {}
     seen_gen: set[str] = set()
+    # The store keeps build output as a count of saves per folder, not as files.
+    by_saves = any((e.payload or {}).get("folder") for e in events if e.type == FILE_CHANGE)
     for e in events:
         if e.type == FILE_CHANGE:
             p = e.payload or {}
+            if p.get("folder"):           # the path is the folder, so stand in for a file in it
+                p = {**p, "path": f"{p.get('path', '')}/."}
             name = _rel_display(p.get("path", ""), rel_to or ())
             if not name:
                 continue
             if generated.is_generated_event(p):
-                if name not in seen_gen:
+                if by_saves or name not in seen_gen:
                     seen_gen.add(name)
                     # Keyed off the *display* path, so with no ``rel_to`` there is
                     # no folder to report and the rollup says only how many. That
@@ -545,7 +552,8 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
                     # appended: the folder named is a real folder.
                     parts = name.replace("\\", "/").split("/")[:-1]
                     folder = "/".join(parts[:_GEN_ROLLUP_DEPTH])
-                    gen_folders[folder] = gen_folders.get(folder, 0) + 1
+                    gen_folders[folder] = gen_folders.get(folder, 0) + (
+                        save_count(p) if by_saves else 1)
             elif name not in files:
                 files.append(name)
     for e in commits + agents:
@@ -579,11 +587,13 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
     if gen_folders:
         total = sum(gen_folders.values())
         lines.append(f"### Generated files: {total}")
-        lines.append("Written by a build or tool, not counted as work.")
+        unit = "save" if by_saves else "file"
+        lines.append("Written by a build or tool, not counted as work."
+                     + (" Counted by save, not by file." if by_saves else ""))
         known = sorted(({k: v for k, v in gen_folders.items() if k}).items(),
                        key=lambda kv: (-kv[1], kv[0]))
         for folder, n in known[:20]:
-            lines.append(f"- {folder} — {n} file{'s' if n != 1 else ''}")
+            lines.append(f"- {folder} — {n} {unit}{'s' if n != 1 else ''}")
         if len(known) > 20:
             # Said out loud rather than quietly truncated: the heading total
             # already counts these files, so a list that just stops would be a
@@ -927,6 +937,26 @@ def _entry_for_day(project: dict[str, Any], day_events: list[NormalizedEvent],
 _FILE_RUN_GAP_SEC = 900.0
 
 
+def _last_save(ev: NormalizedEvent) -> str:
+    """When the last save an event stands for happened."""
+    return str((ev.payload or {}).get("until") or ev.ts_wall)
+
+
+def _instant(ts: str) -> float:
+    try:
+        return datetime.fromisoformat(ts).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _actions(payload: dict[str, Any]) -> dict[str, int]:
+    """``{"modified": 12, "deleted": 1}`` for a stretch of saves, or for the one save."""
+    actions = payload.get("actions")
+    if isinstance(actions, dict) and actions:
+        return {str(a): _as_int(n) for a, n in actions.items()}
+    return {str(payload.get("action", "") or "changed"): save_count(payload)}
+
+
 def _file_run_lines(run: list[NormalizedEvent], roots: Sequence[str]) -> str:
     """One contiguous run of file changes, as a time-stamped header plus one line per folder.
 
@@ -955,12 +985,12 @@ def _file_run_lines(run: list[NormalizedEvent], roots: Sequence[str]) -> str:
         norm = name.replace("\\", "/")
         folder, _, base = norm.rpartition("/")
         acts = folders.setdefault(folder or ".", {}).setdefault(base or norm, {})
-        act = str(p.get("action", "") or "changed")
-        acts[act] = acts.get(act, 0) + 1
+        for act, n in _actions(p).items():
+            acts[act] = acts.get(act, 0) + n
     if not folders:
         return ""
 
-    first, last = _hhmm(run[0].ts_wall), _hhmm(run[-1].ts_wall)
+    first, last = _hhmm(run[0].ts_wall), _hhmm(max(map(_last_save, run), key=_instant))
     span = first if first == last else f"{first}-{last}"
     total = sum(sum(a.values()) for f in folders.values() for a in f.values())
     head = f"[{span}] {total} file change{'s' if total != 1 else ''}:"
@@ -1016,7 +1046,7 @@ def _day_segments(events: list[NormalizedEvent],
             if generated.is_noise_event(e.payload or {}):
                 carry.append(e)                 # never opens or extends a run
                 continue
-            if run and _gap_sec(run[-1].ts_wall, e.ts_wall) > _FILE_RUN_GAP_SEC:
+            if run and _gap_after(run, e) > _FILE_RUN_GAP_SEC:
                 flush()
             run.append(e)
             continue
@@ -1033,16 +1063,21 @@ def _day_segments(events: list[NormalizedEvent],
     return segs
 
 
+def _gap_after(run: list[NormalizedEvent], ev: NormalizedEvent) -> float:
+    """Quiet time between the run's last save and ``ev``; none while a stretch still runs."""
+    return max(0.0, _gap_sec(max(map(_last_save, run), key=_instant), ev.ts_wall))
+
+
 def _gap_sec(a: str, b: str) -> float:
-    """Seconds between two wall timestamps; unparseable means "no gap".
+    """Seconds from one wall timestamp to the next; unparseable means "no gap".
 
     Refusing to guess is the same call ``blocks.py`` and ``forget.py`` make about a
     timestamp they cannot read — but here the safe answer is 0, because splitting a run
     on an unknown gap would scatter a day into fragments on the strength of nothing.
     """
     try:
-        return abs((datetime.fromisoformat(str(b)) - datetime.fromisoformat(str(a)))
-                   .total_seconds())
+        return (datetime.fromisoformat(str(b))
+                - datetime.fromisoformat(str(a))).total_seconds()
     except (TypeError, ValueError):
         return 0.0
 

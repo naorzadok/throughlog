@@ -39,6 +39,7 @@ from typing import Any, Callable, Iterable
 
 from throughlog.schema import DEEP_WORK, FOCUS_SESSION
 from throughlog.sources.fs_git import make_git_commit, ActorConfig
+from throughlog.store import StoreError, database_beside, open_reader
 # The git-log primitives live in `throughlog.gitlog` because the LIVE commit
 # watcher uses exactly the same ones — one parser, and one `gitc-<sha>` id shared
 # by both routes, which is what makes "adopted, then also watched" collapse to a
@@ -102,8 +103,13 @@ def existing_commit_ids(events_dir: str | Path) -> set[str]:
     JSON: this runs over every day file and only needs one field."""
     found: set[str] = set()
     d = Path(events_dir)
-    if not d.is_dir():
-        return found
+    path = database_beside(d)
+    if path is not None and path.exists():
+        try:
+            with open_reader(path) as db:
+                found |= db.commit_ids()
+        except StoreError:
+            pass                          # the day files and the stable ids still de-duplicate
     for p in sorted(d.glob("*.jsonl")):
         try:
             text = p.read_text(encoding="utf-8", errors="replace")
