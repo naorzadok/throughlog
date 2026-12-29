@@ -216,6 +216,17 @@ class FileSaves(Case):
         self.assertEqual(self.reader().file_days(DAY)[0]["saves"], 3)
 
 
+    def test_a_burst_larger_than_the_waiting_room_loses_nothing(self) -> None:
+        db = self.db(group_sec=60)              # the timer never gets a turn
+        with mock.patch.object(store, "MAX_PENDING", 50), \
+                mock.patch.object(store, "GROUP_MAX", 20, create=True):
+            for n in range(500):
+                db.add_event(save(n, n / 100))
+        db.close()
+        self.assertEqual(db.health()["lost"], 0)
+        self.assertEqual(sum(f["saves"] for d in db.days() for f in db.file_days(d)), 500)
+
+
 class BadEvent(Case):
     def test_one_event_that_cannot_be_written_does_not_hold_up_the_rest(self) -> None:
         db = self.db()

@@ -136,6 +136,7 @@ _APPLICATION_ID = 0x54684C67        # "ThLg": tells our file from any other SQLi
 
 SPAN_GAP_SEC = 900.0                # same quiet time as blocks.GAP_SEC (a test compares them)
 GROUP_SEC = 2.0                     # how long file saves may wait to be written together
+GROUP_MAX = 2_000                   # or this many events, so a burst never fills the queue
 BUSY_SEC = 5.0                      # how long to wait for another program's write
 RETRY_SEC = 5.0                     # how long to leave a failing database alone
 MAX_PENDING = 10_000                # events held in memory while it cannot be written
@@ -447,8 +448,9 @@ class Database:
                 self._lost += 1
             else:
                 self._pending.append(ev)
+            waiting = len(self._pending)
         self._start_timer()
-        if ev.get("type") != "FILE_CHANGE":
+        if ev.get("type") != "FILE_CHANGE" or waiting >= GROUP_MAX:
             self._flush_unless_resting()
 
     def write_events(self, events: Iterable[dict[str, Any]]) -> None:
