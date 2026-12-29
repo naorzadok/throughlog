@@ -272,14 +272,14 @@ def watch_commands_live(emitter, roots, *, stop=None, poll_sec: float = DEFAULT_
     """
     import threading
 
-    import psutil
-
     from throughlog.schema import now_iso
 
     stop = stop or threading.Event()
     norm = [os.path.abspath(r) for r in (roots or [])]
     if not norm:
         return
+    import psutil
+
     tracker = CommandTracker(**cfg)
     known: dict[int, tuple[float, ShellProc | None]] = {}   # pid -> (create_time, proc|None)
     try:
