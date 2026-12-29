@@ -1,0 +1,99 @@
+# Privacy, trust and deletion
+
+Covers what may reach the disk or a model, what is kept of a change, how agent reports are trusted, and how captured data is removed.
+Read before changing `throughlog/privacy/` (all of it), `forget.py`, `retention.py`, `sources/agent_ingest.py`, or any payload key.
+
+Related: [storage-and-config.md](storage-and-config.md) for deletion inside the database, [llm.md](llm.md) for `llm.mode` and key storage.
+
+## The gate (`throughlog/privacy/gate.py`)
+
+`throughlog/bus.py::EventBus.emit` is the **only** path to disk, and it runs the gate on every event before saving. The gate is deterministic, never a model's job. It:
+
+- enforces the **allowlist**: only directories of a tracked project are observable. `config.py::allowlist_roots` derives it from `projects.json` signal paths plus `privacy.allowlist_extra`. `_PATH_GATED` covers `FILE_CHANGE`, `GIT_COMMIT` and `SHELL_COMMAND`;
+- refuses clipboard events (`clipboard_removed`), strips raw content fields, recursively redacts secrets, and normalizes home paths to `~`;
+- stamps a `Privacy` audit trail.
+
+A second, independent **egress** gate (`privacy/egress.py`) scrubs every prompt again inside `llm/client.py::chat` before any network send, so a gate bug still cannot leak.
+
+**The clipboard is not captured.** The `CLIPBOARD` event type stays in the schema only so days recorded by older versions still load and can be forgotten.
+
+## Sensitive-app denylist, on by default (`throughlog/privacy/app_policy.py`)
+
+Window titles are the widest capture surface: a focus session is not path-gated, so it is saved whatever app produced it. That is deliberate (it is why `tl adopt` can reclaim untracked work), but a banking tab would land in `data/events/` scrubbed only for secrets. Gate **step 1b** *anonymizes, never drops*: a denied `FOCUS_SESSION`/`DEEP_WORK` keeps `duration_sec`/`ended`/`mode` plus a `private` marker and loses everything else. The day still adds up to all its hours, and a private stretch reads as "deliberately not recorded" instead of a gap.
+
+- **Two axes, both required.** A bank is a *title* match under an ordinary `chrome.exe`; a password manager is a *process* match whose title says nothing. Process matching is exact on the stem (`.exe`/`.app` stripped), so `whatsapp-bridge.exe` is not caught by `whatsapp`; titles are substring.
+- **Keep-list, not drop-list.** `anonymize_focus` lists what *survives* (`ANON_KEEP_KEYS`). A drop-list would fail open the day an adapter adds a new identifying key.
+- **A denied *satellite* costs only itself** (`app_denied_satellite`). Anonymizing a whole session because a chat window was glimpsed behind it would destroy an hour of real detail.
+- **The default is ON, unlike `DiffPolicy`.** The dataclass default is `enabled=False`, so `DEFAULT_APP_POLICY` does nothing and library callers and tests stay byte-identical, but `config.py::app_policy_from` defaults `privacy.deny_sensitive_apps` to **true**. A diff toggle that defaults off is a guarantee; a denylist that defaults off is a hole.
+- **Precision over recall, and it fails open.** The shipped list rejects generic words ("chase", "signal", "credit card") that collide with engineering prose, and omits Slack/Discord/Teams/email as usually work. `privacy.app_denylist` is additive on both axes; a `-entry` removes a shipped term (a payments developer may work in such an app all day). User docs must keep saying **a denylist cannot be complete** and name `tl forget` as the mitigation.
+
+## What is kept of a change (`diff_policy.py`, `diff_digest.py`)
+
+| Level | Config | Default | What lands |
+|---|---|---|---|
+| nothing | none | none | path and action only; `diff`/`body` stripped |
+| **structure** | `privacy.diff_digest` | **on** (`config.example.json`) | commits and first-party agent reports: `diff_digest` key with per-file `+N/-M`, symbol **names**, coarse kind. Never a code line |
+
+- **A file save is recorded by path and time only.** Capture never reads the working tree's diff and starts no process per save; the digest comes from commits.
+- **Diff text is never stored**, and there is no setting for it. `privacy.capture_diffs` from an older config is ignored and named once (`config.removed_settings_notice`). Sidecars an older version wrote under `data/diffs/` still age out and are swept by `tl forget`.
+- **`diff_digest` can default on for one reason: it is derived after the scrub**, in the same per-file loop in `gate.py::_capture_diff`, so it can only describe text that survived the secrets denylist, PEM suppression, redactors and size cap. `privacy/diff_digest.py` emits only numbers, fixed kind tags, and identifiers from a name-only regex group; no code path copies a diff line, and a name that *changes* under `redactors.scrub` is dropped rather than emitted as a placeholder.
+- `summarize_event` and the archive's "Files changed" both render it (`+34/-8: _post, _targets; code`), with `(+diff)` as the fallback for older events. The **archive** matters most: it is the fallback for every model failure and the permanent record once raw data ages out.
+- `commit_body` and `diffstat` are separate switches. With `commit_body` on, full commit messages reach the prompt and the archive. A frozen `DiffPolicy` (`config.py::diff_policy_from`) goes through the one chokepoint (`bus` → `gate`); every field defaults `False` in the dataclass.
+
+Invariants on this path:
+
+- **First-party only.** `FILE_CHANGE`/`GIT_COMMIT` (`gate.py::_DIFF_AWARE_TYPES`) are first-party by construction: a local adapter produced them. For agent reports see below.
+- **Three-layer ignore** (`diff_policy.py`): git's own `.gitignore` (free, since diffs come from commits); a hardcoded secrets-file denylist (`is_secret_file`, by basename, enforced even for *tracked* files); and user globs (`path_ignored`) from per-project `signals.ignore_globs` and `privacy.ignore_globs`. A multi-file diff is split per file (`split_diff_by_file`) and each part gated on its own, so a committed `.env` cannot ride along.
+- **Transients are process-local.** `_`-prefixed payload keys are dropped by `schema.py::to_dict`/`to_json` **and** by `from_dict`, so a transient never serializes and an ingested report cannot inject one. That symmetry is what makes the namespace usable as a trust channel.
+- **Never crash, never drop.** `scrub_diff` is fully guarded and degrades to "no diff" (binary, PEM block, oversized, non-string). `digest_diff`/`digest_file`/`render_digest` degrade to an empty digest, including on a malformed payload from an older store. The event itself is always saved.
+
+## Agent reports: trust is split by transport (`sources/agent_ingest.py`, `gate.py`)
+
+`AGENT_REPORT` is the spoof surface, so the gate strips it. But a hook writing to a folder on this machine is not an anonymous stranger, and overseeing agents is one of the journal's three purposes. Transport is the only trust boundary here that can actually be observed.
+
+- **The local drop folder is first-party** and gets the same body and digest retention as a local commit (`ingest_drop_folder(..., first_party=True)`, the default). It stays a parameter because the folder is configurable and a network share is a different transport behind a filesystem path. **Anything else is untrusted** and fully stripped: `ingest_report` defaults to `False`, so a caller that never thought about transport gets the safe answer. There is no network ingest.
+- **The flag rides a transient, and that is the whole safety argument.** `gate.FIRST_PARTY_KEY` (`_first_party`) is set by ingest *after* `from_dict`, which drops every `_` key, so a sender cannot ship one; the gate pops it at step 0, so it is never saved. Never re-implement this with an ordinary payload field, a `source.adapter` string or a client IP: all three are controlled by the sender.
+- **Both halves are required.** A report demoted to `low_trust` (unknown identity, far-future timestamp, wrong source kind) is *not* upgraded even from the drop folder. Being wrong here costs retained content; being cautious costs a digest.
+- **The gate's own claims are never the sender's** (`_GATE_DERIVED_KEYS`, step 2b). `diff_digest`/`diff_ref`/`diff_lines`/`diff_truncated` are discarded from every agent report *before* step 3a, first-party or not. A first-party report gets a genuine digest derived from a diff this gate scrubbed; an untrusted one gets none. It is unconditional and up front because a digest sent with no `diff` would otherwise pass untouched (this was a real gap).
+- **`first_party` is permission, not a bypass.** It only widens `_DIFF_AWARE_TYPES`; everything still runs under `policy.diff_aware`, so with `DEFAULT_POLICY` a local report is stripped like a remote one. Audit codes `agent_local_transport` and `agent_claim_discarded` show both decisions in `--audit`; the first is deliberately *not* named after the transient, or grepping the store for the marker would match every upgraded report. `tests/test_agent_trust.py` and `sim/scenarios/p6_*`/`p7_*` are the same report, trusted and untrusted.
+
+## `tl forget` (`throughlog/forget.py`)
+
+The gate only looks forward; `forget` is the only way to change your mind afterwards. Selection is pure (`matches`/`select_events` over saved dicts). A thin driver plans (`plan_forget`, reads only), previews (`format_plan`), then rewrites (`apply_forget`, temp file + `replace`).
+
+- **Empty criteria select nothing, at three layers.** `matches` returns False, and `plan_forget`/`apply_forget` return early; `cmd_forget` also exits 2. A bare `tl forget` must never mean "delete everything", and there is no undo.
+- **Never widen the match by accident.** An event whose timestamp will not parse is *not* matched by a time window; an unparseable JSON line is kept. `--title` deliberately searches **every** string in the payload, because someone erasing a client name wants it gone from titles, paths, commit messages and narration: over-matching costs detail, under-matching leaves it on disk. `--app` walks process-like keys at any depth, so a denied *satellite* is reachable.
+- **`--date` is a file filter, not an event predicate** (`Criteria.has_event_predicate`). Date only means the whole day; a date plus anything else means the matching events within it.
+- **Criteria are re-evaluated at apply time, not replayed as ids.** Ids are not unique in the log (de-dup happens at `reconcile()`), so the plan's ids could name the wrong copy.
+- **It removes from every copy**: the day file, the database, processed agent reports and old sidecars. A match in one copy of an event removes the other. Forgetting a period removes every save span that touches it, and `saves`/`last_event` follow. `tests/test_forget_store.py::NothingLeftBehind` searches the raw bytes of every file for a planted phrase; keep it passing.
+- **`_referenced_diffs` returns `None`, not `set()`, when a day file is unreadable.** An empty set reads as "nothing is referenced" and would delete every sidecar. The caller skips the sweep and records it.
+- **`journal/` is not rewritten**, and `format_outcome` says so with the exact `synthesize --date` follow-up. Silently leaving the text in `archive.md` would be a false assurance.
+
+## Retention: `data/` ages out, `journal/` never does (`throughlog/retention.py`)
+
+Captured events and old sidecars are the most sensitive data held and the least valuable to keep, because everything durable is already in `journal/`. Config block `retention`: `enabled`, `raw_days` (90), `sidecar_days` (90).
+
+- **Report first, always.** `plan_retention` reads; `apply_retention` deletes *the plan it is handed* and never re-derives it, because the user confirmed that printed list. `tl retention` reports by default, `--purge` alone refuses, `--status` wins if both are passed. A day whose size changed after the plan was made is left alone.
+- **Automatic deletion needs one recorded consent**: `retention.auto_delete_agreed` holds the time it was given (`--allow-auto`, or the box in Settings). Only a real time counts; `true` or junk is not consent. With it, a bare `tl synthesize` deletes; a narrower run never does; without it the run only reports.
+- **Never purge a day the journal has not absorbed.** Every project with work that day must have its `## YYYY-MM-DD` section in its *own* `archive.md`; which project an event belongs to is recomputed from `projects.json`. Work in no project is counted per type in `journal/unassigned.md` (no captured text) before the day is deleted. A day is **held back with its reason** when a section is missing, no run covered it, it changed since the journal was written, a record is damaged, or a file, the database or the project list could not be read.
+- **The archive is the right oracle and `.synth_state.json` is not.** The archive is written on every run before any model call and is what retention protects. The state file only records which days were *entried*, is discarded by `--redo`, and says nothing about what the journal on disk holds.
+- **Every ambiguity resolves toward keeping data.** `raw_days` of `0`, negative or junk disables ageing; a filename that is not `YYYYMMDD` is never a candidate; an unreadable day is held; `_referenced_diffs` returning `None` suppresses orphan collection.
+- **Sidecars go on age or orphanhood**, whichever comes first, but never one that a held day still names.
+- **It removes from every copy**, like `forget`: database first, then the day file, then the day's processed agent reports.
+- **The nightly clean-up lives in `cli.cmd_synthesize`, not `nightly.py`.** Every scheduled route (in-process timer, schtasks, tray) goes through that command, seconds after the archive sections that make ageing safe were written. `retention_notice` returns `None` on a quiet day on purpose: a line printed every night is not read on the night it matters.
+
+## The data inventory (`throughlog/privacy/inventory.py`)
+
+`gate.py --audit` answers "would any of this leak?"; the inventory answers "what is in there at all?". `observe`/`scan_events_dir` fold saved events into an `Inventory` (events, days, per-type counts, **which payload keys are present and how often**, redaction histogram). `render_text` (the `--audit` tail) and `rows` (`server.capture_inventory_html`, the Settings card) render it. `KEY_MEANING` explains each key in plain words, because "`anchor: 412`" answers nobody's question.
+
+- **Key names only, never values.** No code path here can emit a title, path or commit message, so the disclosure page cannot itself leak. `tests/test_inventory.py::test_no_value_is_ever_recorded` and `::test_the_card_never_carries_a_captured_value` assert it; keep them passing. The leak check follows the same rule: it names the kind of problem, the event type and the key, never a sample (`tests/test_store_readers.py`).
+- **Presence, not schema.** Counting what is *really* on disk is the point: a schema-derived list would miss both a key the gate failed to strip and a documented key nothing emits. `SHOULD_NEVER_PERSIST` names the red flags (`diff`, `content`, `text`, …), so a hit is surfaced as a bug.
+- **Empty is not collection.** A key that is `None`/`""`/`[]`/`{}` is not counted, or every optional field reads as always captured. Zero and `False` *do* count: `duration_sec: 0` is a recorded fact.
+- **An unexplained key is shown, never hidden**, with an empty meaning column. Omitting it is exactly the failure this feature exists to prevent.
+
+## Privacy settings on the Settings page (`throughlog/appconfig.py`)
+
+`update_privacy` also writes `deny_sensitive_apps`/`app_denylist`; `update_retention` (`ALLOWED_RETENTION`) writes the retention window.
+
+- **`update_retention` validates; `retention.policy_from` forgives.** They are not redundant. `policy_from` reads whatever is on disk unattended and resolves junk *toward keeping data*. A settings write is a person stating an intention, so `"ninety"` or a negative is refused with a message instead of silently disabling ageing. `0` is accepted and means off, as on disk.
+- **An empty denylist box is a real edit.** `update_config_section` skips `None` (a blank API-key box means "leave it"), but the form always sends a list, so clearing the box means "just the shipped defaults".
