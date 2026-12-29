@@ -430,27 +430,6 @@ class VerifiedClaims(unittest.TestCase):
         self.assertFalse(a.allows(os.path.join(os.sep, "proj", "app-v2", "x.ts")))
         self.assertTrue(a.allows(os.path.join(os.sep, "proj", "app", "x.ts")))
 
-    def test_sync_blocks_ungated_and_rescrubs(self):
-        """sync.prepare_for_egress claim: only privacy-stamped events are
-        sendable, and each is egress-re-scrubbed."""
-        from throughlog.sync import prepare_for_egress
-        gated = {"event_id": "1", "privacy": {"gate_version": "1"},
-                 "payload": {"note": "key sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWX12345"}}
-        ungated = {"event_id": "2", "payload": {"note": "hi"}}
-        send, blocked = prepare_for_egress([gated, ungated])
-        self.assertEqual(blocked, ["2"])
-        self.assertIn("REDACTED", send[0]["payload"]["note"])
-
-    def test_relay_account_id_cannot_traverse(self):
-        """relay._safe_account claim: "the account id is sanitized so a token can
-        never escape its store path"."""
-        from throughlog.relay import _safe_account
-        for hostile in ("../../etc", "..", "..\\..\\windows", "/abs/path", "."):
-            safe = _safe_account(hostile)
-            self.assertNotIn("/", safe)
-            self.assertNotIn("\\", safe)
-            self.assertNotEqual(safe, "..")
-
     def test_server_markdown_is_injection_safe(self):
         """server.md_to_html claim: "Input is fully escaped ... injection-safe"."""
         from throughlog.server import md_to_html

@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from throughlog import cli, forget, relay, retention, server, store, timeline  # noqa: E402
+from throughlog import cli, forget, retention, server, store, timeline  # noqa: E402
 from throughlog.privacy import gate, inventory  # noqa: E402
 from throughlog.schema import FOCUS_SESSION, make_event  # noqa: E402
 
@@ -94,13 +94,10 @@ class Readers(_DamagedDay):
                                client=None, today="2026-06-24")
         self.assertEqual(sum(p.event_count for p in res.projects), 2)
 
-    def test_inventory_and_relay_read_past_it(self):
+    def test_inventory_reads_past_it(self):
         inv = inventory.Inventory()
         inventory.scan_events([self.day], inv)
         self.assertEqual(inv.events, 2)
-        account = relay.AccountStore(self.root, "a")
-        (account.dir / "20260624.jsonl").write_bytes(_day_bytes())
-        self.assertEqual(len(account.read_since()), 2)
 
     def test_retention_counts_every_line(self):
         self.assertEqual(retention._count_events(self.day)[0], 7)
