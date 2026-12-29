@@ -90,9 +90,9 @@ class SendResult:
 # Reporter
 # --------------------------------------------------------------------------- #
 def default_drop_dir() -> Path:
-    """The folder ``tl capture`` watches, unless ``TL_DROP_DIR`` names another."""
+    """The folder ``tl capture`` watches."""
     from throughlog import config as cfgmod
-    return Path(os.environ.get("TL_DROP_DIR") or cfgmod.data_dir() / "agent_drop")
+    return cfgmod.agent_drop_dir()
 
 
 class AgentReporter:

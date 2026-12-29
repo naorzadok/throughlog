@@ -494,8 +494,8 @@ launch), each step opt-in. It's also the flow an AI agent follows when it instal
 for you (see the repo-root `AGENTS.md`): `tl setup --plan` prints what it would do and changes
 nothing; a non-interactive run declines every step rather than acting without consent.
 
-Each hook reads one optional env var, `TL_DROP_DIR` (the report folder — defaults to
-`data/agent_drop/`). See `integrations/README.md` for the one documented JSON contract.
+Both hooks write into `agent_drop/` inside the data folder. See `integrations/README.md`
+for the one documented JSON contract.
 
 The logger never trusts a report blindly: malformed reports are **rejected** (recorded as
 an audit stub, never silently dropped), and well-formed-but-suspicious ones (e.g. an

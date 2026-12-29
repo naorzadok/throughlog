@@ -499,7 +499,7 @@ def build_runtime(*, enable_agents: bool = True,
     bus = EventBus(ddir / "events", allow, diff_policy=diff_policy,
                    app_policy=cfgmod.app_policy_from(cfg))
 
-    agent_drop = ddir / "agent_drop"
+    agent_drop = cfgmod.agent_drop_dir(cfg)
     agent_archive = agent_drop / "_processed"
 
     sources = build_sources(

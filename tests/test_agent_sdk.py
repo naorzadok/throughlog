@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -7,6 +8,8 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from throughlog import capture
+from throughlog import config as cfgmod
 from throughlog.agent_sdk import AgentReporter, build_report
 from throughlog.schema import validate, AGENT_REPORT
 from throughlog.sources.agent_ingest import ingest_report, ingest_drop_folder
@@ -87,12 +90,25 @@ class Transport(unittest.TestCase):
             self.assertIsNone(res.path)
             self.assertTrue(res.error)
 
-    def test_the_environment_can_name_the_folder(self):
-        with tempfile.TemporaryDirectory() as d, \
-                mock.patch.dict(os.environ, {"TL_DROP_DIR": d}):
-            res = AgentReporter(identity="agent:x").report("hi")
-            self.assertEqual(Path(res.path).parent, Path(d))
-
+    def test_the_default_folder_is_the_one_capture_watches(self):
+        # An environment variable must not move the reports: capture would not
+        # follow it, and they would be written but never read.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            config_path = root / "config.json"
+            config_path.write_text(
+                json.dumps({"paths": {"data_dir": str(root / "store")}}), encoding="utf-8")
+            with mock.patch.object(cfgmod, "CONFIG_PATH", config_path), \
+                    mock.patch.object(cfgmod, "PROJECTS_PATH", root / "projects.json"), \
+                    mock.patch.dict(os.environ, {"TL_DROP_DIR": str(root / "elsewhere")}), \
+                    mock.patch.object(capture, "build_sources",
+                                      wraps=capture.build_sources) as build:
+                capture.build_runtime()
+                res = AgentReporter(identity="agent:x").report("hi")
+            self.assertTrue(res.ok, res.error)
+            watched = Path(build.call_args.kwargs["agent_drop_dir"])
+            self.assertEqual(Path(res.path).parent, watched)
+            self.assertEqual(watched, root / "store" / "agent_drop")
 
 if __name__ == "__main__":
     unittest.main()

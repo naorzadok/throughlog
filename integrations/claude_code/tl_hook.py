@@ -28,8 +28,7 @@ or a project `.claude/settings.json`):
     }
 
 Reports go to a folder on this machine, never over the network (see
-`integrations/_common.py`):
-    TL_DROP_DIR   optional other report folder
+`integrations/_common.py`).
 
 This hook is defensive by construction: it NEVER blocks Claude Code. Any error is
 swallowed and it always exits 0, so a journal outage can't interrupt your work.

@@ -6,10 +6,9 @@ here to build and ship an ``AGENT_REPORT``. This module holds everything that
 ISN'T tool-specific: the repo-root import bootstrap, stdin parsing, the
 call into the SDK, and the never-block-the-host-tool guarantee.
 
-Reports go to a folder on this machine, never over the network:
-    TL_DROP_DIR   optional other folder (default: the data dir's agent_drop/,
-                  which `tl capture` watches; a report waits there when
-                  capture isn't running)
+Reports go to a folder on this machine, never over the network: the data
+folder's agent_drop/, which `tl capture` watches. A report waits there when
+capture isn't running.
 """
 
 from __future__ import annotations

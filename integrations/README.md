@@ -34,9 +34,9 @@ Write a JSON object (schema v2) to a `.json` file. Minimum viable report:
 
 ## Where the file goes
 
-The default is `agent_drop/` inside the data folder. Set `TL_DROP_DIR` to use
-another folder, and point `tl capture` at the same one. A report waits there when
-capture isn't running.
+Reports go into `agent_drop/` inside the data folder (`paths.data_dir` in
+`config.json` moves both together), which is the folder `tl capture` watches. A
+report waits there when capture isn't running.
 
 ## Clients
 

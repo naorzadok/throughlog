@@ -87,6 +87,14 @@ def data_dir(config: dict[str, Any] | None = None) -> Path:
     return BASE_DIR / cfg.get("paths", {}).get("data_dir", "data")
 
 
+def agent_drop_dir(config: dict[str, Any] | None = None) -> Path:
+    """Where agents leave reports and capture reads them.
+
+    One function for both sides: if they disagree, reports are written and never read.
+    """
+    return data_dir(config) / "agent_drop"
+
+
 def budget_for_model(model: str) -> int:
     """The ``"auto"`` input budget guessed from the model *id string* — the last resort.
 
