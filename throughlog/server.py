@@ -891,7 +891,8 @@ def _project_for_folder(folder: str, projects: list[dict[str, Any]]) -> dict[str
 
 
 def backfill_project(entry: dict[str, Any], cfg: dict[str, Any],
-                     projects: list[dict[str, Any]], data_dir_path: Path) -> int:
+                     projects: list[dict[str, Any]], data_dir_path: Path,
+                     journal_dir_path: Path | None = None) -> int:
     """Replay a just-adopted project's git commits through the real bus.
 
     Cheap enough to run inside the POST: one bounded ``git log`` subprocess and a
@@ -919,7 +920,8 @@ def backfill_project(entry: dict[str, Any], cfg: dict[str, Any],
                        store=store.Database(ddir / store.DB_NAME))
         try:
             res = adoptmod.backfill_commits(bus.emit, repos, events_dir=ddir / "events",
-                                            project_id=str(entry.get("id", "")))
+                                            project_id=str(entry.get("id", "")),
+                                            journal_dir=journal_dir_path)
         finally:
             bus.close()
         return res.commits_emitted
@@ -988,6 +990,14 @@ def _day_nav(date_key: str, days: list[str], *, expand: bool) -> str:
             f'<a href="/timeline?date={date_key}&raw=1">raw event list</a></p>')
 
 
+def _was_deleted(journal_dir_path: Path | None, date_key: str) -> bool:
+    from throughlog import purged
+    try:
+        return journal_dir_path is not None and date_key in purged.days(journal_dir_path)
+    except purged.Unknown:
+        return False
+
+
 def day_shape_html(data_dir_path: Path, date_key: str, days: list[str], *,
                    projects: list[dict[str, Any]] | None = None,
                    expand: bool = False,
@@ -998,19 +1008,21 @@ def day_shape_html(data_dir_path: Path, date_key: str, days: list[str], *,
     which is what lets attribution follow ``projects.json`` on every read. Once
     retention has aged it out, the shape saved into ``journal/shapes/`` at
     synthesis time still draws the ribbon — the blocks without the rows inside
-    them, which is the honest remainder.
+    them, which is the honest remainder. An event that arrives after that does not make
+    the day whole again, so the saved shape stays (the raw list shows the event).
     """
     from throughlog import blocks as blocksmod
     plist = projects if projects is not None else _safe_load_projects()
     events = day_events(data_dir_path, date_key, plist)
     nav = _day_nav(date_key, days, expand=expand)
-    if not events:
+    if not events or _was_deleted(journal_dir_path, date_key):
         saved = (synthesize.load_day_shape(journal_dir_path, date_key)
                  if journal_dir_path is not None else None)
-        if saved is None or not saved.blocks:
+        if (saved is None or not saved.blocks) and not events:
             return (f'{nav}<section class="card"><p class="empty">No captured events '
                     "yet.</p></section>")
-        return _saved_shape_html(saved, date_key, plist, nav, expand=expand)
+        if saved is not None and saved.blocks:
+            return _saved_shape_html(saved, date_key, plist, nav, expand=expand)
     names = {str(p.get("id")): str(p.get("name") or p.get("id"))
              for p in plist or [] if p.get("id")}
     fold = blocksmod.day_fold(date_key, events)
@@ -2539,7 +2551,7 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
             # Reload the registry *before* backfilling: the allowlist is derived from
             # it, and the replayed commits are gated like any other event.
             recovered = backfill_project(entry, cfg, _safe_load_projects(),
-                                         data_dir_path) if entry else 0
+                                         data_dir_path, journal_dir) if entry else 0
             self._redirect(f"/settings?added={quote(str(entry.get('id', folder)))}"
                            f"&recovered={recovered}")
 

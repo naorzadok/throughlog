@@ -24,11 +24,11 @@ import json
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from throughlog import activity, daystatus, generated, sysproc
+from throughlog import activity, daystatus, generated, purged, sysproc
 from throughlog.schema import (
     NormalizedEvent,
     FOCUS_SESSION, DEEP_WORK, LONG_RUN, FILE_CHANGE, GIT_COMMIT,
@@ -1682,11 +1682,51 @@ def _write_period_summary(journal_dir: Path, period_key: str, period: str, body:
 # --------------------------------------------------------------------------- #
 SYNTH_STATE_FILE = ".synth_state.json"
 
+_LATE_TITLE = "### Records that arrived later"
+
+
+def _merge_archive(existing: str, incoming: str, late: dict[str, str]) -> str:
+    """:func:`_merge_dated_sections`, except for days whose captured events were deleted.
+
+    ``late`` is ``{label: block title}`` for those. Their section is the only record of the
+    day and ``incoming`` holds just what arrived since, so it goes in a block of its own at
+    the end. Running again rewrites that block, never the rest."""
+    kept = dict(_iter_dated_sections(existing))
+    out = [_with_late_records(kept[label], chunk, late[label])
+           if label in late and label in kept else chunk
+           for label, chunk in _iter_dated_sections(incoming)]
+    return _merge_dated_sections(existing, "".join(out))
+
+
+def _late_mark(deleted: dict[str, dict[str, Any]] | None, day: str) -> str:
+    """Sets apart what arrived between one deletion of the day and the next."""
+    if deleted is None:
+        return " (the list of deleted days could not be read)"
+    times = deleted[day].get("times")
+    return f" ({times})" if isinstance(times, int) and times > 1 else ""
+
+
+def _with_late_records(section: str, fresh: str, title: str) -> str:
+    import re
+
+    def body(chunk: str) -> str:
+        return re.sub(r"\n---\s*\Z", "\n", chunk).rstrip()
+
+    old = body(section)
+    if body(fresh) == body(old.split(_LATE_TITLE)[0]):
+        return section                    # the deletion never finished: nothing is new
+    old = re.sub(rf"(?ms)^{re.escape(title)}\n.*?(?=^### |\Z)", "", old).rstrip()
+    new = re.sub(r"\A---\n## [^\n]*\n", "", body(fresh))
+    new = re.sub(r"(?m)^(#{3,5} )", r"#\1", new).strip()
+    return f"{old}\n\n{title}\n\n{new}\n\n---\n"
+
+
 # The day's shape, kept in the tier that never ages out.
 SHAPES_DIR = "shapes"
 
 
-def _write_day_shapes(journal_dir: Path, evs: Sequence[Any]) -> list[str]:
+def _write_day_shapes(journal_dir: Path, evs: Sequence[Any],
+                      kept: Iterable[str] = ()) -> list[str]:
     """Fold each day in the batch and park its shape in ``journal/shapes/``.
 
     ``data/events/`` is purged at ninety days (:mod:`throughlog.retention`) and
@@ -1704,7 +1744,8 @@ def _write_day_shapes(journal_dir: Path, evs: Sequence[Any]) -> list[str]:
     Deterministic and written *before* any LLM, the same posture as
     ``archive.md``: an LLM failure must never cost the shape. A day is rewritten
     whole rather than merged, so re-synthesizing after ``tl forget`` shrinks it
-    instead of leaving the removed hours behind.
+    instead of leaving the removed hours behind. The exception is ``kept``: days whose
+    captured events were deleted, whose saved shape is the only one there will ever be.
     """
     from throughlog import blocks
 
@@ -1717,6 +1758,8 @@ def _write_day_shapes(journal_dir: Path, evs: Sequence[Any]) -> list[str]:
     for key in sorted(by_date):
         label = _date_label(key)
         if label == key:                  # an unparseable date is not a day
+            continue
+        if key in kept and (sdir / f"{label}.json").exists():
             continue
         try:
             shape = blocks.day_shape(label, by_date[key])
@@ -1802,17 +1845,28 @@ def _unit_day_errors(unit: list[str], errs: list[str]) -> dict[str, str]:
 def _record_day_statuses(journal_dir: Path, prior: dict[str, dict[str, Any]],
                          outcomes: dict[str, dict[str, tuple[str, str]]],
                          worked: set[str], tried: set[str], seen: set[str],
-                         sizes: dict[str, int] | None, result: "SynthesisRun") -> None:
+                         sizes: dict[str, int] | None, result: "SynthesisRun",
+                         deleted: Iterable[str] = (), unsure: Iterable[str] = ()) -> None:
     """Save what became of each day, and count the run from those records.
 
     With ``sizes`` (a run over real day files) only those days are recorded: a stray
-    event timestamped the day before must not make that whole day look handled."""
+    event timestamped the day before must not make that whole day look handled.
+
+    A day in ``deleted`` keeps what is recorded for projects this batch no longer shows.
+    A day in ``unsure`` keeps its whole record."""
     records = dict(prior)
     for day in sorted(seen if sizes is None else seen | set(sizes)):
         if sizes is not None and day not in sizes:
             continue
         old = prior.get(day)
-        rec = daystatus.updated(old, outcomes.get(day, {}), tried=day in tried,
+        if day in unsure:
+            continue
+        got = outcomes.get(day, {})
+        if day in deleted:
+            before = (old or {}).get("projects")
+            got = {**{pid: _after_deletion(rec) for pid, rec in
+                      (before if isinstance(before, dict) else {}).items()}, **got}
+        rec = daystatus.updated(old, got, tried=day in tried,
                                 size=(sizes or {}).get(day))
         if old and all(old.get(k) == rec.get(k) for k in rec if k != "updated"):
             rec = old
@@ -1829,6 +1883,17 @@ def _record_day_statuses(journal_dir: Path, prior: dict[str, dict[str, Any]],
             result.days_written += 1
         else:
             result.days_facts_only += 1
+
+
+def _after_deletion(record: Any) -> tuple[str, str]:
+    """A project's status once the day's events are gone: an entry that was still to come
+    can no longer be written, so it must stop being asked for."""
+    record = record if isinstance(record, dict) else {}
+    status, reason = record.get("status"), str(record.get("reason") or "")
+    if status == daystatus.WRITTEN or (status == daystatus.FACTS_ONLY and reason not in (
+            daystatus.NO_MODEL, daystatus.ENTRIES_OFF)):
+        return status, reason
+    return daystatus.FACTS_ONLY, daystatus.DELETED_RAW
 
 
 def _days_to_enter(current: dict[str, str], prior: dict[str, Any]) -> set[str]:
@@ -1959,6 +2024,18 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     tried: set[str] = set()           # ... and asked the model for
     writes_entries = client is not None and options.write_entries
 
+    # Days clean-up has deleted: their journal is the only record left, and this batch has
+    # at most what arrived since. When the list cannot be read, every day old enough to
+    # have been deleted is treated that way.
+    purged.repair(journal_dir)
+    deleted: dict[str, dict[str, Any]] | None
+    try:
+        deleted = purged.days(journal_dir)
+    except purged.Unknown:
+        deleted = None
+    recent = (min(today_date, date.today()) - timedelta(days=1)).strftime("%Y%m%d")
+    unsure: set[str] = set()
+
     for pid in sorted(groups):
         project = by_id.get(pid, {"id": pid, "name": pid})
         name = project.get("name", pid)
@@ -1974,11 +2051,23 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         # `--redo` means "this batch is the answer" — every day in it is rewritten.
         entry_only = set(day_fps) if options.redo else _days_to_enter(day_fps, prior)
         was = {d: daystatus.project_status(statuses.get(d), pid) for d in day_fps}
+        existing_archive = archive_path.read_text(encoding="utf-8") \
+            if archive_path.exists() else ""
+        if deleted is None:
+            held = {label.replace("-", "") for label, _ in
+                    _iter_dated_sections(existing_archive)}
+            kept = {d for d in day_fps if d < recent and d in held}
+            unsure |= kept
+        else:
+            kept = {d for d in day_fps if d in deleted and purged.protects(deleted[d], pid)}
         if writes_entries:
             # A day finished while entries were off is owed one now that they are on.
             entry_only |= {d for d in day_fps
                            if was[d].get("reason") == daystatus.ENTRIES_OFF}
-        for d in set(day_fps) - entry_only:       # already current: the record stands
+        entry_only -= kept                        # nothing may replace their entry
+        for d in kept:
+            outcomes.setdefault(d, {})[pid] = _after_deletion(was[d])
+        for d in set(day_fps) - entry_only - kept:       # already current: the record stands
             settled = was[d].get("status") in (daystatus.WRITTEN, daystatus.FACTS_ONLY)
             outcomes.setdefault(d, {})[pid] = (
                 (was[d]["status"], was[d].get("reason", "")) if settled
@@ -1993,10 +2082,9 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         # question of when it reaches disk. Merged idempotently, so re-synthesizing a day
         # replaces its section rather than appending a second copy.
         archive_section = _project_archive(groups[pid], project)
-        existing_archive = archive_path.read_text(encoding="utf-8") \
-            if archive_path.exists() else ""
+        late = {_date_label(d): _LATE_TITLE + _late_mark(deleted, d) for d in kept}
         archive_path.write_text(
-            _merge_dated_sections(existing_archive, archive_section), encoding="utf-8")
+            _merge_archive(existing_archive, archive_section, late), encoding="utf-8")
 
         # Reuse (no LLM) when there is nothing new to say. Three ways that happens:
         #   * every day in this batch is already at its recorded hash (the default —
@@ -2006,8 +2094,8 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         # The archive above was refreshed regardless, and the stored daily paragraph is
         # replayed so the project still appears in today's daily/exec. Bootstraps on
         # first sighting: no overview yet means synthesize, whatever the watermark says.
-        nothing_new = (use_state and not entry_only
-                       and (catch_up or overview_path.exists()))
+        nothing_new = (bool(kept) and kept == set(day_fps)) or (
+            use_state and not entry_only and (catch_up or overview_path.exists()))
         not_due = (scheduled and not catch_up and not is_due(project, today_date)
                    and overview_path.exists())
         # `skip_unchanged` may not swallow a day that is still owed an entry. The batch
@@ -2103,12 +2191,13 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     # per-project loop and above the reuse short-circuit below: a shape is
     # cross-project by nature (its blocks carry the attribution), it is cheap and
     # deterministic, and it must land on a run that re-bills nothing.
-    result.shapes = _write_day_shapes(journal_dir, evs)
+    result.shapes = _write_day_shapes(journal_dir, evs, unsure | set(deleted or ()))
 
     if use_state:
         _save_synth_state(journal_dir, new_state)
     _record_day_statuses(journal_dir, statuses, outcomes, worked, tried,
-                         {_date_key(e.ts_wall) for e in evs}, day_sizes, result)
+                         {_date_key(e.ts_wall) for e in evs}, day_sizes, result,
+                         deleted or (), unsure)
 
     # Nothing changed this run (all projects reused/not-due): the daily/exec/period files
     # on disk are still correct, so don't re-bill the model rebuilding them (and don't

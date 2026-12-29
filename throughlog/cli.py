@@ -115,6 +115,13 @@ def build_client(cfg: dict[str, Any], *, enable: bool):
     return LLMClient(llm_cfg, send_log=store.SendLog(data_dir(cfg) / store.DB_NAME))
 
 
+def _has_model(cfg: dict[str, Any]) -> bool:
+    """Whether a run would have a model to ask, without preparing one."""
+    from throughlog.llm.client import LLMConfig
+    llm_cfg = LLMConfig.from_config(cfg)
+    return llm_cfg.mode != "cloud" or bool(llm_cfg.resolve_key())
+
+
 def _warn_cloud_window(cfg: dict[str, Any]) -> None:
     """Name the cloud model's window and where the number came from.
 
@@ -439,10 +446,17 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         from throughlog import config as cfgmod
         from throughlog import retention as retmod
         rpolicy = retmod.policy_from(cfg)
+        by_itself = bare and rpolicy.deletes_by_itself
         rplan = retmod.plan_retention(cfgmod.data_dir(cfg), journal_dir, rpolicy,
                                       today=_date.today(),
-                                      projects=cfgmod.registered_projects())
-        if bare and rpolicy.deletes_by_itself and not rplan.is_empty:
+                                      projects=cfgmod.registered_projects(),
+                                      automatic=by_itself,
+                                      writes_entries=options.write_entries,
+                                      has_model=client is not None or _has_model(cfg))
+        waiting = retmod.missing_entries_notice(rplan) if by_itself else None
+        if waiting:
+            say(waiting)
+        if by_itself and not rplan.is_empty:
             say(retmod.format_outcome(retmod.apply_retention(rplan)))
         else:
             notice = retmod.retention_notice(rplan, rpolicy)
@@ -604,7 +618,8 @@ def cmd_adopt(args: argparse.Namespace) -> int:
             res = adoptmod.backfill_commits(
                 bus.emit, repos, events_dir=events_dir,
                 since_days=args.since_days, since=args.since,
-                project_id=targets[0].get("id", ""))
+                project_id=targets[0].get("id", ""),
+                journal_dir=BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal"))
         finally:
             bus.close()
     else:
@@ -732,8 +747,14 @@ def cmd_forget(args: argparse.Namespace) -> int:
     events_dir = ddir / "events"
     plan = forgetmod.plan_forget(events_dir, criteria)
     print(forgetmod.format_plan(plan, criteria))
-    if not plan.matched:
-        return 0
+    if plan.is_empty:
+        # An earlier run may have been stopped after the events and before the clean-up.
+        done = forgetmod.finish_forget(events_dir, criteria, diffs_dir=ddir / "diffs")
+        if done.sidecars_removed:
+            print(f"[tl] {done.sidecars_removed} diff sidecar(s) nothing refers to deleted.")
+        for error in done.errors:
+            print(f"  error: {error}")
+        return 0 if not done.errors else 1
 
     if not args.yes:
         try:
@@ -786,7 +807,9 @@ def cmd_retention(args: argparse.Namespace) -> int:
     ddir = cfgmod.data_dir(cfg)
     journal_dir = BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
     plan = retmod.plan_retention(ddir, journal_dir, policy, today=_date.today(),
-                                 projects=cfgmod.registered_projects())
+                                 projects=cfgmod.registered_projects(),
+                                 writes_entries=synthesis_options_from(cfg).write_entries,
+                                 has_model=_has_model(cfg))
 
     print(retmod.format_plan(plan, policy))
     # `--status` wins over `--purge` if somebody passes both: between two readings of

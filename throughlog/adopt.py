@@ -39,6 +39,7 @@ from typing import Any, Callable, Iterable
 
 from throughlog.schema import DEEP_WORK, FOCUS_SESSION
 from throughlog.sources.fs_git import make_git_commit, ActorConfig
+from throughlog import purged
 from throughlog.store import StoreError, database_beside, open_reader
 # The git-log primitives live in `throughlog.gitlog` because the LIVE commit
 # watcher uses exactly the same ones — one parser, and one `gitc-<sha>` id shared
@@ -119,21 +120,60 @@ def existing_commit_ids(events_dir: str | Path) -> set[str]:
     return found
 
 
+class _InJournal:
+    """Which commits of deleted days the project's journal already lists.
+
+    Their ids went with the captured events, so without this every adoption would replay
+    them. One whose line cannot be found is replayed: repeated beats lost."""
+
+    def __init__(self, journal_dir: str | Path | None, project_id: str) -> None:
+        self.deleted: dict[str, dict[str, Any]] | None = {}
+        self.sections: dict[str, str] = {}
+        if journal_dir is None or not project_id:
+            return
+        from throughlog import synthesize
+        try:
+            self.deleted = purged.days(journal_dir)
+        except purged.Unknown:
+            self.deleted = None
+        if self.deleted == {}:
+            return
+        try:
+            text = (Path(journal_dir) / f"project_{project_id}" / "archive.md").read_text(
+                encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        self.sections = {label.replace("-", ""): chunk
+                         for label, chunk in synthesize._iter_dated_sections(text)}
+
+    def __contains__(self, c: Commit) -> bool:
+        section = self.sections.get(c.date_key)
+        if section is None or not (self.deleted is None or c.date_key in self.deleted):
+            return False
+        from throughlog import synthesize
+        from throughlog.privacy.redactors import scrub
+        line = f"- {synthesize._hhmm(c.ts)} — {scrub(c.subject)[0]}"
+        return any(ln == line or ln.startswith(line + " [") for ln in section.splitlines())
+
+
 def backfill_commits(emit: Callable[[Any], bool], repos: Iterable[str | Path], *,
                      events_dir: str | Path | None = None,
                      since_days: int = DEFAULT_SINCE_DAYS,
                      since: str | None = None,
                      actor_config: ActorConfig | None = None,
                      runner: Callable[[list[str]], str] | None = None,
-                     project_id: str = "") -> AdoptResult:
+                     project_id: str = "",
+                     journal_dir: str | Path | None = None) -> AdoptResult:
     """Replay each repo's recent commits through `emit` (normally ``bus.emit``).
 
     Emitting through the bus is deliberate: the commit passes the same privacy gate
     as a live one, so ``repo`` is allowlist-checked and the payload is scrubbed and
     stamped identically. A commit for a repo that is somehow still outside the
-    allowlist is counted as dropped rather than forced through."""
+    allowlist is counted as dropped rather than forced through. With ``journal_dir``, a
+    commit of a day clean-up has deleted is skipped when the journal already lists it."""
     res = AdoptResult(project_id=project_id)
     seen = existing_commit_ids(events_dir) if events_dir is not None else set()
+    journaled = _InJournal(journal_dir, project_id)
     days: set[str] = set()
 
     for repo in repos:
@@ -148,7 +188,7 @@ def backfill_commits(emit: Callable[[Any], bool], repos: Iterable[str | Path], *
 
         res.commits_found += len(commits)
         for c in commits:
-            if c.event_id in seen:
+            if c.event_id in seen or c in journaled:
                 res.commits_skipped += 1
                 continue
             seen.add(c.event_id)              # also de-dups within this run

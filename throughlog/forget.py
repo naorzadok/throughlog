@@ -33,7 +33,13 @@ never its text, so a second delivery or an import of old files cannot bring it b
 
 **It works while capture runs.** The database change is one transaction. In the day file
 the lines are overwritten with spaces where they stand, which cannot disturb a program
-that is adding to the end; past days are then rewritten without the gaps.
+that is adding to the end; past days are then rewritten without the gaps. Each day is then
+read again, and again until nothing matches, because an event captured in between is in
+the database and in the day file at different moments.
+
+**It can always be finished.** Stopped half way, the same command finds what is left: lines
+and agent reports whose events are already marked forgotten count as matches, and the
+clean-up runs even when nothing matches any more.
 
 What this does NOT do is quietly leave the journal alone and pretend the job is
 finished. ``journal/`` is written prose and a deterministic archive derived from
@@ -301,9 +307,13 @@ def _decide(day: str, lines: list[_Line], rows: DayRows, known: Known,
     saves: dict[str, list[_Line]] = {}
     noise: dict[str, list[_Line]] = {}
     whole: list[_Line] = []
+    # Forgotten already, but still in the file: an earlier run was stopped half way.
+    left_over: list[_Line] = []
     for line in events:
         if not store.is_countable_save(line.ev):
             whole.append(line)
+        elif store.fingerprint(line.ev) in known.forgotten:
+            left_over.append(line)
         elif (folder := store.folder_of(line.ev)) is not None:
             noise.setdefault(folder, []).append(line)
         else:
@@ -315,8 +325,13 @@ def _decide(day: str, lines: list[_Line], rows: DayRows, known: Known,
         out.types[str(line.ev.get("type", "?"))] += 1
         out.shown.append(line.ev)
 
+    for line in left_over:
+        out.total += 1
+        take(line)
+
     # Events: a match in either copy removes every copy.
-    gone = {store.fingerprint(line.ev) for line in whole if _hit(line.ev, criteria)}
+    gone = {store.fingerprint(line.ev) for line in whole
+            if _hit(line.ev, criteria) or store.fingerprint(line.ev) in known.forgotten}
     gone |= {store.fingerprint(ev) for _, _, ev in rows.events
              if ev is not None and _hit(ev, criteria)}
     in_file = {store.fingerprint(line.ev) for line in whole}
@@ -332,6 +347,8 @@ def _decide(day: str, lines: list[_Line], rows: DayRows, known: Known,
         if mark in gone:
             out.rows.append(row)
             out.marks.add(mark)
+            if eid:
+                out.ids.add(str(eid))
             if mark not in in_file:
                 out.types[str(ev.get("type", "?"))] += 1
                 out.shown.append(ev)
@@ -429,6 +446,13 @@ class ForgetPlan:
     # part of the day could not be searched.
     damaged: dict[str, int] = field(default_factory=dict)
     problem: str = ""               # why the database could not be searched
+    reports: int = 0                # agent reports kept as they were delivered
+    report_samples: list[str] = field(default_factory=list)
+    report_errors: list[str] = field(default_factory=list)
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.matched and not self.reports
 
     @property
     def matched(self) -> int:
@@ -463,6 +487,7 @@ def plan_forget(events_dir: Path | str, criteria: Criteria, *,
         return plan
     path = store.database_beside(root)
     db = store.open_reader(path) if path is not None and path.exists() else None
+    ids: set[str] = set()
     try:
         for path in _day_paths(root, criteria, db, plan):
             try:
@@ -479,16 +504,28 @@ def plan_forget(events_dir: Path | str, criteria: Criteria, *,
             found = _decide(path.stem, lines, rows, known, criteria)
             if found.damaged:
                 plan.damaged[path.stem] = found.damaged
+            ids |= found.ids
             if found.matched:
                 plan.days.append(DayPlan(
                     date=path.stem, path=path, total=found.total + found.damaged,
                     matched=found.matched, damaged=found.damaged, alongside=found.alongside,
                     types=dict(found.types),
                     samples=[_describe(ev) for ev in found.shown[:samples_per_day]]))
+        folder = _reports_folder(root)
+        goes = _report_test(folder, criteria, ids, db)
+        picked = [r for _, reports in _report_files(folder, plan.report_errors)
+                  for r in reports if goes(r)]
+        plan.reports = len(picked)
+        plan.report_samples = [_describe_report(r) for r in picked[:samples_per_day]]
     finally:
         if db is not None:
             db.close()
     return plan
+
+
+def _describe_report(report: dict[str, Any]) -> str:
+    payload = report.get("payload")
+    return _describe({**report, "payload": payload if isinstance(payload, dict) else {}})
 
 
 def _nothing_stored() -> tuple[DayRows, Known]:
@@ -513,17 +550,20 @@ def _unchecked_lines(plan: ForgetPlan) -> list[str]:
            f"they are kept." for date, n in sorted(plan.damaged.items())]
     out.extend(f"  warning: could not read {bad} — left untouched."
                for bad in plan.unreadable)
+    out.extend(f"  warning: agent report {bad}" for bad in plan.report_errors)
     if plan.problem:
         out.append(f"  warning: the database could not be searched: {plan.problem}")
     return out
 
 
 def format_plan(plan: ForgetPlan, criteria: Criteria) -> str:
-    if not plan.matched:
+    if plan.is_empty:
         return "\n".join(["[tl] nothing matches — nothing to forget.",
                           *_unchecked_lines(plan)])
-    out: list[str] = [f"[tl] would remove {plan.matched} event(s) "
-                      f"from {len(plan.days)} day(s):"]
+    out: list[str] = []
+    if plan.matched:
+        out.append(f"[tl] would remove {plan.matched} event(s) "
+                   f"from {len(plan.days)} day(s):")
     for d in plan.days:
         kinds = ", ".join(f"{k} x{v}" for k, v in sorted(d.types.items()))
         out.append(f"  {d.date}: {d.matched}/{d.total} events  ({kinds})")
@@ -535,6 +575,12 @@ def format_plan(plan: ForgetPlan, criteria: Criteria) -> str:
                        "work as a match. A stretch is removed as a whole.")
     for d in plan.emptied:
         out.append(f"  note: {d.date} would be emptied completely and its day file removed.")
+    if plan.reports:
+        out.append(f"[tl] would remove {plan.reports} processed agent report(s), kept as "
+                   "they were delivered:")
+        out.extend(plan.report_samples)
+        if plan.reports > len(plan.report_samples):
+            out.append(f"    … and {plan.reports - len(plan.report_samples)} more")
     out.extend(_unchecked_lines(plan))
     return "\n".join(out)
 
@@ -592,14 +638,42 @@ def _remove_lines(path: Path, lines: list[_Line], out: ForgetOutcome) -> None:
             f.write(b"\n")          # a new size, so the day still counts as changed
 
 
-def _forget_reports(folder: Path, criteria: Criteria, ids: set[str],
-                    out: ForgetOutcome) -> None:
+def _reports_folder(events_dir: Path) -> Path:
+    return events_dir.parent / "agent_drop" / "_processed"
+
+
+def _report_files(folder: Path, errors: list[str]) -> Iterator[tuple[Path, list[Any]]]:
     """Agent reports are kept as they were delivered after they are read in, which is one
     more copy of the same text."""
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            errors.append(f"{path}: could not be checked; it is kept.")
+            continue
+        yield path, data if isinstance(data, list) else [data]
+
+
+def _report_test(folder: Path, criteria: Criteria, ids: set[str],
+                 db: Database | None) -> Callable[[Any], bool]:
+    """Whether a report goes: it matches, or its event does or was forgotten before."""
+    def event_id(report: dict[str, Any]) -> str:
+        return str(report.get("event_id") or "")
+
+    named = {event_id(r) for _, reports in _report_files(folder, [])
+             for r in reports if isinstance(r, dict)} - {""}
+    forgotten: set[bytes] = set()
+    if db is not None and named:
+        try:
+            forgotten = db.known([{"event_id": i} for i in named]).forgotten
+        except StoreError:
+            pass                    # the caller has already said it cannot be read
+
     def goes(report: Any) -> bool:
         if not isinstance(report, dict):
             return False
-        if str(report.get("event_id") or "") in ids:
+        eid = event_id(report)
+        if eid and (eid in ids or store.fingerprint({"event_id": eid}) in forgotten):
             return True
         if criteria.dates and store.day_of(report.get("ts_wall")) not in criteria.dates:
             return False
@@ -607,19 +681,13 @@ def _forget_reports(folder: Path, criteria: Criteria, ids: set[str],
             report.get("attribution") or {}, dict)
         return shaped and _hit(report, criteria)
 
-    out.reports_removed += remove_reports(folder, goes, out.errors)
+    return goes
 
 
 def remove_reports(folder: Path, goes: Callable[[Any], bool], errors: list[str]) -> int:
     """Delete the processed agent reports ``goes`` picks. Shared with retention."""
     removed = 0
-    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            errors.append(f"{path}: could not be checked; it is kept.")
-            continue
-        reports = data if isinstance(data, list) else [data]
+    for path, reports in _report_files(folder, errors):
         keep = [r for r in reports if not goes(r)]
         if len(keep) == len(reports):
             continue
@@ -636,14 +704,116 @@ def remove_reports(folder: Path, goes: Callable[[Any], bool], errors: list[str])
     return removed
 
 
+# How often one day is read again while capture keeps adding matches to it.
+_MAX_ROUNDS = 10
+
+
+def _forget_day(path: Path, criteria: Criteria, db: Database | None, beside: Path | None,
+                ids: set[str], out: ForgetOutcome) -> None:
+    """One day, until a fresh look at both places finds nothing more to remove."""
+    removed = 0
+    counted: set[bytes] = set()     # gone from the database, its line found a round later
+    for _ in range(_MAX_ROUNDS):
+        try:
+            lines = _lines_of(path.read_bytes()) if path.exists() else []
+        except OSError as exc:
+            out.errors.append(f"{path}: {exc}")
+            return
+        found = _decide(path.stem, lines, *_nothing_stored(), criteria)
+        if db is not None and not out.problem and (found.matched or beside.exists()):
+            try:
+                with db.editing():
+                    found = _decide(path.stem, lines, *db.snapshot(
+                        path.stem, [x.ev for x in lines if x.ev]), criteria)
+                    db.remember_forgotten(found.marks)
+                    db.remove_events(found.rows, found.ids)
+                    for name, row in found.files.items():
+                        db.set_file(path.stem, name, row)
+                    for folder in found.folders:
+                        db.remove_folder(path.stem, folder)
+            except StoreError as exc:
+                out.problem = str(exc)
+        if not found.matched:
+            if removed:
+                out.kept += found.total + found.damaged
+                out.damaged_kept += found.damaged
+            return
+        ids |= found.ids
+        try:
+            _remove_lines(path, found.lines, out)
+        except OSError as exc:
+            out.errors.append(f"{path}: {exc}")
+            return
+        here = found.matched - sum(store.fingerprint(x.ev) in counted for x in found.lines)
+        counted |= found.marks
+        removed += found.matched
+        out.removed += here
+    out.errors.append(f"{path}: matching events kept arriving, so some may be left. "
+                      "Run the same command again.")
+
+
+def _sweep(root: Path, diffs_dir: Path, db: Database | None, out: ForgetOutcome) -> None:
+    """Remove what deleted events leave behind. Takes nothing that is still captured, so it
+    is safe to run whether or not this run removed anything."""
+    if db is not None:
+        left = db.clean_up()
+        if left:
+            out.errors.append(f"deleted text may still be in the database's temporary "
+                              f"file: {left}. Run the same command again later.")
+    # Left by a rewrite that was interrupted.
+    for tmp in [*root.glob("*.jsonl.tmp"), *_reports_folder(root).glob("*.tmp")]:
+        try:
+            tmp.unlink()
+        except OSError as exc:
+            out.errors.append(f"{tmp}: {exc}")
+    patches = sorted(diffs_dir.glob("*.patch")) if diffs_dir.is_dir() else []
+    if not patches:
+        return
+    live = _referenced_diffs(root)
+    if live is None:
+        out.errors.append("skipped the diff-sidecar sweep: a day file could not "
+                          "be read, so orphans cannot be identified safely.")
+        return
+    for patch in patches:
+        if patch.stem in live:
+            continue
+        try:
+            patch.unlink()
+            out.sidecars_removed += 1
+        except OSError as exc:
+            out.errors.append(f"{patch}: {exc}")
+
+
+def _diffs_folder(root: Path, diffs_dir: Path | str | None) -> Path:
+    return Path(diffs_dir) if diffs_dir is not None else root.parent / "diffs"
+
+
+def finish_forget(events_dir: Path | str, criteria: Criteria, *,
+                  diffs_dir: Path | str | None = None) -> ForgetOutcome:
+    """The clean-up alone, for when nothing matches: an earlier run may have been stopped
+    before it got there. Removes no captured event, so it needs no preview."""
+    root = Path(events_dir)
+    out = ForgetOutcome()
+    if criteria.is_empty:
+        return out
+    beside = store.database_beside(root)
+    db = Database(beside) if beside is not None and beside.exists() else None
+    try:
+        _sweep(root, _diffs_folder(root, diffs_dir), db, out)
+    finally:
+        if db is not None:
+            db.close()
+    return out
+
+
 def apply_forget(events_dir: Path | str, criteria: Criteria, *,
                  diffs_dir: Path | str | None = None) -> ForgetOutcome:
     """Remove the matches from the database, the day files and the processed agent
     reports, then drop any diff sidecar nothing references any more.
 
     The database goes first, in one transaction per day that also remembers what was
-    forgotten. If anything stops this half way, running it again finishes the job: the
-    day files still hold what is left to find.
+    forgotten. If anything stops this half way, running it again finishes the job: what is
+    left is found by its text or by the mark of its event.
 
     Criteria are re-evaluated here rather than replaying a list from the preview. Live
     capture may have added a newly-matching event since, so the outcome reports what
@@ -658,74 +828,22 @@ def apply_forget(events_dir: Path | str, criteria: Criteria, *,
     # old files are imported into a new one.
     db = Database(beside) if beside is not None and root.parent.is_dir() else None
     ids: set[str] = set()
-    changed = False
     try:
         listed = db if db is not None and beside.exists() else None
         for path in _day_paths(root, criteria, listed, out):
-            try:
-                lines = _lines_of(path.read_bytes()) if path.exists() else []
-            except OSError as exc:
-                out.errors.append(f"{path}: {exc}")
-                continue
-            found = _decide(path.stem, lines, *_nothing_stored(), criteria)
-            if db is not None and not out.problem and (found.matched or beside.exists()):
-                try:
-                    with db.editing():
-                        found = _decide(path.stem, lines, *db.snapshot(
-                            path.stem, [x.ev for x in lines if x.ev]), criteria)
-                        db.remember_forgotten(found.marks)
-                        db.remove_events(found.rows, found.ids)
-                        for name, row in found.files.items():
-                            db.set_file(path.stem, name, row)
-                        for folder in found.folders:
-                            db.remove_folder(path.stem, folder)
-                    changed = changed or bool(found.matched)
-                except StoreError as exc:
-                    out.problem = str(exc)
-            if not found.matched:
-                continue
-            ids |= found.ids
-            try:
-                _remove_lines(path, found.lines, out)
-            except OSError as exc:
-                out.errors.append(f"{path}: {exc}")
-                continue
-            out.removed += found.matched
-            out.kept += found.total + found.damaged - found.matched
-            out.damaged_kept += found.damaged
-        if changed:
-            left = db.clean_up()
-            if left:
-                out.errors.append(f"deleted text may still be in the database's temporary "
-                                  f"file: {left}. Run the same command again later.")
+            _forget_day(path, criteria, db, beside, ids, out)
+        stored = db if db is not None and beside.exists() else None
+        folder = _reports_folder(root)
+        out.reports_removed += remove_reports(
+            folder, _report_test(folder, criteria, ids, stored), out.errors)
+        if out.problem:
+            out.errors.append(f"the database could not be changed: {out.problem}. "
+                              "Run the same command again.")
+            stored = None
+        _sweep(root, _diffs_folder(root, diffs_dir), stored, out)
     finally:
         if db is not None:
             db.close()
-    if out.problem:
-        out.errors.append(f"the database could not be changed: {out.problem}. "
-                          "Run the same command again.")
-    for tmp in root.glob("*.jsonl.tmp"):        # left by a rewrite that was interrupted
-        try:
-            tmp.unlink()
-        except OSError as exc:
-            out.errors.append(f"{tmp}: {exc}")
-    _forget_reports(root.parent / "agent_drop" / "_processed", criteria, ids, out)
-
-    ddir = Path(diffs_dir) if diffs_dir is not None else root.parent / "diffs"
-    if out.removed and ddir.is_dir():
-        live = _referenced_diffs(root)
-        if live is None:
-            out.errors.append("skipped the diff-sidecar sweep: a day file could not "
-                              "be read, so orphans cannot be identified safely.")
-        else:
-            for patch in sorted(ddir.glob("*.patch")):
-                if patch.stem in live:
-                    continue
-                try:
-                    patch.unlink()
-                    out.sidecars_removed += 1
-                except OSError as exc:
-                    out.errors.append(f"{patch}: {exc}")
     return out
 
 

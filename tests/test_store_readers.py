@@ -58,9 +58,10 @@ class Stored(Reading):
 
 class Journals(Stored):
     def test_the_journal_is_the_same_wherever_the_day_is_held(self) -> None:
-        self.day_file(self.sample())
+        sample = self.sample()             # once: each event carries when it was made
+        self.day_file(sample)
         from_files = self.journal("a")
-        self.stored(self.sample())
+        self.stored(sample)
         self.assertEqual(self.journal("b"), from_files)
         self.file.unlink()
         self.assertEqual(self.journal("c"), from_files)

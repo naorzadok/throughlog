@@ -38,6 +38,7 @@ OUTDATED = "outdated"
 NO_MODEL = "no model configured"
 ENTRIES_OFF = "daily entries are switched off"
 NO_ACTIVITY = "no tracked project activity"
+DELETED_RAW = "its captured events were deleted"
 NOT_DUE = "waiting for the project's scheduled day"
 
 MAX_REASON_CHARS = 200
@@ -75,6 +76,15 @@ def save(journal_dir: str | Path, records: dict[str, dict[str, Any]]) -> None:
         safejson.write_atomic(path, dict(sorted(records.items())))
     except OSError:
         pass
+
+
+def mark_uncovered(journal_dir: str | Path, day: str) -> None:
+    """The day's captured events were deleted, so whatever is captured for it next is new
+    to the journal, even if the file grows back to exactly the size it had."""
+    records = load(journal_dir)
+    if day in records:
+        records[day] = {**records[day], "size": 0}
+        save(journal_dir, records)
 
 
 def project_status(record: dict[str, Any] | None, pid: str) -> dict[str, Any]:

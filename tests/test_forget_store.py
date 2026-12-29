@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
 import json
 import sqlite3
 import unittest
 from datetime import datetime
+from pathlib import Path
+from unittest import mock
 
 from tests.test_database import DAY, REPO, at, focus, save
 from tests.test_store_reading import Reading, plain
 
-from throughlog import store
+from throughlog import cli, forget, store
 from throughlog.bus import EventBus
 from throughlog.forget import (
     Criteria, apply_forget, format_outcome, format_plan, plan_forget,
@@ -49,6 +54,11 @@ class Forgetting(Reading):
         with self.reader() as db:
             return {f["path"].rsplit("/", 1)[1]: (f["saves"], len(f["spans"]))
                     for f in db.file_days(DAY)}
+
+    def raw(self) -> bytes:
+        files = [p for p in self.dir.rglob("*") if p.is_file()]
+        self.assertIn(self.path, files)
+        return b"".join(p.read_bytes() for p in files)
 
 
 class TwoPlaces(Forgetting):
@@ -158,11 +168,6 @@ class Stretches(Forgetting):
 
 
 class NothingLeftBehind(Forgetting):
-    def raw(self) -> bytes:
-        files = [p for p in self.dir.rglob("*") if p.is_file()]
-        self.assertIn(self.path, files)
-        return b"".join(p.read_bytes() for p in files)
-
     def planted(self) -> list[dict]:
         long = f"{PHRASE} " * 400                   # spills over several pages
         return [titled(1, long), save(1, 5, f"{REPO}/{PHRASE}.py"),
@@ -206,6 +211,136 @@ class NothingLeftBehind(Forgetting):
         plan = plan_forget(self.events_dir, criteria)
         self.assertIn("journal/ is not rewritten",
                       format_outcome(apply_forget(self.events_dir, criteria), plan))
+
+
+class Stopped(BaseException):
+    """The process was killed."""
+
+
+class RunAgain(Forgetting):
+    """A forget that was stopped is finished by the same command."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.done = self.dir / "agent_drop" / "_processed"
+        self.done.mkdir(parents=True)
+        self.diffs = self.dir / "diffs"
+        self.diffs.mkdir()
+
+    def command(self, *title: str, yes: bool = True) -> tuple[int, str]:
+        args = argparse.Namespace(last=None, since=None, until=None, date=None, app=None,
+                                  title=list(title), project=None, yes=yes)
+        said = io.StringIO()
+        with mock.patch.object(cli, "load_config", return_value={}), \
+                mock.patch("throughlog.config.data_dir", return_value=self.dir), \
+                mock.patch("builtins.input", side_effect=EOFError), \
+                contextlib.redirect_stdout(said):
+            return cli.cmd_forget(args), said.getvalue()
+
+    def report(self, name: str, *reports: dict) -> Path:
+        path = self.done / name
+        path.write_text(json.dumps(list(reports)), "utf-8")
+        return path
+
+    def test_stopped_between_the_days_and_the_clean_up(self) -> None:
+        # The delivered copy names the event but not the phrase, so only its id leads to it.
+        self.both([titled(1, PHRASE), focus(2)])
+        report = self.report("one.json", {"event_id": "focus-1", "payload": {}})
+        (self.events_dir / f"{DAY}.jsonl.tmp").write_text(PHRASE, "utf-8")
+        (self.diffs / f"{'a' * 64}.patch").write_text(PHRASE, "utf-8")
+        with mock.patch.object(forget, "remove_reports", side_effect=Stopped), \
+                self.assertRaises(Stopped):
+            forget.apply_forget(self.events_dir, Criteria(texts=(PHRASE,)))
+        self.assertIn(PHRASE.encode(), self.raw())
+        self.assertTrue(report.exists())
+
+        with mock.patch.object(store.Database, "clean_up", autospec=True,
+                               side_effect=store.Database.clean_up) as cleaned:
+            code, _ = self.command(PHRASE)
+        self.assertEqual((code, cleaned.called, report.exists()), (0, True, False))
+        self.assertNotIn(PHRASE.encode(), self.raw())
+        self.assertEqual(self.ids(), ["focus-2"])
+
+    def test_nothing_left_to_match_still_cleans_up(self) -> None:
+        self.both([focus(1)])
+        (self.events_dir / f"{DAY}.jsonl.tmp").write_text(PHRASE, "utf-8")
+        orphan = self.diffs / f"{'a' * 64}.patch"
+        orphan.write_text(PHRASE, "utf-8")
+        with mock.patch.object(store.Database, "clean_up", autospec=True,
+                               side_effect=store.Database.clean_up) as cleaned:
+            code, said = self.command(PHRASE)
+        self.assertEqual((code, cleaned.called, orphan.exists()), (0, True, False))
+        self.assertIn("nothing matches", said)
+        self.assertNotIn(PHRASE.encode(), self.raw())
+        self.assertEqual(self.ids(), ["focus-1"])
+
+    def test_stopped_before_the_day_file_was_changed(self) -> None:
+        # Only the database's copy named the phrase, so the line is found by its mark.
+        self.stored([titled(1, PHRASE), save(1, 5), focus(2)])
+        self.day_file([focus(1), save(1, 5), focus(2)])
+        with mock.patch.object(forget, "_remove_lines", side_effect=Stopped), \
+                self.assertRaises(Stopped):
+            forget.apply_forget(self.events_dir, Criteria(texts=(PHRASE,)))
+        self.assertEqual(self.command(PHRASE)[0], 0)
+        self.assertNotIn("focus-1", self.file.read_text("utf-8"))
+
+    def test_a_processed_report_alone_is_shown_and_then_removed(self) -> None:
+        self.both([focus(1)])
+        report = self.report("one.json", {
+            **focus(7), "type": "AGENT_REPORT", "payload": {"summary": PHRASE}})
+        code, said = self.command(PHRASE, yes=False)
+        self.assertEqual((code, report.exists()), (1, True))
+        self.assertIn("would remove 1 processed agent report(s)", said)
+        self.assertIn(PHRASE, said)
+        self.assertEqual(self.command(PHRASE)[0], 0)
+        self.assertFalse(report.exists())
+
+    def test_a_report_whose_event_is_only_in_the_database(self) -> None:
+        self.stored([titled(1, PHRASE)])
+        report = self.report("one.json", {"event_id": "focus-1", "payload": {}})
+        self.assertEqual(self.command(PHRASE)[0], 0)
+        self.assertFalse(report.exists())
+
+    def test_empty_criteria_do_nothing_at_all(self) -> None:
+        self.both([focus(1)])
+        left = self.events_dir / f"{DAY}.jsonl.tmp"
+        left.write_text(PHRASE, "utf-8")
+        before = self.raw()
+        self.assertEqual(self.command()[0], 2)
+        forget.finish_forget(self.events_dir, Criteria())
+        apply_forget(self.events_dir, Criteria())
+        self.assertEqual(self.raw(), before)
+
+
+class WhileCapturing(Forgetting):
+    def capture_during(self, times: int) -> forget.ForgetOutcome:
+        """Capture files one more matching event each time a day has just been read."""
+        db = self.db()
+        bus = EventBus(self.events_dir, Allowlist([REPO]), store=db)
+        self.addCleanup(bus.close)
+        bus.emit(NormalizedEvent.from_dict(titled(1, PHRASE)))
+        bus.emit(NormalizedEvent.from_dict(focus(2)))
+        real, sent = forget._lines_of, []
+
+        def read_then_capture(data: bytes) -> list:
+            lines = real(data)
+            if len(sent) < times:
+                sent.append(1)
+                bus.emit(NormalizedEvent.from_dict(titled(100 + len(sent), PHRASE)))
+            return lines
+
+        with mock.patch.object(forget, "_lines_of", read_then_capture):
+            return apply_forget(self.events_dir, Criteria(texts=(PHRASE,)))
+
+    def test_an_event_captured_in_between_goes_as_well(self) -> None:
+        out = self.capture_during(1)
+        self.assertEqual((out.errors, out.removed, out.kept), ([], 2, 1))
+        self.assertNotIn(PHRASE, self.file.read_text("utf-8"))
+        self.assertEqual(self.ids(), ["focus-2"])
+
+    def test_when_they_never_stop_it_says_so(self) -> None:
+        out = self.capture_during(10_000)
+        self.assertIn("matching events kept arriving", "".join(out.errors))
 
 
 if __name__ == "__main__":
