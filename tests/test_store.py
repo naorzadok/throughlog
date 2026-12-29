@@ -139,7 +139,7 @@ class Forgetting(_DamagedDay):
         criteria = forget.Criteria(texts=("beta",))
         plan = forget.plan_forget(self.events, criteria)
         self.assertEqual(plan.damaged, {"20260624": 4})
-        self.assertIn("4 damaged line(s)", forget.format_plan(plan, criteria))
+        self.assertIn("4 damaged record(s)", forget.format_plan(plan, criteria))
         out = forget.apply_forget(self.events, criteria)
         self.assertEqual((out.removed, out.damaged_kept), (1, 4))
         left = self.day.read_bytes()

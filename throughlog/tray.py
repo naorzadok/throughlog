@@ -32,6 +32,7 @@ import threading
 from typing import Any
 
 from throughlog import config as cfgmod
+from throughlog import store
 from throughlog.capture import build_runtime
 from throughlog.lock import AlreadyRecording
 from throughlog.proc import NO_WINDOW
@@ -49,6 +50,11 @@ def status_line(status: dict[str, Any]) -> str:
     alive = status.get("threads_alive", 0)
     n_src = len(status.get("sources") or [])
     return f"ThroughLog — {state} · {written} events · {alive}/{n_src} sources"
+
+
+def problem_line(status: dict[str, Any]) -> str:
+    """What is wrong with the database, or "" (a hidden menu line). Pure."""
+    return store.problem_line(status)[:120]
 
 
 def menu_label(base: str, shortcut: str | None) -> str:
@@ -262,6 +268,8 @@ def run_tray(*, enable_agents: bool = True,
 
     icon.menu = pystray.Menu(
         pystray.MenuItem(lambda _i: status_line(sup.status()), None, enabled=False),
+        pystray.MenuItem(lambda _i: problem_line(sup.status()), None, enabled=False,
+                         visible=lambda _i: bool(problem_line(sup.status()))),
         pystray.MenuItem(lambda _i: journal_line(rt.data_dir), None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(lambda _i: menu_label(

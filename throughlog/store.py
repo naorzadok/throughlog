@@ -1,11 +1,17 @@
 """Where captured data lives: the day files, and the database written beside them.
 
-The two halves share this module so that there is one place that opens either.
+The two halves share this module so that there is one place that opens either, and one
+rule for reading them together (``Captured``, at the end).
 
 **The database** (``Database``, below) is one SQLite file, ``data/throughlog.db``. This is
 the only module that opens it, and only ``bus.py`` hands it captured events, after the
-privacy gate; ``tests/test_database.py`` fails if either stops being true. Until every
-reader has moved over, the day files are still written as before and still read.
+privacy gate; ``tests/test_database.py`` fails if either stops being true. The day files
+are still written as before.
+
+**Reading a day.** Pages, runs, ``forget`` and clean-up ask ``Captured``. A day is
+everything the database holds for it, plus every line of its day file the database does
+not know, minus everything forgotten. So a day in only one of the two places, or partly in
+both, is complete and counted once. See ``Captured`` for how a line counts as known.
 
 **The day files.** A day file is appended to all day by a process that can be killed mid-write, on a disk
 that can lie about what it wrote. One cut-off line used to raise out of ``json.loads``
@@ -36,18 +42,18 @@ import sqlite3
 import sys
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, NamedTuple
 
 from throughlog import ownerfile
 from throughlog.generated import is_noise_event
 from throughlog.timeline import _prefer
 
 # NUL included: a power cut can leave a run of them where the last write should be.
-_BLANK = b" \t\r\n\x00"
+BLANK = b" \t\r\n\x00"
 _MUST_BE_DICT = ("source", "payload", "attribution")
 _SHA256 = re.compile(rb"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])")
 
@@ -82,10 +88,21 @@ def parse_line(raw: bytes) -> dict[str, Any] | None:
     return ev
 
 
+def problem_line(status: dict[str, Any] | None) -> str:
+    """What is wrong with the database according to ``daemon_status.json``, or ''."""
+    status = status or {}
+    error = str((status.get("errors") or {}).get("database") or "")
+    if error:
+        return f"Database problem: {error}"
+    health = (status.get("stats") or {}).get("database") or {}
+    warning = str(health.get("warning") or "")
+    return f"Database warning: {warning}" if warning else ""
+
+
 def iter_lines(data: bytes) -> Iterator[tuple[bytes, dict[str, Any] | None]]:
     """``(raw line, event or None)`` for every non-blank line."""
     for line in data.split(b"\n"):
-        raw = line.strip(_BLANK)
+        raw = line.strip(BLANK)
         if raw:
             yield raw, parse_line(raw)
 
@@ -103,9 +120,9 @@ def read_day(path: Path | str) -> tuple[list[dict[str, Any]], int]:
 
 
 def referenced_diffs(events_dir: Path | str) -> set[str] | None:
-    """Every ``diff_ref`` still named by an event, across all day files.
+    """Every ``diff_ref`` still named by an event, in the day files or the database.
 
-    ``None`` means "unknown": a day file could not be read, so the set is incomplete.
+    ``None`` means "unknown": one of them could not be read, so the set is incomplete.
     That is deliberately *not* an empty set, which would read as "nothing is
     referenced" and delete every sidecar. A damaged line cannot say which key held a
     hash, so anything on it shaped like one counts as a reference: the worst case is a
@@ -124,6 +141,13 @@ def referenced_diffs(events_dir: Path | str) -> set[str] | None:
             ref = (ev.get("payload") or {}).get("diff_ref")
             if isinstance(ref, str) and ref:
                 refs.add(ref)
+    database = database_beside(events_dir)
+    if database is not None and database.exists():
+        try:
+            with open_reader(database) as db:
+                refs |= db.diff_refs()
+        except StoreError:
+            return None
     return refs
 
 
@@ -142,6 +166,11 @@ RETRY_SEC = 5.0                     # how long to leave a failing database alone
 MAX_PENDING = 10_000                # events held in memory while it cannot be written
 
 NO_REPLY = "no reply recorded"
+_FOREIGN = "the database file belongs to another program"
+_NEWER = ("the database was written by a newer version of ThroughLog. "
+          "Update ThroughLog to use it.")
+_REPAIRED = ("a damaged record in the database was replaced by new data. "
+             "The day file still has what was in it.")
 
 _SCHEMA = (
     # One row per event that is not a file save. `body` is the whole gated event.
@@ -161,6 +190,9 @@ _SCHEMA = (
         PRIMARY KEY (day, folder)) WITHOUT ROWID""",
     # A short fingerprint of every save already counted, so none is counted twice.
     "CREATE TABLE save_ids (id BLOB PRIMARY KEY, day TEXT NOT NULL) WITHOUT ROWID",
+    # The same kind of fingerprint for everything forgotten, and nothing else about it, so
+    # that a second delivery or an import of old files cannot bring it back.
+    "CREATE TABLE forgotten (id BLOB PRIMARY KEY) WITHOUT ROWID",
     "CREATE TABLE day_results (day TEXT PRIMARY KEY, status TEXT, record TEXT NOT NULL)",
     """CREATE TABLE source_health (
         source TEXT PRIMARY KEY, status TEXT NOT NULL, detail TEXT NOT NULL,
@@ -232,22 +264,55 @@ def _load(text: str) -> Any:
         raise DamagedStore("the database holds a record that cannot be read") from exc
 
 
-def _is_countable_save(ev: dict[str, Any], at: float | None) -> bool:
+def _load_event(text: Any) -> dict[str, Any] | None:
+    """A stored event, or None when the record is damaged. One bad record must cost only
+    itself, exactly like one bad line in a day file."""
+    return parse_line(text.encode("utf-8")) if isinstance(text, str) else None
+
+
+def _load_spans(text: Any) -> list[list[Any]] | None:
+    try:
+        spans = json.loads(text)
+        good = isinstance(spans, list) and all(
+            isinstance(s, list) and len(s) == 3 and _instant(s[0]) is not None
+            and _instant(s[1]) is not None and isinstance(s[2], dict)
+            and all(isinstance(n, int) for n in s[2].values()) for s in spans)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return spans if good else None
+
+
+def fingerprint(ev: dict[str, Any]) -> bytes:
+    """Eight bytes that stand for one event: its id, or its content when it has none."""
+    eid = ev.get("event_id")
+    what = _text(eid) if eid else "\0" + _dump(ev)
+    return hashlib.blake2b(what.encode("utf-8"), digest_size=8).digest()
+
+
+def is_countable_save(ev: dict[str, Any]) -> bool:
     """Whether a save can go into a summary. One without a usable time or path has no
     place in it, and a rejected one must not be mixed with the trusted ones: those are
     kept whole instead."""
     path = (ev.get("payload") or {}).get("path")
-    return (ev.get("type") == "FILE_CHANGE" and at is not None
+    return (ev.get("type") == "FILE_CHANGE" and _instant(ev.get("ts_wall")) is not None
             and isinstance(path, str) and bool(path) and ev.get("trust") != "rejected")
 
 
-def _add_save(spans: list[list[Any]], ts: str, action: str) -> list[list[Any]]:
-    """``spans`` with one more save in it. The result depends only on which saves were
-    added, not on their order, so late events and imports need no special handling."""
+def folder_of(ev: dict[str, Any]) -> str | None:
+    """The folder a save is counted under when it is build output or editor scratch; None
+    when it is a real file, which has a record of its own."""
+    if not is_noise_event(ev["payload"]):
+        return None
+    return _text(ev["payload"]["path"]).replace("\\", "/").rpartition("/")[0]
+
+
+def add_span(spans: list[list[Any]], new: list[Any]) -> list[list[Any]]:
+    """``spans`` with one more ``[start, end, {action: count}]`` in it, joined to any it is
+    close to. The result depends only on which saves were added, not on their order, so
+    late events and imports need no special handling."""
     def key(t: str) -> tuple[float, str]:
         return (_instant(t) or 0.0, t)
 
-    new = [ts, ts, {action: 1}]
     out = []
     for span in spans:
         if (key(new[0])[0] - key(span[1])[0] > SPAN_GAP_SEC
@@ -260,6 +325,64 @@ def _add_save(spans: list[list[Any]], ts: str, action: str) -> list[list[Any]]:
         new = [min(span[0], new[0], key=key), max(span[1], new[1], key=key),
                dict(sorted(actions.items()))]
     return sorted(out + [new], key=lambda s: key(s[0]))
+
+
+def save_span(ev: dict[str, Any]) -> list[Any]:
+    """One save as a span of its own."""
+    return [ev["ts_wall"], ev["ts_wall"], {str(ev["payload"].get("action") or "modified"): 1}]
+
+
+def latest(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    return max(events, key=lambda e: (_instant(e.get("ts_wall")) or 0.0,
+                                      str(e.get("event_id") or "")))
+
+
+class FileRow(NamedTuple):
+    """One file on one day. ``spans`` is None when the stored record is damaged."""
+    saves: int
+    spans: list[list[Any]] | None
+    last: dict[str, Any] | None
+
+
+class FolderRow(NamedTuple):
+    saves: int
+    first: str
+    last: str
+
+
+def _merge_file(old: FileRow | None, saves: list[dict[str, Any]]) -> FileRow:
+    count, spans, last = old or (0, [], None)
+    spans = spans or []
+    for ev in saves:
+        spans = add_span(spans, save_span(ev))
+    return FileRow(count + len(saves), spans, latest(saves + ([last] if last else [])))
+
+
+def _merge_folder(old: FolderRow | None, times: list[str]) -> FolderRow:
+    def key(t: str) -> tuple[float, str]:
+        return (_instant(t) or 0.0, t)
+
+    every = times + ([old.first, old.last] if old else [])
+    return FolderRow((old.saves if old else 0) + len(times), min(every, key=key),
+                     max(every, key=key))
+
+
+class DayRows(NamedTuple):
+    """What the database holds for one day. An event is None when its record is damaged."""
+    events: list[tuple[int, str | None, dict[str, Any] | None]]    # row, event id, event
+    files: dict[str, FileRow]
+    folders: dict[str, FolderRow]
+
+    @property
+    def empty(self) -> bool:
+        return not (self.events or self.files or self.folders)
+
+
+class Known(NamedTuple):
+    """Which of some events the database already accounts for."""
+    stored: dict[str, str]      # event id -> the day it is stored under
+    counted: set[bytes]         # saves already in a summary
+    forgotten: set[bytes]
 
 
 @contextmanager
@@ -292,7 +415,8 @@ class Database:
 
     **Delivery.** The same event id any number of times is one event (the copy
     ``timeline._prefer`` picks) or one counted save (the first copy). Events without an id
-    cannot be told apart and are all kept.
+    cannot be told apart and are all kept; saves without one are told apart by content.
+    Something forgotten stays forgotten however often it is delivered.
     """
 
     def __init__(self, path: str | Path, *, readonly: bool = False,
@@ -344,10 +468,13 @@ class Database:
             elif not size:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 self._claim(self.path)
+            ours = self._refuse_foreign()
             if self._uses_side_files():
                 # Made here first, closed to others, so SQLite never makes them open.
+                # Until the file is known to be ours, those already there are left alone.
                 for f in side:
-                    self._claim(f)
+                    if ours or not f.exists():
+                        self._claim(f)
             conn = sqlite3.connect(
                 f"{self.path.absolute().as_uri()}?mode={'ro' if self.readonly else 'rw'}",
                 uri=True, timeout=self.busy_sec, isolation_level=None,
@@ -374,6 +501,22 @@ class Database:
             raise
         self._conn = conn
         return conn
+
+    def _refuse_foreign(self) -> bool:
+        """Turn away a file that says it is not ours before anything next to it is
+        touched. True when it says it is ours; False when it does not say, because the
+        answer is still in its side file. ``_is_ours`` decides that once it is open."""
+        with open(self.path, "rb") as f:
+            head = f.read(105)
+        if head[:15] != b"SQLite format 3" or len(head) < 105:
+            return False
+        version, app = (int.from_bytes(head[i:i + 4], "big") for i in (60, 68))
+        has_tables = head[103:105] != b"\0\0"
+        if app != _APPLICATION_ID and (app or version or has_tables):
+            raise StoreError(_FOREIGN)
+        if app == _APPLICATION_ID and version > FORMAT_VERSION:
+            raise NewerFormat(_NEWER)
+        return app == _APPLICATION_ID
 
     def _uses_side_files(self) -> bool:
         with open(self.path, "rb") as f:
@@ -406,10 +549,9 @@ class Database:
         if app == 0 and version == 0 and tables == 0:
             return False
         if app != _APPLICATION_ID:
-            raise StoreError("the database file belongs to another program")
+            raise StoreError(_FOREIGN)
         if version > FORMAT_VERSION:
-            raise NewerFormat("the database was written by a newer version of ThroughLog. "
-                              "Update ThroughLog to use it.")
+            raise NewerFormat(_NEWER)
         return True
 
     def _create(self, conn: sqlite3.Connection) -> None:
@@ -470,24 +612,32 @@ class Database:
                 except StoreError:
                     raise
                 except Exception:           # one event nobody foresaw must not hold up
-                    self._write_singly(events)      # everything queued behind it
+                    self._write_singly(events, health)      # everything queued behind it
+                else:
+                    self._written(len(events), health)
             except StoreError as exc:
                 self._next_try = time.monotonic() + self.retry_sec
                 self.report(str(exc))
                 return False
-            with self._queue_lock:
-                for _ in events:
-                    self._pending.popleft()
-                for source, row in health.items():
-                    if self._health_rows.get(source) == row:
-                        del self._health_rows[source]
             self._next_try, self._error = 0.0, ""
             self._logged.clear()            # the same problem later is news again
             if self._warning:
                 self._logged.add(self._warning)
             return True
 
-    def _write_singly(self, events: list[dict[str, Any]]) -> None:
+    def _written(self, events: int, health: dict[str, tuple[str, str, str]]) -> None:
+        """Take off the queue what is on disk now, or never will be."""
+        with self._queue_lock:
+            for _ in range(events):
+                self._pending.popleft()
+            for source, row in health.items():
+                if self._health_rows.get(source) == row:
+                    del self._health_rows[source]
+
+    def _write_singly(self, events: list[dict[str, Any]],
+                      health: dict[str, tuple[str, str, str]]) -> None:
+        """Each leaves the queue as it is written: if the database fails half way, the
+        rest is retried and nothing already stored is stored again."""
         for ev in events:
             try:
                 self._write([ev], {})
@@ -495,10 +645,18 @@ class Database:
                 raise
             except Exception as exc:
                 self.report(f"unexpected {type(exc).__name__}", lost=1)
+            self._written(1, {})
+        self._write([], health)
+        self._written(0, health)
 
     def _flush_unless_resting(self) -> None:
-        if time.monotonic() >= self._next_try:
-            self.flush()
+        if time.monotonic() < self._next_try:
+            return
+        with self._lock:
+            # Asked again: whoever held the lock may have just found the database busy, and
+            # each thread waiting its turn to find out the same would hold up capture.
+            if time.monotonic() >= self._next_try:
+                self.flush()
 
     def _start_timer(self) -> None:
         with self._queue_lock:
@@ -517,25 +675,28 @@ class Database:
 
     def _write(self, events: list[dict[str, Any]],
                health: dict[str, tuple[str, str, str]]) -> None:
+        repaired = False
         with self._writing() as conn:
             files: dict[tuple[str, str], list[dict[str, Any]]] = {}
             folders: dict[tuple[str, str], list[str]] = {}
             for ev in events:
-                at = _instant(ev.get("ts_wall"))
-                day = _text(day_of(ev.get("ts_wall")))
-                if not _is_countable_save(ev, at):
-                    self._put_event(conn, ev, day, at)
+                day, mark = _text(day_of(ev.get("ts_wall"))), fingerprint(ev)
+                if conn.execute("SELECT 1 FROM forgotten WHERE id = ?", (mark,)).fetchone():
                     continue
-                if not self._first_time(conn, ev, day):
+                if not is_countable_save(ev):
+                    repaired |= bool(self._put_event(conn, ev, day,
+                                                     _instant(ev.get("ts_wall"))))
                     continue
-                path = _text(ev["payload"]["path"])
-                if is_noise_event(ev["payload"]):
-                    folder = path.replace("\\", "/").rpartition("/")[0]
+                if not conn.execute("INSERT OR IGNORE INTO save_ids VALUES (?, ?)",
+                                    (mark, day)).rowcount:
+                    continue
+                folder = folder_of(ev)
+                if folder is not None:
                     folders.setdefault((day, folder), []).append(ev["ts_wall"])
                 else:
-                    files.setdefault((day, path), []).append(ev)
+                    files.setdefault((day, _text(ev["payload"]["path"])), []).append(ev)
             for (day, path), saves in files.items():
-                self._put_file(conn, day, path, saves)
+                repaired |= self._put_file(conn, day, path, saves)
             for (day, folder), times in folders.items():
                 self._put_folder(conn, day, folder, times)
             for source, (status, detail, now) in health.items():
@@ -545,6 +706,9 @@ class Database:
                     " since = iif(status = :status AND detail = :detail, since, :now),"
                     " status = :status, detail = :detail, updated = :now",
                     {"source": source, "status": status, "detail": detail, "now": now})
+        if repaired:
+            self._warning = _REPAIRED
+            self._say(_REPAIRED)
 
     @contextmanager
     def _writing(self) -> Iterator[sqlite3.Connection]:
@@ -564,51 +728,106 @@ class Database:
 
     @staticmethod
     def _put_event(conn: sqlite3.Connection, ev: dict[str, Any], day: str,
-                   at: float | None) -> None:
+                   at: float | None) -> bool:
+        """True when it took the place of a damaged record."""
         eid = _text(ev.get("event_id") or "") or None       # NULL never clashes
         row = (day, _text(ev.get("type") or ""), at, _dump(ev), eid)
         old = conn.execute("SELECT body FROM events WHERE event_id = ?", (eid,)).fetchone()
         if old is None:
             conn.execute("INSERT INTO events (day, type, ts, body, event_id)"
                          " VALUES (?, ?, ?, ?, ?)", row)
-        elif _prefer(ev, _load(old[0])):
+            return False
+        stored = _load_event(old[0])
+        if stored is None or _prefer(ev, stored):
             conn.execute("UPDATE events SET day = ?, type = ?, ts = ?, body = ?"
                          " WHERE event_id = ?", row)
-
-    @staticmethod
-    def _first_time(conn: sqlite3.Connection, ev: dict[str, Any], day: str) -> bool:
-        eid = ev.get("event_id")
-        if not eid:
-            return True
-        digest = hashlib.blake2b(_text(eid).encode("utf-8"), digest_size=8).digest()
-        return conn.execute("INSERT OR IGNORE INTO save_ids VALUES (?, ?)",
-                            (digest, day)).rowcount == 1
+        return stored is None
 
     @staticmethod
     def _put_file(conn: sqlite3.Connection, day: str, path: str,
-                  saves: list[dict[str, Any]]) -> None:
-        old = conn.execute("SELECT saves, spans, last_event FROM file_days"
-                           " WHERE day = ? AND path = ?", (day, path)).fetchone()
-        count, spans = (old[0], _load(old[1])) if old else (0, [])
-        for ev in saves:
-            spans = _add_save(spans, ev["ts_wall"],
-                              str(ev["payload"].get("action") or "modified"))
-        last = max(saves + ([_load(old[2])] if old else []),
-                   key=lambda e: (_instant(e.get("ts_wall")) or 0.0,
-                                  str(e.get("event_id") or "")))
+                  saves: list[dict[str, Any]]) -> bool:
+        """True when the record there was damaged. Its count is kept, its times are not."""
+        found = conn.execute("SELECT saves, spans, last_event FROM file_days"
+                             " WHERE day = ? AND path = ?", (day, path)).fetchone()
+        old = FileRow(found[0], _load_spans(found[1]), _load_event(found[2])) if found else None
+        new = _merge_file(old, saves)
         conn.execute("INSERT OR REPLACE INTO file_days VALUES (?, ?, ?, ?, ?)",
-                     (day, path, count + len(saves), _dump(spans), _dump(last)))
+                     (day, path, new.saves, _dump(new.spans), _dump(new.last)))
+        return old is not None and (old.spans is None or old.last is None)
 
     @staticmethod
     def _put_folder(conn: sqlite3.Connection, day: str, folder: str,
                     times: list[str]) -> None:
-        old = conn.execute("SELECT saves, first, last FROM folder_counts"
-                           " WHERE day = ? AND folder = ?", (day, folder)).fetchone()
-        every = times + ([old[1], old[2]] if old else [])
+        found = conn.execute("SELECT saves, first, last FROM folder_counts"
+                             " WHERE day = ? AND folder = ?", (day, folder)).fetchone()
         conn.execute("INSERT OR REPLACE INTO folder_counts VALUES (?, ?, ?, ?, ?)",
-                     (day, folder, (old[0] if old else 0) + len(times),
-                      min(every, key=lambda t: (_instant(t) or 0.0, t)),
-                      max(every, key=lambda t: (_instant(t) or 0.0, t))))
+                     (day, folder, *_merge_folder(FolderRow(*found) if found else None, times)))
+
+    # -- removing ----------------------------------------------------------- #
+    @contextmanager
+    def editing(self) -> Iterator["Database"]:
+        """One transaction for reading and changing what is stored, so nothing arrives in
+        between. Raises ``StoreError``; then nothing was changed."""
+        with self._writing():
+            yield self
+
+    def remember_forgotten(self, marks: Iterable[bytes]) -> None:
+        with self._writing_already() as conn:
+            conn.executemany("INSERT OR IGNORE INTO forgotten VALUES (?)",
+                             [(m,) for m in marks])
+
+    def remove_events(self, rows: Iterable[int], ids: Iterable[str] = ()) -> None:
+        """By row, and by event id for copies stored under another day."""
+        with self._writing_already() as conn:
+            conn.executemany("DELETE FROM events WHERE id = ?", [(r,) for r in rows])
+            conn.executemany("DELETE FROM events WHERE event_id = ?",
+                             [(_text(i),) for i in ids])
+
+    def set_file(self, day: str, path: str, row: FileRow | None) -> None:
+        """Replace one file's record for a day, or remove it."""
+        with self._writing_already() as conn:
+            conn.execute("DELETE FROM file_days WHERE day = ? AND path = ?", (day, path))
+            if row is not None:
+                conn.execute("INSERT INTO file_days VALUES (?, ?, ?, ?, ?)",
+                             (day, path, row.saves, _dump(row.spans), _dump(row.last)))
+
+    def remove_folder(self, day: str, folder: str) -> None:
+        with self._writing_already() as conn:
+            conn.execute("DELETE FROM folder_counts WHERE day = ? AND folder = ?",
+                         (day, folder))
+
+    def remove_day(self, day: str) -> None:
+        """Everything captured on a day. What was forgotten stays on record as forgotten."""
+        with self._writing_already() as conn:
+            for table in ("events", "file_days", "folder_counts", "save_ids"):
+                conn.execute(f"DELETE FROM {table} WHERE day = ?", (day,))
+
+    @contextmanager
+    def _writing_already(self) -> Iterator[sqlite3.Connection]:
+        if self._conn is None or not self._conn.in_transaction:
+            raise StoreError("changes to stored data belong inside editing()")
+        yield self._conn
+
+    def clean_up(self) -> str:
+        """Make sure deleted text is in none of the database's files. Returns "" or what is
+        still in the way. ``secure_delete`` already overwrites it in place; this rewrites
+        the file without its empty pages and empties the write-ahead file, which still
+        holds earlier copies of the pages."""
+        deadline = time.monotonic() + self.busy_sec
+        with self._lock:
+            try:
+                conn = self._connect()
+                try:
+                    conn.execute("VACUUM")
+                except sqlite3.OperationalError:
+                    pass                    # busy or no room: overwritten in place already
+                while conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                    if time.monotonic() >= deadline:
+                        return "another program is still reading the database"
+                    time.sleep(0.05)
+            except (sqlite3.Error, StoreError) as exc:
+                return str(_translate(exc) if isinstance(exc, sqlite3.Error) else exc)
+        return ""
 
     def save_source_health(self, states: dict[str, tuple[str, str]], *,
                            now: str | None = None) -> None:
@@ -685,7 +904,7 @@ class Database:
     def _conn_for_read(self) -> sqlite3.Connection:
         return self._connect()
 
-    def _rows(self, sql: str, args: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+    def _rows(self, sql: str, args: Any = ()) -> list[tuple[Any, ...]]:
         with self._lock:
             try:
                 return self._conn_for_read().execute(sql, args).fetchall()
@@ -734,6 +953,78 @@ class Database:
             "SELECT folder, saves, first, last FROM folder_counts"
             " WHERE day = ? ORDER BY folder", (day,))]
 
+    # What ``Captured`` and ``forget`` read. A damaged record comes back as None instead of
+    # raising, so it costs only itself.
+    def day_rows(self, day: str) -> DayRows:
+        return DayRows(
+            [(row, eid, _load_event(body)) for row, eid, body in self._rows(
+                "SELECT id, event_id, body FROM events WHERE day = ? ORDER BY id", (day,))],
+            {path: FileRow(saves, _load_spans(spans), _load_event(last))
+             for path, saves, spans, last in self._rows(
+                "SELECT path, saves, spans, last_event FROM file_days"
+                " WHERE day = ? ORDER BY path", (day,))},
+            {folder: FolderRow(*row) for folder, *row in self._rows(
+                "SELECT folder, saves, first, last FROM folder_counts"
+                " WHERE day = ? ORDER BY folder", (day,))})
+
+    def known(self, events: list[dict[str, Any]]) -> Known:
+        """What the database already has of ``events``."""
+        def among(sql: str, values: list[Any]) -> Iterator[tuple[Any, ...]]:
+            for i in range(0, len(values), 500):
+                part = values[i:i + 500]
+                yield from self._rows(sql + f" IN ({','.join('?' * len(part))})", tuple(part))
+
+        marks = list({fingerprint(ev) for ev in events})
+        ids = list({_text(ev["event_id"]) for ev in events
+                    if ev.get("event_id") and not is_countable_save(ev)})
+        return Known(
+            dict(among("SELECT event_id, day FROM events WHERE event_id", ids)),
+            {r[0] for r in among("SELECT id FROM save_ids WHERE id", marks)},
+            {r[0] for r in among("SELECT id FROM forgotten WHERE id", marks)})
+
+    def snapshot(self, day: str, lines: list[dict[str, Any]]) -> tuple[DayRows, Known]:
+        """``day_rows`` and ``known`` as of one moment, so an event stored between the two
+        cannot be missing from both."""
+        with self._lock:
+            if self._conn_for_read().in_transaction:
+                return self.day_rows(day), self.known(lines)
+            self._rows("BEGIN")
+            try:
+                return self.day_rows(day), self.known(lines)
+            finally:
+                if self._conn is not None and self._conn.in_transaction:
+                    self._conn.execute("COMMIT")
+
+    def diff_refs(self) -> set[str]:
+        """Every hash in a record that names an old diff file."""
+        return {m.decode("ascii") for (body,) in self._rows(
+                    "SELECT body FROM events WHERE instr(body, '\"diff_ref\"') UNION ALL"
+                    " SELECT last_event FROM file_days WHERE instr(last_event, '\"diff_ref\"')")
+                for m in _SHA256.findall(body.encode("utf-8"))}
+
+    def day_size(self, day: str) -> int:
+        """Bytes of captured data for a day; changes whenever the day does."""
+        return int(self._rows(
+            "SELECT (SELECT coalesce(sum(length(body)), 0) FROM events WHERE day = :d)"
+            " + (SELECT coalesce(sum(length(spans) + length(last_event) + saves), 0)"
+            "    FROM file_days WHERE day = :d)"
+            " + (SELECT coalesce(sum(saves), 0) FROM folder_counts WHERE day = :d)",
+            {"d": day})[0][0])
+
+    def is_forgotten(self, ev: dict[str, Any]) -> bool:
+        """For the bus, before it writes the day file. Any doubt means no: recording
+        something twice is a smaller fault than not recording it."""
+        if time.monotonic() < self._next_try or not self._lock.acquire(timeout=0.25):
+            return False
+        try:
+            return bool(self._rows("SELECT 1 FROM forgotten WHERE id = ?", (fingerprint(ev),)))
+        except StoreError as exc:
+            self._next_try = time.monotonic() + self.retry_sec
+            self.report(str(exc))
+            return False
+        finally:
+            self._lock.release()
+
     def day_results(self) -> dict[str, dict[str, Any]]:
         return {day: _load(rec) for day, rec in self._rows(
             "SELECT day, record FROM day_results ORDER BY day")}
@@ -753,6 +1044,201 @@ class Database:
 def open_reader(path: str | Path) -> Database:
     """A connection that cannot write, for everything that only shows or reads data."""
     return Database(path, readonly=True)
+
+
+# --------------------------------------------------------------------------- #
+# Reading a day from both places
+# --------------------------------------------------------------------------- #
+# Only the latest save of a file is kept whole, so what was read from its commit or diff
+# belongs to the span that save is in and to no other.
+_OF_ONE_SAVE = ("diff_digest", "diff_ref", "diff_lines", "diff_truncated", "body")
+
+
+def file_events(day: str, path: str, row: FileRow) -> Iterator[dict[str, Any]]:
+    """A file's day as one FILE_CHANGE per span: ``ts_wall`` is when it started, ``until``
+    when it ended, ``saves`` how many, ``actions`` how many of each."""
+    last = row.last or {"type": "FILE_CHANGE", "payload": {}}
+    at = _instant(last.get("ts_wall"))
+    for start, end, actions in row.spans or []:
+        payload = dict(last.get("payload") or {})
+        action = payload.get("action")
+        if at is None or not (_instant(start) or 0) <= at <= (_instant(end) or 0):
+            payload = {k: v for k, v in payload.items() if k not in _OF_ONE_SAVE}
+            action = next(iter(actions)) if len(actions) == 1 else "modified"
+        payload.update(path=path, action=action or "modified", saves=sum(actions.values()),
+                       actions=actions, until=end)
+        yield {**last, "event_id": _summary_id(day, path, start), "ts_wall": start,
+               "payload": payload}
+
+
+def folder_event(day: str, folder: str, row: FolderRow) -> dict[str, Any]:
+    return {"event_id": _summary_id(day, folder, "folder"), "ts_wall": row.first,
+            "type": "FILE_CHANGE", "source": {"kind": "fs", "adapter": "fs_git"},
+            "trust": "validated",
+            "payload": {"path": folder or ".", "action": "modified", "generated": True,
+                        "folder": True, "saves": row.saves, "until": row.last}}
+
+
+def _summary_id(*parts: str) -> str:
+    return "saves-" + hashlib.blake2b("\0".join(parts).encode("utf-8", "replace"),
+                                      digest_size=8).hexdigest()
+
+
+def _combine(day: str, lines: list[dict[str, Any]], rows: DayRows,
+             known: Known) -> tuple[list[dict[str, Any]], int]:
+    """``(events, damaged records nothing made up for)``. The reader's rule; see
+    ``Captured``. The order is the day file's, then whatever only the database has."""
+    stored = {eid: ev for _, eid, ev in rows.events if eid and ev is not None}
+    loose = Counter(_dump(ev) for _, eid, ev in rows.events if not eid and ev is not None)
+    unreadable = {eid for _, eid, ev in rows.events if ev is None}
+    broken = {path for path, row in rows.files.items() if row.spans is None or row.last is None}
+    out: list[dict[str, Any]] = []
+    place: dict[str, int] = {}
+    seen: set[bytes] = set()
+    files: dict[str, list[dict[str, Any]]] = {}
+    folders: dict[str, list[str]] = {}
+    for ev in lines:
+        mark = fingerprint(ev)
+        if mark in known.forgotten:
+            continue
+        if is_countable_save(ev):
+            path = _text(ev["payload"]["path"])
+            if mark in seen or (mark in known.counted and path not in broken):
+                continue
+            seen.add(mark)
+            folder = folder_of(ev)
+            if folder is not None:
+                folders.setdefault(folder, []).append(ev["ts_wall"])
+            else:
+                files.setdefault(path, []).append(ev)
+            continue
+        if not ev.get("event_id"):
+            loose[_dump(ev)] -= 1           # the same one, not another
+            out.append(ev)
+            continue
+        eid = _text(ev["event_id"])
+        if eid in place:
+            if _prefer(ev, out[place[eid]]):
+                out[place[eid]] = ev
+        elif eid in stored or eid not in known.stored or eid in unreadable:
+            place[eid] = len(out)
+            out.append(stored[eid] if eid in stored and not _prefer(ev, stored[eid]) else ev)
+    for _, eid, ev in rows.events:
+        if ev is None:
+            continue
+        if eid:
+            if eid not in place:
+                out.append(ev)
+        elif loose[_dump(ev)] > 0:
+            loose[_dump(ev)] -= 1
+            out.append(ev)
+    damaged = len([1 for _, eid, ev in rows.events if ev is None and eid not in place])
+    for path in sorted(files.keys() | rows.files.keys()):
+        row = rows.files.get(path)
+        if path in broken:
+            damaged += len(files.get(path, [])) < row.saves
+            row = None
+        if path in files:
+            row = _merge_file(row, files[path])
+        if row is not None:
+            out.extend(file_events(day, path, row))
+    for folder in sorted(folders.keys() | rows.folders.keys()):
+        row = rows.folders.get(folder)
+        if folder in folders:
+            row = _merge_folder(row, folders[folder])
+        out.append(folder_event(day, folder, row))
+    return out, damaged
+
+
+def database_beside(events_dir: Path | str) -> Path | None:
+    """The database that belongs to a folder of day files. Only a data folder's own
+    ``events`` folder has one: a copy of a day file somewhere else is read as it is."""
+    folder = Path(events_dir)
+    return folder.parent / DB_NAME if folder.name == "events" else None
+
+
+class Captured:
+    """Everything captured, whichever of the two places holds it. For every reader.
+
+    **The rule.** A day is what the database holds for it, plus every line of its day file
+    the database does not know, minus everything forgotten.
+
+    - An event is known when its id is stored, a save when its fingerprint is among those
+      already counted. Where both hold a copy of an event, ``timeline._prefer`` picks.
+    - An event without an id is known by its whole content, and as often as it was stored.
+    - A damaged database record counts as not there, so the day file's copy is used. If
+      there is none it is counted as damaged, like a damaged line.
+    - File saves always come back as spans and counts, wherever they were read from, so a
+      day looks the same before and after it is imported.
+    - A database that cannot be used leaves the day files alone, and ``problem`` says so.
+
+    A day is named by the path its day file has or would have, so callers that already
+    handle day files need nothing else. Days that exist only in the database are included.
+    """
+
+    def __init__(self, events_dir: Path | str) -> None:
+        self.events_dir = Path(events_dir)
+        self.problem = ""
+        path = database_beside(self.events_dir)
+        self._db = open_reader(path) if path is not None and path.exists() else None
+
+    def __enter__(self) -> "Captured":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._db is not None:
+            self._db.close()
+
+    def _ask(self, what: Callable[[Database], Any]) -> Any:
+        """The database's answer, or None when there is none to be had."""
+        if self._db is None:
+            return None
+        try:
+            return what(self._db)
+        except StoreError as exc:
+            self.problem = f"the database could not be read: {exc}"
+            return None
+
+    def paths(self) -> list[Path]:
+        """Every day there is, oldest first, as the path of its day file."""
+        found = set(self.events_dir.glob("*.jsonl"))
+        found |= {self.events_dir / f"{day}.jsonl" for day in self._ask(Database.days) or []}
+        return sorted(found)
+
+    def read(self, path: Path | str) -> tuple[list[dict[str, Any]], int]:
+        """``(events, damaged count)`` for one day. ``OSError`` when nothing holds it."""
+        day = Path(path).stem
+        lines: list[dict[str, Any]] = []
+        damaged, missing = 0, None
+        try:
+            lines, damaged = read_day(path)
+        except OSError as exc:
+            missing = exc
+        rows, known = self._ask(lambda db: db.snapshot(day, lines)) or (
+            DayRows([], {}, {}), Known({}, set(), set()))
+        if missing is not None:
+            if rows.empty:
+                raise missing
+            if not isinstance(missing, FileNotFoundError):
+                self.problem = f"the day file {Path(path).name} could not be read"
+        events, more = _combine(day, lines, rows, known)
+        return events, damaged + more
+
+    def size(self, path: Path | str) -> int:
+        """How big a day is; a different number means the day changed. 0 when unknown."""
+        try:
+            return Path(path).stat().st_size
+        except OSError:
+            return self._ask(lambda db: db.day_size(Path(path).stem)) or 0
+
+
+def read_captured(path: Path | str) -> tuple[list[dict[str, Any]], int]:
+    """``Captured.read`` for one day on its own."""
+    with Captured(Path(path).parent) as captured:
+        return captured.read(path)
 
 
 class SendLog:

@@ -285,6 +285,7 @@ color:var(--mut);border-left:3px solid var(--grey);padding-left:8px}
 border:1px solid var(--bd);border-radius:8px;padding:8px 14px}
 .btn:hover{border-color:var(--acc)}.btn.primary{background:var(--acc);color:#0b0e14;
 border-color:var(--acc);font-weight:600}.btn.warn{border-color:var(--amber)}
+.problem{border:1px solid var(--amber);border-radius:8px;padding:8px 12px;margin:0 0 14px}
 .controls{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
 .controls form{display:inline;margin:0}
 .ask form{display:flex;gap:8px;margin:.4em 0 0}
@@ -417,6 +418,9 @@ letter-spacing:.04em;margin:10px 0 .3em}
 def render_page(title: str, body: str, *, projects: list[tuple[str, str]],
                 active: str = "", status: dict[str, Any] | None = None) -> str:
     badge_cls, badge_lbl = status_badge(status)
+    problem = store.problem_line(status) if badge_cls != "off" else ""
+    if problem:
+        body = f'<div class=problem role=status>{html.escape(problem)}</div>{body}'
     proj_links = "".join(
         f'<a href="/project/{html.escape(pid, quote=True)}"'
         f' class="{"active" if active == pid else ""}">{html.escape(name)}</a>'

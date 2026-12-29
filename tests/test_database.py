@@ -20,12 +20,12 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from throughlog import ownerfile, store  # noqa: E402
+from throughlog import ownerfile, server, store, tray  # noqa: E402
 from throughlog.bus import EventBus  # noqa: E402
 from throughlog.capture import Supervisor  # noqa: E402
 from throughlog.privacy.allowlist import Allowlist  # noqa: E402
 from throughlog.schema import (  # noqa: E402
-    FILE_CHANGE, FOCUS_SESSION, SHELL_COMMAND, make_event)
+    FILE_CHANGE, FOCUS_SESSION, SHELL_COMMAND, make_event, now_iso)
 
 REPO = "C:/Users/dev/Desktop/projects/throughlog"
 T0 = datetime(2026, 6, 24, 10, 0, tzinfo=timezone(timedelta(hours=3)))
@@ -552,6 +552,17 @@ class Bus(Case):
         status = json.loads((self.dir / "daemon_status.json").read_text("utf-8"))
         self.assertIn("database", status["errors"])
         self.assertEqual(status["stats"]["database"]["pending"], 5)
+        page = server.render_page("Home", "<p>body</p>", projects=[], status=status)
+        self.assertIn("Database problem: ", page)
+        self.assertIn("Database problem: ", tray.problem_line(status))
+
+    def test_a_database_warning_is_shown_and_escaped(self) -> None:
+        status = {"alive": True, "heartbeat": now_iso(),
+                  "stats": {"database": {"warning": "others can read <it>"}}}
+        self.assertIn("Database warning: others can read &lt;it&gt;",
+                      server.render_page("Home", "", projects=[], status=status))
+        self.assertIn("others can read", tray.problem_line(status))
+        self.assertEqual(tray.problem_line({"stats": {}}), "")
 
     def test_an_unexpected_failure_in_the_database_code_stops_nothing(self) -> None:
         db = self.db()

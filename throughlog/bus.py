@@ -93,6 +93,10 @@ class EventBus:
             for r in result.privacy.redactions:
                 self.redactions[r] += 1
 
+        if self._was_forgotten(result):
+            self.dropped["forgotten"] += 1
+            return False
+
         self._write(day_of(result.ts_wall), result.to_json())
         self.written += 1
         if self.store is not None:
@@ -101,6 +105,14 @@ class EventBus:
             except Exception as exc:    # the event is already safe in the day file
                 self.store.report(f"unexpected {type(exc).__name__}", lost=1)
         return True
+
+    def _was_forgotten(self, event: NormalizedEvent) -> bool:
+        """A copy of something the user asked to forget must not land again."""
+        try:
+            return self.store is not None and self.store.is_forgotten(event.to_dict())
+        except Exception as exc:        # when in doubt, record it
+            self.store.report(f"unexpected {type(exc).__name__}")
+            return False
 
     def _write(self, date_key: str, line: str) -> None:
         with self._lock:
