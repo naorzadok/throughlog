@@ -87,6 +87,7 @@ sources/ (adapters) ─► privacy/gate ─► timeline (reconcile) ─► data/
 | `tl adopt --path DIR` | **Track a project after the fact and get its history back**: replay its git commits, then re-synthesize the affected days so focus time already captured gets attributed. |
 | `tl retention` | Report what raw capture data has aged past the 90-day window (and what it would free). Reports by default; deleting needs `--purge --yes`, or one consent with `--allow-auto`. `journal/` is never purged. |
 | `tl forget` | **Change your mind after the fact**: permanently remove already-captured events by time window (`--last 1h`, `--since 14:00`, `--date`), by app, by any text in the payload, or by project. Always previews what it will delete and asks before touching anything. |
+| `tl defaults` | After an upgrade: list new defaults your settings file does not use yet, and apply only the ones you name. |
 | `tl serve` | A stdlib local **dashboard** over the journal: overview, per-project pages, reconciled timeline, live-capture status. (`tl up` = this + capture + write access.) |
 | `tl shortcut create` | Create a double-clickable desktop + Start-menu launcher for `tl up` (Windows). |
 | `tl capture` / `tray` | Live capture supervisor (Windows/macOS/Linux), optionally behind a tray icon. |

@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from throughlog import diskcrypt, keystore, retention, store
+from throughlog import diskcrypt, keystore, retention, store, upgrade
 from throughlog.timeline import save_count
 from throughlog.config import BASE_DIR, data_dir, load_config, load_projects
 from throughlog.safejson import UnreadableFile
@@ -1509,7 +1509,7 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
                   automation: dict[str, Any] | None = None, saved: str = "",
                   added: str = "", error: str = "", note: str = "",
                   untracked: list[Any] | None = None, recovered: int = 0,
-                  inventory: Any | None = None) -> str:
+                  inventory: Any | None = None, new_defaults_html: str = "") -> str:
     """The settings screen: LLM, privacy toggles, automation (autostart + nightly
     synthesis), and a merge-only project adder. The API key is write-only — never
     rendered back, only a "set" hint.
@@ -1522,6 +1522,9 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
     syn = cfg.get("synthesis") or {}
     ini = cfg.get("init") or {}
     ret = cfg.get("retention") or {}
+    # A form has to show what the code does now, or saving it would change a setting the
+    # user never touched. Without a file, the first save starts from the shipped defaults.
+    new_file = not cfg
 
     def _t(v: Any) -> str:
         return html.escape("" if v is None else str(v), quote=True)
@@ -1562,7 +1565,7 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         key_note += (f" It is plain text there. Run `tl key move`, or save the key again, "
                      f"to keep it in {keystore.CREDENTIALS}.")
 
-    parts = ["<h1>Settings</h1>", banner]
+    parts = ["<h1>Settings</h1>", banner, new_defaults_html]
 
     # -- LLM (cloud / advanced) --
     from throughlog.llm.client import _derive_mode
@@ -1641,9 +1644,9 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         + _checkbox("diff_digest",
                     "Record what changed in each commit: +/- line counts and the names "
                     "of the functions touched (never a line of code)",
-                    bool(priv.get("diff_digest", True))) +
+                    bool(priv.get("diff_digest", new_file))) +
         _checkbox("commit_body", "Keep the body of commit messages",
-                  bool(priv.get("commit_body", True))) +
+                  bool(priv.get("commit_body", new_file))) +
         f'<span class="fld"><label for="diff_max_lines">Max diff lines</label>'
         f'<input type="number" id="diff_max_lines" name="diff_max_lines" '
         f'value="{_t(priv.get("diff_max_lines", 400))}"></span>'
@@ -1692,7 +1695,7 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
                       ("16000", "Large — ~16k tokens (capable models)"),
                       ("200000", "Maximum — feed everything raw (big-context models)"),
                       ("0", "Legacy — condense very large days")]
-    budget_cur = str(syn.get("max_input_tokens", "auto")).strip().lower()
+    budget_cur = str(syn.get("max_input_tokens", "auto" if new_file else 0)).strip().lower()
     if budget_cur not in {v for v, _ in budget_presets}:
         budget_cur = "auto"
     # Every preset above "auto" is larger than a typical local window, and picking one that
@@ -1735,7 +1738,7 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
                 str(syn.get("summary_cadence", "off")).lower(),
                 [("off", "Off"), ("weekly", "Weekly"), ("monthly", "Monthly")]) +
         _checkbox("skip_unchanged", "Skip re-synthesizing unchanged projects "
-                  "(saves LLM calls on re-runs)", bool(syn.get("skip_unchanged", False))) +
+                  "(saves LLM calls on re-runs)", bool(syn.get("skip_unchanged", True))) +
         '<button class="btn primary">Save journal settings</button></form></section>'
     )
 
@@ -2151,6 +2154,13 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
             except Exception:
                 return ""
 
+        def _new_defaults(self, build: Any) -> str:
+            """The notice about new defaults. It never fails the page it is on."""
+            try:
+                return build(upgrade.current())
+            except Exception:
+                return ""
+
         def _render_overview(self, *, question: str = "", ans_html: str = "") -> None:
             projects_nav = discover_projects(journal_dir, registry)
             controls = control_bar_html(
@@ -2160,7 +2170,9 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                                    and capture_is_live(data_dir_path)),
                 synth_status=self._synth_status())
             ask = ask_box_html(token, question=question, answer_html=ans_html)
-            body = overview_html(journal_dir, projects_nav, controls_html=controls,
+            body = overview_html(journal_dir, projects_nav,
+                                 controls_html=self._new_defaults(upgrade.banner_html)
+                                 + controls,
                                  chart_svg=self._chart_svg(), ask_html=ask,
                                  data_dir_path=data_dir_path)
             self._page("Overview", body, active="overview")
@@ -2184,7 +2196,10 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                                      saved=saved, added=added, error=error, note=note,
                                      untracked=untracked_work(data_dir_path, cfg, plist),
                                      recovered=recovered,
-                                     inventory=capture_inventory(data_dir_path)),
+                                     inventory=capture_inventory(data_dir_path),
+                                     new_defaults_html=self._new_defaults(
+                                         lambda n: upgrade.card_html(
+                                             n, cfg, _hidden_token(token)))),
                        active="settings", code=code)
 
         # -- GET ------------------------------------------------------------ #
@@ -2314,13 +2329,26 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                         patch["max_requests_per_min"] = int(rpm)
                     key = field("api_key").strip()
                     appconfig.update_llm(patch)
+                    old_copy = bool(key) and appconfig.has_key_in_file()
                     # Blank keeps the existing key.
                     problem = appconfig.save_key(key) if key else ""
                     if problem:
                         self._render_settings(note="Saved model settings. The key is plain "
                                                    f"text in config.json: {problem}.")
+                    elif old_copy:
+                        self._render_settings(note="Saved model settings. "
+                                                   + appconfig.OLD_KEY_ERASED)
                     else:
                         self._redirect("/settings?saved=model")
+                elif path == "/settings/defaults":
+                    if field("action") == "apply":
+                        chosen = upgrade.apply(form.get("use", []))
+                        self._render_settings(note=upgrade.applied_message(chosen))
+                    elif field("action") == "dismiss":
+                        upgrade.dismiss()
+                        self._render_settings(note=upgrade.DISMISSED)
+                    else:
+                        raise ValueError("Nothing was changed. Use one of the buttons.")
                 elif path == "/settings/local/use":
                     self._handle_local_use(field("choice").strip())
                 elif path == "/settings/local/pull":

@@ -54,6 +54,14 @@ ALLOWED_SYNTHESIS = frozenset({"write_entries", "entry_period", "summary_cadence
 # synthesis-day picker. Enforced by update_project_synthesis so a bad value can't land.
 SYNTHESIS_DAYS = frozenset({"daily", "mon", "tue", "wed", "thu", "fri", "sat", "sun"})
 ALLOWED_INIT = frozenset({"llm_enrich"})
+# What the offer of new defaults (upgrade.py) may write: never a key, where prompts may
+# go, what may be observed, or the agreement to automatic deletion.
+_OFFERABLE = {
+    "llm": ALLOWED_LLM - {"api_key", "mode", "provider", "base_url"},
+    "privacy": ALLOWED_PRIVACY - {"allowlist_extra"},
+    "retention": ALLOWED_RETENTION - {"auto_delete_agreed"},
+    "synthesis": ALLOWED_SYNTHESIS,
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -93,6 +101,24 @@ def update_config_section(section: str, patch: dict[str, Any], *,
     return cfg
 
 
+def apply_defaults(patches: dict[str, dict[str, Any]], *, version: int | None = None,
+                   config_path: str | Path | None = None) -> None:
+    """Write the new defaults the user chose, and ``version`` as the last notice they have
+    answered, in one save. Refuses a key that may not be offered rather than skipping it."""
+    for section, patch in patches.items():
+        refused = set(patch) - _OFFERABLE.get(section, frozenset())
+        if refused:
+            raise ValueError(f"Not a default that can be applied: {section}."
+                             + ", ".join(sorted(refused)))
+    path = Path(config_path) if config_path else cfgmod.CONFIG_PATH
+    cfg = _load_config_or_seed(path)
+    for section, patch in patches.items():
+        cfg[section] = {**(cfg.get(section) or {}), **patch}
+    if version is not None:
+        cfg["settings_version"] = version
+    safejson.write_atomic(path, cfg)
+
+
 def update_llm(patch: dict[str, Any], *,
                config_path: str | Path | None = None) -> dict[str, Any]:
     """Write the LLM section. ``mode`` is enum-validated here (the guarded chokepoint) so a
@@ -102,6 +128,16 @@ def update_llm(patch: dict[str, Any], *,
         raise ValueError(f"llm.mode must be one of {sorted(LLM_MODES)}, got {mode!r}")
     return update_config_section("llm", patch, allowed=ALLOWED_LLM,
                                  config_path=config_path)
+
+
+OLD_KEY_ERASED = (f"Your key is now in {keystore.CREDENTIALS}. The old copy in "
+                  "config.json was erased.")
+
+
+def has_key_in_file() -> bool:
+    """Whether ``config.json`` holds a key, so that erasing it can be said."""
+    config = safejson.read_object(cfgmod.CONFIG_PATH) or {}
+    return bool((config.get("llm") or {}).get("api_key"))
 
 
 def save_key(key: str, *, config_path: str | Path | None = None) -> str:

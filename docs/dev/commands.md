@@ -66,6 +66,8 @@ python -m throughlog.cli retention --allow-auto            # agree once to autom
 
 python -m throughlog.cli hook enable|disable|status claude-code|cursor [--scope user|project]
 python -m throughlog.cli key status|move|remove            # where the model key is kept (never shows it)
+python -m throughlog.cli defaults [status]                 # new defaults your config.json does not use; changes nothing
+python -m throughlog.cli defaults apply NAME [NAME ...]    # use the named ones; `defaults dismiss` keeps your settings
 python -m throughlog.cli setup                             # guided, one approval per step
 python -m throughlog.cli setup --plan                      # read-only: detected state + recommended steps
 ```

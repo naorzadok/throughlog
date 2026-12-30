@@ -60,6 +60,19 @@ Gitignored; copy from `config.example.json`. Settings of removed features (`capt
 
 The dashboard writes through `appconfig.py` only: guarded, atomic, known keys only, one `update_*` per section, enums validated server-side.
 
+### New defaults and `settings_version` (`throughlog/upgrade.py`)
+
+A default added to `config.example.json` never reaches an existing `config.json`, so the app names it and offers it.
+
+- **`settings_version` means "the user has answered every notice up to this version".** Missing or junk counts as the oldest. A newer one loads, shows nothing and is never lowered. Loading never writes it.
+- **What is offered**: a default whose key is missing (when the code then does something else), or whose value is one that an earlier `config.example.json` shipped. Any other value is the user's own and is never offered or overwritten. An identical value the user chose by hand cannot be told apart, so it is offered, never changed.
+- **Where**: the Overview (one line), a card in Settings, a tray menu line, stderr of every command, and `tl defaults`. The removed-settings notice is shown in the same places.
+- **Only `upgrade.apply` and `upgrade.dismiss` write**, both through `appconfig.apply_defaults`. It refuses a model key, where prompts go (`mode`, `provider`, `base_url`), `allowlist_extra` and `auto_delete_agreed`: an offer must never grant those.
+- **To add a default**: one `Default(...)` entry in `upgrade.DEFAULTS`, the same value in `config.example.json`, and the key in the matching `ALLOWED_*` set. If the current `VERSION` was already released, give the entry the next number in `since` and raise `settings_version` in the example. Write `warning` when it sends more out or deletes anything. When a setting is removed, raise `REMOVED_SINCE` the same way.
+- **A Settings form shows what the code does when a key is missing**, not the shipped default. Otherwise saving the form would turn a default on without a word.
+
+### Sections
+
 - **`llm`**: the key resolves as inline `llm.api_key`, then Windows Credential Manager, then `$OPENROUTER_API_KEY` (`keystore.find_key`). Default model `nvidia/nemotron-3-super-120b-a12b:free`. With no key the pipeline runs deterministically, prints a notice and behaves like `--no-llm`. Other keys are covered in [llm.md](llm.md).
 - **`synthesis`** (all toggles editable in Settings, `appconfig.update_synthesis`):
   - `run_window_days` (**3**): bounds a bare `tl synthesize`. The most important number here, because every automatic trigger takes it (`synthrun.window_days`). `0` means the whole corpus; junk resolves to the default, never to `0`.
