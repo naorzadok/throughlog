@@ -54,6 +54,30 @@ ALLOWED_SYNTHESIS = frozenset({"write_entries", "entry_period", "summary_cadence
 # synthesis-day picker. Enforced by update_project_synthesis so a bad value can't land.
 SYNTHESIS_DAYS = frozenset({"daily", "mon", "tue", "wed", "thu", "fri", "sat", "sun"})
 ALLOWED_INIT = frozenset({"llm_enrich"})
+# What the code does when a key is missing, for the keys a Settings form sends. A form
+# always sends every field, so a missing key that comes back with this value was not
+# touched. Writing it would look like the user's own choice and withdraw the offer of the
+# new default (upgrade.py).
+WITHOUT_KEY: dict[str, dict[str, Any]] = {
+    "llm": {"provider": "openrouter", "model_fallback": "", "reasoning_effort": "",
+            "max_requests_per_min": 0},
+    "privacy": {"diff_digest": False, "commit_body": False, "deny_sensitive_apps": True,
+                "app_denylist": [], "diff_max_lines": 400, "diff_max_bytes": 65536},
+    "retention": {"enabled": True, "raw_days": 90, "sidecar_days": 90,
+                  "auto_delete_agreed": ""},
+    "synthesis": {"write_entries": True, "skip_unchanged": True, "entry_period": "month",
+                  "summary_cadence": "off", "entry_batch": "day", "max_input_tokens": 0,
+                  "max_batch_days": 7},
+    "init": {"llm_enrich": False},
+}
+# What the offer of new defaults (upgrade.py) may write: never a key, where prompts may
+# go, what may be observed, or the agreement to automatic deletion.
+_OFFERABLE = {
+    "llm": ALLOWED_LLM - {"api_key", "mode", "provider", "base_url"},
+    "privacy": ALLOWED_PRIVACY - {"allowlist_extra"},
+    "retention": ALLOWED_RETENTION - {"auto_delete_agreed"},
+    "synthesis": ALLOWED_SYNTHESIS,
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -72,25 +96,64 @@ def _load_config_or_seed(path: Path) -> dict[str, Any]:
         return {}
 
 
+def settings_to_show() -> dict[str, Any]:
+    """What the Settings forms show: the file, or with no file the shipped defaults that
+    the first save starts from. Raises when the file cannot be read."""
+    return _load_config_or_seed(cfgmod.CONFIG_PATH)
+
+
 # --------------------------------------------------------------------------- #
 # Config writes (known keys only, unknown keys preserved)
 # --------------------------------------------------------------------------- #
+def _untouched(section: str, key: str, value: Any, current: dict[str, Any],
+               patch: dict[str, Any]) -> bool:
+    """Whether ``key`` is missing from the file and ``value`` is what the code does then."""
+    if key in current:
+        return False
+    if (section, key) == ("llm", "mode"):       # a missing mode follows the provider
+        from throughlog.llm.client import _derive_mode
+        before = str(current.get("provider") or "")
+        after = str(patch.get("provider") or before)
+        return _derive_mode(None, before) == _derive_mode(None, after) == value
+    known = WITHOUT_KEY.get(section, {})
+    return key in known and type(known[key]) is type(value) and known[key] == value
+
+
 def update_config_section(section: str, patch: dict[str, Any], *,
                           allowed: frozenset[str],
                           config_path: str | Path | None = None) -> dict[str, Any]:
     """Merge ``patch`` into ``config[section]`` for keys in ``allowed`` only, leaving
     every other key/section on disk intact, and atomically write the file. ``None``
     values in ``patch`` are ignored (lets the UI omit "leave unchanged" fields such
-    as a blank API-key box). Returns the full config that was written."""
+    as a blank API-key box), and so is a missing key that would only be given the value
+    the code already uses without it. Returns the full config that was written."""
     path = Path(config_path) if config_path else cfgmod.CONFIG_PATH
     cfg = _load_config_or_seed(path)
-    sect = dict(cfg.get(section) or {})
-    for key, value in patch.items():
-        if key in allowed and value is not None:
-            sect[key] = value
-    cfg[section] = sect
+    current = dict(cfg.get(section) or {})
+    changes = {k: v for k, v in patch.items() if k in allowed and v is not None
+               and not _untouched(section, k, v, current, patch)}
+    if changes:
+        cfg[section] = {**current, **changes}
     safejson.write_atomic(path, cfg)
     return cfg
+
+
+def apply_defaults(patches: dict[str, dict[str, Any]], *, version: int | None = None,
+                   config_path: str | Path | None = None) -> None:
+    """Write the new defaults the user chose, and ``version`` as the last notice they have
+    answered, in one save. Refuses a key that may not be offered rather than skipping it."""
+    for section, patch in patches.items():
+        refused = set(patch) - _OFFERABLE.get(section, frozenset())
+        if refused:
+            raise ValueError(f"Not a default that can be applied: {section}."
+                             + ", ".join(sorted(refused)))
+    path = Path(config_path) if config_path else cfgmod.CONFIG_PATH
+    cfg = _load_config_or_seed(path)
+    for section, patch in patches.items():
+        cfg[section] = {**(cfg.get(section) or {}), **patch}
+    if version is not None:
+        cfg["settings_version"] = version
+    safejson.write_atomic(path, cfg)
 
 
 def update_llm(patch: dict[str, Any], *,
@@ -102,6 +165,16 @@ def update_llm(patch: dict[str, Any], *,
         raise ValueError(f"llm.mode must be one of {sorted(LLM_MODES)}, got {mode!r}")
     return update_config_section("llm", patch, allowed=ALLOWED_LLM,
                                  config_path=config_path)
+
+
+OLD_KEY_ERASED = (f"Your key is now in {keystore.CREDENTIALS}. The old copy in "
+                  "config.json was erased.")
+
+
+def has_key_in_file() -> bool:
+    """Whether ``config.json`` holds a key, so that erasing it can be said."""
+    config = safejson.read_object(cfgmod.CONFIG_PATH) or {}
+    return bool((config.get("llm") or {}).get("api_key"))
 
 
 def save_key(key: str, *, config_path: str | Path | None = None) -> str:

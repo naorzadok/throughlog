@@ -24,7 +24,7 @@ Paths are in `throughlog/`; the files to read are in `docs/dev/`.
 - `commands.md`: `cli`, `onboard`, `adopt`, `setup_flow`, `ask`, `report`, `demo`, `hooks`, `agent_sdk`, `sources/github_pull`, root `integrations/`, `deploy`, `lock`, `nightly`, `tray`
 - `synthesis.md`: `schema`, `timeline`, `categorize`, `intent/`, `synthesize`, `synthrun`, `catchup`, `daystatus`, entry prompts, watermarks, run windows
 - `privacy-and-deletion.md`: `privacy/`, `forget`, `retention`, `purged`, `sources/agent_ingest`, privacy/retention settings, any new payload key or deletion
-- `storage-and-config.md`: `store`, `bus`, `safejson`, `ownerfile`, `config`, `appconfig`, example configs, reading events, new files or settings
+- `storage-and-config.md`: `store`, `bus`, `safejson`, `ownerfile`, `config`, `appconfig`, `upgrade`, example configs, reading events, new files or settings
 - `capture-sources.md`: `capture`, other `sources/`, `gitlog`
 - `derived-meaning.md`: `activity`, `sysproc`, `generated`, `blocks`, counting hours or files
 - `dashboard.md`: `server`, `journal_view`, Settings pages, journal headings

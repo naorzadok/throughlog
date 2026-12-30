@@ -40,6 +40,6 @@ A stdlib `urllib` POST to an OpenAI-compatible `/chat/completions` (OpenRouter b
 ## The key and the disk (`throughlog/keystore.py`, `throughlog/diskcrypt.py`)
 
 - **A saved key goes to Windows Credential Manager** (`appconfig.save_key`, used by Settings and `tl setup`). It is read back before the old copy in `config.json` is erased. Where the store is missing or refuses, the key goes to `config.json` and the reason is shown.
-- **An old inline key is moved only when asked**: by saving a key, or `tl key move`.
+- **An old inline key is moved only when asked**: by saving a key, or `tl key move`. Both say that the copy in `config.json` was erased.
 - **`keystore.system_store()` returns None under a test runner**, so no test can reach the real store. Tests patch it with a fake. Never print a key, or an error that carries one.
 - **Disk encryption is `on`, `off` or `unknown`**, shown by `tl setup --plan` and Settings. It comes from an undocumented shell property, because the official query needs an administrator. Only its two plain values are believed. Tests replace `diskcrypt._shell_property`.
