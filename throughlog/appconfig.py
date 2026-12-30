@@ -43,7 +43,8 @@ LLM_MODES = frozenset({"cloud", "local", "hybrid"})
 ALLOWED_PRIVACY = frozenset({"diff_max_lines", "diff_max_bytes",
                              "allowlist_extra", "ignore_globs",
                              "deny_sensitive_apps", "app_denylist",
-                             "diff_digest", "commit_body", "diffstat"})
+                             "diff_digest", "commit_body", "diffstat",
+                             "privacy_mode"})
 ALLOWED_RETENTION = frozenset({"enabled", "raw_days", "sidecar_days",
                                "auto_delete_agreed"})
 ALLOWED_SYNTHESIS = frozenset({"write_entries", "entry_period", "summary_cadence",

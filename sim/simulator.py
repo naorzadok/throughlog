@@ -254,6 +254,8 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
     from throughlog.privacy.diff_policy import DiffPolicy
 
     msgs: list[str] = []
+    from throughlog.categorize import title_rule
+
     allow = Allowlist(scn.get("allowlist", []), scn.get("remotes", []))
     out = Path(tempfile.mkdtemp(prefix="sal_sim_"))
     try:
@@ -269,6 +271,9 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
             app_policy = AppPolicy(enabled=bool(ap_spec.get("enabled", True)),
                                    processes=procs, titles=titles)
         bus = EventBus(out, allow, diff_policy=diff_policy, app_policy=app_policy)
+        if scn.get("privacy_mode"):
+            inside = title_rule(scn.get("projects", []))
+            bus.title_rule = lambda: inside
         for raw in scn.get("events", []):
             rec = dict(raw)
             rec.setdefault("schema_version", 2)

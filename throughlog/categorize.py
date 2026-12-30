@@ -26,15 +26,16 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, Mapping
 
 from throughlog.schema import (
-    NormalizedEvent, Attribution,
+    NormalizedEvent, Attribution, Source,
     FOCUS_SESSION, DEEP_WORK, FILE_CHANGE, GIT_COMMIT, NARRATION, CLIPBOARD,
     IDLE_START, IDLE_END, LONG_RUN, AGENT_REPORT, SHELL_COMMAND,
 )
 from throughlog import activity
 from throughlog.privacy.redactors import normalize_home_paths
+from throughlog.privacy.titles import Inside
 from throughlog.llm.client import LLMError, strip_reasoning
 from throughlog.llm.prompts import build_categorize_prompt
 
@@ -249,6 +250,17 @@ def signal_stack(ev: NormalizedEvent,
         return (None, best[1], "ambiguous_tie", f"tie between {names}")
 
     return best
+
+
+def title_rule(projects: list[dict[str, Any]]) -> Inside:
+    """Which windows belong to one of ``projects``, for ``privacy.titles``. A tie between
+    two projects is inside: it is their work, only whose is open."""
+    def inside(event_type: str, payload: Mapping[str, Any]) -> bool:
+        ev = NormalizedEvent(type=event_type, source=Source(kind="os", adapter=""),
+                             ts_wall="", payload=dict(payload))
+        pid, score, method, _ = signal_stack(ev, projects)
+        return method == "ambiguous_tie" or (pid is not None and score >= THRESHOLD)
+    return inside
 
 
 # --------------------------------------------------------------------------- #

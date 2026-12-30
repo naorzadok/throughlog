@@ -31,8 +31,9 @@ from throughlog.privacy.allowlist import Allowlist
 from throughlog.privacy.gate import gate as default_gate, Dropped
 from throughlog.privacy.app_policy import AppPolicy, DEFAULT_APP_POLICY
 from throughlog.privacy.diff_policy import DiffPolicy, DEFAULT_POLICY
+from throughlog.privacy.titles import Inside
 
-GateFn = Callable[[NormalizedEvent, Allowlist, DiffPolicy, AppPolicy],
+GateFn = Callable[[NormalizedEvent, Allowlist, DiffPolicy, AppPolicy, "Inside | None"],
                   "NormalizedEvent | Dropped"]
 
 
@@ -67,6 +68,9 @@ class EventBus:
         self.gate_fn = gate_fn
         self.diff_policy = diff_policy
         self.app_policy = app_policy
+        # Privacy mode: asked for every event, so switching it works at once. Answers None
+        # when it is off, else which windows belong to a tracked project.
+        self.title_rule: Callable[[], Inside | None] = lambda: None
         # Written beside the day files. They come first and do not depend on it.
         self.store = store
         self.written = 0
@@ -84,7 +88,8 @@ class EventBus:
 
     def emit(self, event: NormalizedEvent) -> bool:
         """Gate, then persist. Returns True if persisted, False if dropped."""
-        result = self.gate_fn(event, self.allowlist, self.diff_policy, self.app_policy)
+        result = self.gate_fn(event, self.allowlist, self.diff_policy, self.app_policy,
+                              self.title_rule())
         if isinstance(result, Dropped):
             self.dropped[result.reason] += 1
             return False

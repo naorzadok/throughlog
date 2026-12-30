@@ -1,0 +1,72 @@
+"""What is left of a window that belongs to no tracked project: its app and its time.
+
+A window title is the most personal thing ThroughLog captures and, outside a project, the
+least useful: "2 h in the browser" is all a work journal needs. This is the one rule for
+it, used by the gate in privacy mode, by the clean-up after 7 days (``throughlog.titles``)
+and before anything goes into a prompt or a journal, so the three can never disagree.
+
+Which windows belong to a project is not decided here. The caller passes ``inside``, which
+``categorize.title_rule`` builds from the current ``projects.json``.
+
+A keep-list, never a drop-list: a detail some future adapter adds is gone by itself.
+Each background window is judged on its own, because a private one is often open behind
+project work, and a project's own behind something private.
+"""
+
+from __future__ import annotations
+
+from pathlib import PureWindowsPath
+from typing import Any, Callable, Mapping
+
+from throughlog.schema import DEEP_WORK, FOCUS_SESSION, LONG_RUN
+
+# ``inside(event type, payload)``: is this one window part of a tracked project?
+Inside = Callable[[str, Mapping[str, Any]], bool]
+
+WINDOW_TYPES = frozenset({FOCUS_SESSION, DEEP_WORK, LONG_RUN})
+
+KEEP_KEYS = ("duration_sec", "ended", "mode", "private", "started", "unattended")
+
+# Named in the event's audit trail when the gate took a title out.
+TITLE_NOT_KEPT = "title_outside_project"
+
+
+def nothing_inside(_type: str, _payload: Mapping[str, Any]) -> bool:
+    """The rule when the project list is unknown and no title may be kept."""
+    return False
+
+
+def _app(window: Mapping[str, Any]) -> dict[str, Any]:
+    name = PureWindowsPath(str(window.get("process") or "")).name
+    return {"process": name} if name else {}
+
+
+def _background(windows: Any, event_type: str, inside: Inside) -> list[Any]:
+    kept = []
+    for window in windows if isinstance(windows, list) else []:
+        if not isinstance(window, dict):
+            continue
+        bare = _app(window)
+        if window != bare and inside(event_type, {"anchor": window.get("title"),
+                                                  "process": window.get("process")}):
+            kept.append(window)
+        elif bare:
+            kept.append(bare)
+    return kept
+
+
+def trim(event_type: str, payload: dict[str, Any], inside: Inside,
+         *, own: bool = False) -> dict[str, Any]:
+    """``payload`` without the titles that belong to no project. The same object when
+    there is nothing to take out. ``own``: the window itself is known to be a project's,
+    so only the ones behind it are judged."""
+    if event_type not in WINDOW_TYPES:
+        return payload
+    main = {k: v for k, v in payload.items() if k != "satellites"}
+    bare = {**_app(payload), **{k: payload[k] for k in KEEP_KEYS if k in payload}}
+    out = main if main == bare or own or inside(event_type, main) else bare
+    if "satellites" in payload:
+        background = _background(payload["satellites"], event_type, inside)
+        if background or out is main:
+            out = {**out, "satellites": background}
+    return payload if out == payload else out

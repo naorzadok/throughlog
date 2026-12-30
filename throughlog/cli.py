@@ -28,7 +28,8 @@ from typing import Any
 from throughlog import catchup, daystatus, diskcrypt, store, synthesize
 from throughlog.safejson import UnreadableFile
 from throughlog.schema import GIT_COMMIT, NormalizedEvent
-from throughlog.categorize import categorize_events
+from throughlog.categorize import categorize_events, title_rule
+from throughlog.privacy.titles import trim
 from throughlog.config import (
     load_config, load_projects, data_dir, diff_policy_from, synthesis_options_from, BASE_DIR,
     removed_settings_notice,
@@ -244,9 +245,20 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
                 ev.payload.pop("body", None)
     generated.mark_generated(events)
     categorize_events(events, projects, client=client)
+    _drop_outside_titles(events, projects)
     return synthesize.run(events, projects, journal_dir=journal_dir,
                           client=client, today=today, options=options,
                           day_sizes=day_sizes, catch_up=catch_up)
+
+
+def _drop_outside_titles(events: list[NormalizedEvent],
+                         projects: list[dict[str, Any]]) -> None:
+    """The journal is kept for good, so it never gets a title that is kept for days. A
+    window that this run gave to a project is that project's, whoever decided it."""
+    inside = title_rule(projects)
+    for ev in events:
+        ev.payload = trim(ev.type, ev.payload, inside,
+                          own=bool(ev.attribution and ev.attribution.project_id))
 
 
 def _attribution_counts(events: list[NormalizedEvent]) -> dict[str, int]:
@@ -436,6 +448,11 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
             f"({m['prompt_tokens']} in / {m['completion_tokens']} out), "
             f"{m['latency_sec']}s")
 
+    from throughlog import titles
+    problem = titles.clean(ddir, journal_dir).problem
+    if problem:
+        say(f"[tl] old window titles could not be deleted: {problem}")
+
     # Clean-up of old raw days. It lives here rather than in nightly.py because every
     # scheduled route (the in-process timer, the admin schtasks job, the tray's
     # "Synthesize now") reaches the world through this one command, and the archive
@@ -539,15 +556,15 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
-def _load_raw_events(events_dir: Path) -> list[dict]:
-    """Every persisted event dict under `events_dir`, un-reconciled.
+def _load_raw_events(events_dir: Path, days: list[Path] | None = None) -> list[dict]:
+    """Every persisted event dict under `events_dir` (or of `days`), un-reconciled.
 
     `adopt`'s analysis works on raw dicts (it only reads type/payload/ts_wall) and
     wants every copy, so it deliberately skips the reconcile step `gather_events`
     does — de-duplication would not change any answer here."""
     from throughlog.timeline import load_jsonl
     raw: list[dict] = []
-    for p in store.captured_days(events_dir):
+    for p in store.captured_days(events_dir) if days is None else days:
         raw.extend(load_jsonl(p))
     return raw
 
@@ -687,18 +704,22 @@ def cmd_suggest(args: argparse.Namespace) -> int:
     it; this closes that loop."""
     from throughlog import adopt as adoptmod
     from throughlog import config as cfgmod
+    from throughlog import titles
     from throughlog.privacy.allowlist import Allowlist
 
     cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
     projects = load_projects()
     events_dir = cfgmod.data_dir(cfg) / "events"
+    if titles.mode_in(cfg):
+        print("[tl] no suggestions while privacy mode is on.")
+        return 0
     if not events_dir.is_dir():
         print(f"[tl] no captured events under {events_dir} — run `tl up` first.")
         return 0
 
     allow = Allowlist([str(r) for r in cfgmod.allowlist_roots(cfg, projects)])
     suggestions = adoptmod.suggest_untracked(
-        _load_raw_events(events_dir), allow,
+        _load_raw_events(events_dir, titles.suggestion_days(events_dir, cfg)), allow,
         min_seconds=max(0.0, args.min_minutes) * 60.0, limit=args.limit,
         search_roots=adoptmod.search_roots_from(projects),
         known_names=adoptmod.tracked_names(projects))
@@ -897,14 +918,14 @@ def cmd_up(args: argparse.Namespace) -> int:
                                enable_git=not args.no_git,
                                enable_shell=not args.no_shell,
                                heartbeat_sec=args.heartbeat, cfg=cfg,
-                               projects=projects)
+                               projects=projects, follow_files=True)
             rt.sup.start()
             hb_stop = threading.Event()
 
             def _heartbeat() -> None:
                 while not hb_stop.is_set():
                     try:
-                        rt.sup.write_status()
+                        rt.sup.beat()
                     except Exception:
                         pass
                     hb_stop.wait(args.heartbeat)
