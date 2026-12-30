@@ -55,7 +55,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, NamedTuple, Sequence
 
-from throughlog import activity, generated, sysproc
+from throughlog import activity, generated, oldtime, sysproc
 from throughlog.schema import (
     AGENT_REPORT, CLIPBOARD, DEEP_WORK, FILE_CHANGE, FOCUS_SESSION, GIT_COMMIT,
     IDLE_END, IDLE_START, LONG_RUN, NARRATION, SHELL_COMMAND,
@@ -309,7 +309,7 @@ class _Open:
         p = _payload(ev)
         count = 1
         if etype in _TIMED_TYPES:
-            self.active += max(0.0, _as_float(p.get("duration_sec")))
+            self.active += max(0.0, _as_float(oldtime.seconds(p)))
         elif etype == FILE_CHANGE:
             count = save_count(p)
             self.files += count
@@ -428,7 +428,7 @@ def machine_seconds(events: Iterable[Any]) -> int:
     for ev in events or ():
         if getattr(ev, "type", "") in _TIMED_TYPES and \
                 sysproc.is_machine_session(_payload(ev)):
-            total += max(0.0, _as_float(_payload(ev).get("duration_sec")))
+            total += max(0.0, _as_float(oldtime.seconds(_payload(ev))))
     return _as_int(total)
 
 

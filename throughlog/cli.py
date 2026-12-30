@@ -25,7 +25,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from throughlog import catchup, daystatus, diskcrypt, store, synthesize
+from throughlog import catchup, daystatus, diskcrypt, oldtime, store, synthesize
 from throughlog.safejson import UnreadableFile
 from throughlog.schema import GIT_COMMIT, NormalizedEvent
 from throughlog.categorize import categorize_events, title_rule
@@ -59,7 +59,10 @@ def gather_events(paths: list[Path]) -> list[NormalizedEvent]:
                       f"the other {len(events)} event(s) were read.")
     for problem in problems:
         print(f"[tl] {problem}")
-    return [NormalizedEvent.from_dict(d) for d in reconcile(raw)]
+    events = [NormalizedEvent.from_dict(d) for d in reconcile(raw)]
+    for folder in {p.parent.parent for p in paths}:
+        oldtime.mark(events, folder)
+    return events
 
 
 def _resolve_sources(args: argparse.Namespace, cfg: dict[str, Any]) -> list[Path]:

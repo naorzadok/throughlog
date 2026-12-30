@@ -28,7 +28,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from throughlog import activity, daystatus, generated, purged, sysproc
+from throughlog import activity, daystatus, generated, oldtime, purged, sysproc
 from throughlog.schema import (
     NormalizedEvent,
     FOCUS_SESSION, DEEP_WORK, LONG_RUN, FILE_CHANGE, GIT_COMMIT,
@@ -327,7 +327,7 @@ def summarize_event(ev: NormalizedEvent) -> str:
             return ""
         dur = _as_int(p.get("duration_sec"))
         mode = p.get("mode", "")
-        head = f"[{tm}] {t} {dur}s" + (f" ({mode})" if mode else "")
+        head = (f"[{tm}] {t}" if oldtime.is_old(p) else f"[{tm}] {t} {dur}s") + (f" ({mode})" if mode else "")
         parts = [head]
         # A denylisted app is anonymized, not dropped (privacy/app_policy.py), so the
         # day still reconstructs to its real hours. Say so explicitly — an unexplained
@@ -465,7 +465,8 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
             sats = [s.get("title", "") for s in p.get("satellites", []) or []
                     if isinstance(s, dict) and s.get("title")]
             sat_str = f" — also: {', '.join(sats[:4])}" if sats else ""
-            meta = f"{dur}s, {mode}" if mode else f"{dur}s"
+            span = oldtime.NOT_TIMED if oldtime.is_old(p) else f"{dur}s"
+            meta = f"{span}, {mode}" if mode else span
             lines.append(f"- {_hhmm(e.ts_wall)} — {anchor} ({meta}){intent_str}{sat_str}")
         lines.append("")
 
@@ -478,8 +479,8 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
         # nothing — private time stays private and stays uncounted.
         kinds = activity.rollup([(str((e.payload or {}).get("anchor", "")),
                                   str((e.payload or {}).get("process", "")),
-                                  _as_int((e.payload or {}).get("duration_sec")))
-                                 for e in sessions])
+                                  _as_int(oldtime.seconds(e.payload)))
+                                 for e in sessions if not oldtime.is_old(e.payload)])
         if kinds:
             lines.append("### Time by activity")
             for kind, secs in sorted(kinds.items(), key=lambda kv: -kv[1]):
@@ -491,7 +492,8 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
         for e in machine:
             p = e.payload or {}
             name = p.get("process") or p.get("anchor") or "process"
-            lines.append(f"- {_hhmm(e.ts_wall)} — {name} ({_as_int(p.get('duration_sec'))}s)")
+            span = oldtime.NOT_TIMED if oldtime.is_old(p) else f"{_as_int(p.get('duration_sec'))}s"
+            lines.append(f"- {_hhmm(e.ts_wall)} — {name} ({span})")
         lines.append("")
 
     commits = [e for e in events if e.type == GIT_COMMIT]
@@ -1810,7 +1812,8 @@ def load_day_shape(journal_dir: str | Path, date_key: str) -> Any | None:
     label = _date_label(str(date_key or "").replace("-", ""))
     path = Path(journal_dir) / SHAPES_DIR / f"{label}.json"
     try:
-        return blocks.DayShape.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        shape = blocks.DayShape.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        return oldtime.shape(shape, journal_dir)
     except (OSError, ValueError, TypeError):
         return None
 
@@ -2258,7 +2261,8 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
 def load_events(path: str | Path) -> list[NormalizedEvent]:
     """Read a persisted thin-log JSONL, reconcile to real order, return events."""
     from throughlog.timeline import load_jsonl, reconcile
-    return [NormalizedEvent.from_dict(d) for d in reconcile(load_jsonl(path))]
+    return oldtime.mark([NormalizedEvent.from_dict(d) for d in reconcile(load_jsonl(path))],
+                        Path(path).parent.parent)
 
 
 # --------------------------------------------------------------------------- #
