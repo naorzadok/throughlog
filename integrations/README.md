@@ -19,18 +19,22 @@ Write a JSON object (schema v2) to a `.json` file. Minimum viable report:
   "type": "AGENT_REPORT",
   "source": { "kind": "agent", "adapter": "claude-code", "identity": "agent:claude-code" },
   "ts_wall": "2026-06-24T15:04:05+03:00",
-  "payload": { "summary": "refactored the parser; tests green" }
+  "payload": { "summary": "refactored the parser; tests green", "repo": "C:/work/app" }
 }
 ```
 
 - **`payload.summary`** is what lands in the journal.
-- **`payload.repo`** (a repo path or git remote like `github.com/me/app`) and
-  **`payload.files`** drive project attribution — the same deterministic signal
+- **`payload.repo`** (the project folder, or a git remote like `github.com/me/app`)
+  says where the work happened. **It must belong to a tracked project**: a report from
+  any other folder is deleted and nothing about it is stored. Without `repo`, a full
+  path in **`payload.files`** inside a tracked folder also counts.
+- `repo` and `files` drive project attribution — the same deterministic signal
   stack as every other source. `payload.project_hint` adds a keyword signal.
 - ThroughLog **decides trust** (you can't self-certify): a malformed report is
   rejected as an audit stub, a well-formed but suspicious one is demoted to
   `low_trust`, and `recv_ts` is stamped at intake so a late/out-of-order report
-  still lands at its real time on the timeline. Reports are **never dropped**.
+  still lands at its real time on the timeline. A report from a tracked project
+  is **never dropped**.
 
 ## Where the file goes
 

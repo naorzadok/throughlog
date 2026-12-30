@@ -40,11 +40,12 @@ DIFF = (
     "+    return True\n"
 )
 
+REPO = os.path.join(os.sep, "repo")
 CAPTURE_ON = dp.DiffPolicy(diff_digest=True, commit_body=True)
 
 
 def _report(**payload_extra) -> dict:
-    payload = {"summary": "tightened the local-endpoint check",
+    payload = {"summary": "tightened the local-endpoint check", "repo": REPO,
                "body": "Reject a non-loopback local_endpoint at resolution time.",
                "diff": DIFF}
     payload.update(payload_extra)
@@ -58,7 +59,7 @@ def _report(**payload_extra) -> dict:
 
 
 def _gated(raw: dict, *, first_party: bool, policy=CAPTURE_ON) -> NormalizedEvent:
-    out = gate(ingest_report(raw, now=NOW, first_party=first_party), Allowlist([]), policy)
+    out = gate(ingest_report(raw, now=NOW, first_party=first_party), Allowlist([REPO]), policy)
     assert isinstance(out, NormalizedEvent), out
     return out
 
@@ -134,7 +135,7 @@ class SendersCannotPromoteThemselves(unittest.TestCase):
 
     def test_an_injected_transient_never_reaches_disk(self):
         d = tempfile.mkdtemp()
-        bus = EventBus(os.path.join(d, "events"), Allowlist([]))
+        bus = EventBus(os.path.join(d, "events"), Allowlist([REPO]))
         bus.emit(ingest_report(_report(_diff_clean="AKIA1234567890ABCDEF"), now=NOW))
         bus.close()
         written = "".join(

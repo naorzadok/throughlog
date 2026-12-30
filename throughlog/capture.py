@@ -42,7 +42,6 @@ from throughlog.schema import NormalizedEvent, now_iso
 from throughlog.bus import EventBus
 from throughlog.lock import CaptureLock
 from throughlog.store import DB_NAME, Database
-from throughlog.privacy.allowlist import Allowlist
 from throughlog import config as cfgmod
 from throughlog.sources import (os_focus, proc_monitor, fs_git, intent_bridge,
                                 agent_ingest, shell)
@@ -462,7 +461,7 @@ def _reload_registry(sup: Supervisor, bus: EventBus, *, exclude_dirs: list[Path]
 
     roots = cfgmod.allowlist_roots(cfg, projects)
     policy = cfgmod.diff_policy_from(cfg, projects)
-    bus.allowlist = Allowlist(roots)
+    bus.allowlist = cfgmod.build_allowlist(cfg, projects)
     bus.diff_policy = policy
     bus.app_policy = cfgmod.app_policy_from(cfg)
 
@@ -514,7 +513,7 @@ def build_runtime(*, enable_agents: bool = True,
         cfgmod.load_projects() if cfgmod.PROJECTS_PATH.exists() else [])
 
     roots = cfgmod.allowlist_roots(cfg, projects)
-    allow = Allowlist(roots)
+    allow = cfgmod.build_allowlist(cfg, projects)
     ddir = cfgmod.data_dir(cfg)
     journal_dir = cfgmod.BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
     diff_policy = cfgmod.diff_policy_from(cfg, projects)

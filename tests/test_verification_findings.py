@@ -77,14 +77,14 @@ class RegressionGuards(unittest.TestCase):
             "source": {"kind": "agent", "adapter": "x", "identity": "agent:y"},
             "ts_wall": "2026-06-24T09:05:00+00:00",
             "clock_offset_sec": "abc",
-            "payload": {"summary": "pwned"},
+            "payload": {"summary": "pwned", "repo": os.path.join(os.sep, "repo")},
         }
         ev = ingest_report(raw)
         # The spoofed report is accepted, not rejected:
         self.assertEqual(ev.trust, "validated")  # documents the validation gap
 
         d = tempfile.mkdtemp()
-        bus = EventBus(os.path.join(d, "events"), Allowlist([]))
+        bus = EventBus(os.path.join(d, "events"), Allowlist([os.path.join(os.sep, "repo")]))
         self.assertTrue(bus.emit(ev))            # persists through gate+bus
         bus.close()
         path = os.path.join(d, "events",

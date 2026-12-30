@@ -1085,7 +1085,6 @@ def cmd_pull(args: argparse.Namespace) -> int:
     import os
     from throughlog import config as cfgmod
     from throughlog.bus import EventBus
-    from throughlog.privacy.allowlist import Allowlist
     from throughlog.sources import github_pull
 
     cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
@@ -1103,9 +1102,8 @@ def cmd_pull(args: argparse.Namespace) -> int:
         print("[tl] no GitHub remotes in projects.json signals.git_remotes — nothing to pull.")
         return 0
 
-    roots = cfgmod.allowlist_roots(cfg, projects)
     ddir = cfgmod.data_dir(cfg)
-    bus = EventBus(ddir / "events", Allowlist([str(r) for r in roots]),
+    bus = EventBus(ddir / "events", cfgmod.build_allowlist(cfg, projects),
                    store=store.Database(ddir / store.DB_NAME))
     print(f"[tl] pulling {len(pullable)} GitHub repo(s){' (watch)' if args.watch else ''}…")
     try:

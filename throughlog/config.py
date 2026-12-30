@@ -91,6 +91,15 @@ def allowlist_roots(config: dict[str, Any] | None = None,
     return out
 
 
+def build_allowlist(config: dict[str, Any], projects: list[dict[str, Any]]) -> Any:
+    """The boundary capture works within: the tracked folders, and the git addresses of
+    the same projects for reports that name one instead of a folder."""
+    from throughlog.privacy.allowlist import Allowlist
+    remotes = [r for p in projects
+               for r in (p.get("signals", {}) or {}).get("git_remotes", []) or [] if r]
+    return Allowlist(allowlist_roots(config, projects), remotes)
+
+
 def data_dir(config: dict[str, Any] | None = None) -> Path:
     cfg = config if config is not None else (load_config() if CONFIG_PATH.exists() else {})
     return BASE_DIR / cfg.get("paths", {}).get("data_dir", "data")

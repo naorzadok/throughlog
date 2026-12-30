@@ -254,7 +254,7 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
     from throughlog.privacy.diff_policy import DiffPolicy
 
     msgs: list[str] = []
-    allow = Allowlist(scn.get("allowlist", []))
+    allow = Allowlist(scn.get("allowlist", []), scn.get("remotes", []))
     out = Path(tempfile.mkdtemp(prefix="sal_sim_"))
     try:
         diff_policy = DiffPolicy(**scn.get("diff_policy", {}))
