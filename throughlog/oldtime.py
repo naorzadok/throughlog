@@ -2,9 +2,10 @@
 
 The old recorder counted the lock screen and system programs as time at work, and nothing in
 a stored event tells those minutes from real ones. The import (`importer.py`) notes when it
-first ran; every hour before that is left out of totals and shown as not counted. The events
-themselves keep what they said: the rule is applied on reading, so a later stage can work the
-hours out again, and a day's content hash does not move.
+first ran; every hour before that is left out of totals, of what the dashboard shows and of
+what a model is sent. The rule is applied on reading only. The events, `archive.md`, the
+entries and the day shapes keep their durations, also when a day is written again: the raw
+events age out, and then the journal has the only copy, which a later stage may need.
 
 A leaf: it reads the import record and nothing else.
 """
@@ -27,6 +28,7 @@ _TIMED = frozenset({FOCUS_SESSION, DEEP_WORK, LONG_RUN})
 _DAY_HEAD = re.compile(r"(?m)^(?=## \d{4}-\d{2}-\d{2}\s*$)")
 _TOTALS = re.compile(r"(?ms)^### Time by activity\s*$.*?(?=^#{2,3} |^---|\Z)")
 _TIMED_LISTS = re.compile(r"(?ms)^### (?:Sessions|Machine activity)\s*$.*?(?=^#{2,3} |\Z)")
+_TIMED_LINE = re.compile(r"(?m)^- (\d\d:\d\d) .*$")
 _SECONDS = re.compile(r"\(\d+s(?=[,)])")
 
 
@@ -71,25 +73,33 @@ def shape(day: Any, folder: Path | str) -> Any:
 
     def old(block: Any) -> bool:
         try:
-            return datetime.fromisoformat(block.end).astimezone() <= switch
+            # A block that was under way at the switch has hours of both kinds in one sum.
+            return datetime.fromisoformat(block.start).astimezone() < switch
         except (TypeError, ValueError):
             return True
     return replace(day, blocks=tuple(replace(b, active_sec=0) if old(b) else b
                                      for b in day.blocks),
-                   machine_sec=0 if day.date < switch.date().isoformat() else day.machine_sec)
+                   machine_sec=0)       # one number for the day, so it cannot be split
 
 
 def without_hours(archive_md: str, folder: Path | str) -> str:
-    """An archive for showing: days before the switch lose their seconds and totals. The day
-    of the switch was partly recorded since, so it stays as it was written."""
+    """An archive or entries text for showing or for a model: sessions from before the switch
+    lose their seconds. So do the totals of their days, the day of the switch included,
+    because a total cannot be split. The file stays as it is."""
     switch = until(folder)
     if switch is None:
         return archive_md
+    last, clock = switch.date().isoformat(), f"{switch:%H:%M}"
+
+    def untimed(lines: str, day: str) -> str:
+        return _TIMED_LINE.sub(
+            lambda m: _SECONDS.sub(f"({NOT_TIMED}", m.group())
+            if day < last or m.group(1) <= clock else m.group(), lines)
     out = []
     for part in _DAY_HEAD.split(archive_md):
-        if part.startswith("## ") and part[3:13] < switch.date().isoformat():
-            part = _TIMED_LISTS.sub(
-                lambda m: _SECONDS.sub(f"({NOT_TIMED}", m.group()), _TOTALS.sub("", part))
+        if part.startswith("## ") and part[3:13] <= last:
+            part = _TIMED_LISTS.sub(lambda m: untimed(m.group(), part[3:13]),
+                                    _TOTALS.sub("", part))
         out.append(part)
     return "".join(out)
 

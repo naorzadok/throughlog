@@ -28,11 +28,12 @@ A `LONG_RUN` is "≥50% CPU for ≥30 minutes, nobody at the keyboard". That fit
 
 ## Hours from before the switch do not count (`throughlog/oldtime.py`)
 
-The old recorder counted the lock screen and system programs as time at work, and a stored event does not say so. Everything before the first import (`switched` in the import record) is therefore left out of totals.
+The old recorder counted the lock screen and system programs as time at work, and a stored event does not say so. Everything before the first import (`switched` in the import record) is therefore left out of totals, dashboard pages and prompts. Never out of `journal/`.
 
 - **Applied on reading, never on disk.** `gather_events` and `load_events` mark old sessions with a transient (`_old_time`), so events and their hashes stay as they were. `oldtime.seconds` gives 0 for them; add up hours only through it.
-- **A line says "not timed", never "0s"**, in the archive and in the model's prompt. "Time by activity" leaves them out.
-- **Files already written are not changed.** Saved shapes lose their old hours in `load_day_shape`; archives lose theirs when a page shows them (`without_hours`). Hours inside written prose stay.
+- **What is written to `journal/` keeps every duration**, archive sections and day shapes included, also when a section is written again. A recorded time is never replaced by a label: the raw events may be gone by then.
+- **Prompts and pages say "not timed", never "0s".** `build_archive_section(for_model=True)` does it for text sent to a model; `without_hours` for a written archive that a page, `tl ask` or a summary reads; `oldtime.shape` for a saved shape.
+- **On the day of the switch**, lines and blocks that started before it lose their time, and the day's totals and machine time are not shown, because they mix both. Hours inside written prose stay.
 - **The timeline, board and archive pages say** which hours are not counted and why (`oldtime.note`).
 
 ## Files the machine wrote (`throughlog/generated.py`)

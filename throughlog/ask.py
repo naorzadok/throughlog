@@ -31,6 +31,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from throughlog import oldtime
 from throughlog.llm.client import LLMError, leaves_computer
 from throughlog.llm import prompts
 from throughlog.privacy.titles import without_background
@@ -102,7 +103,7 @@ def load_corpus(journal_dir: str | Path, *, project: str | None = None) -> list[
         if project and not _matches_project(rel, project):
             continue
         base = _label_base(rel)
-        text = md.read_text(encoding="utf-8", errors="replace")
+        text = oldtime.without_hours(md.read_text(encoding="utf-8", errors="replace"), root)
         for heading, body in split_markdown(text):
             label = f"{base} › {heading}" if heading else base
             content = (f"{heading}\n{body}" if heading else body).strip()

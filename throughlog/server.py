@@ -635,7 +635,8 @@ def entries_html(journal_dir: Path, pid: str, month: str | None = None, *,
         (f'<strong>{html.escape(m)}</strong>' if m == sel
          else f'<a href="/entries/{pid_q}/{html.escape(m, quote=True)}">{html.escape(m)}</a>')
         for m in months)
-    body = render_day_page(_read(entries_dir / f"{sel}.md"), expand=expand,
+    body = render_day_page(oldtime.without_hours(_read(entries_dir / f"{sel}.md"), journal_dir),
+                           expand=expand,
                            base=f"/entries/{quote(pid)}/{quote(sel)}",
                            empty="No detailed entries yet.")
     return (f'{back}<section class="card"><p>Entry periods: {nav}</p></section>{body}')

@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from throughlog import blocks, cli, journal_view, oldtime, server, synthesize
+from throughlog import ask, blocks, cli, journal_view, oldtime, server, synthesize
+from throughlog.llm.client import LLMError
 from throughlog.schema import make_event
 
 DAY = "20260624"
@@ -18,9 +20,14 @@ PROJECTS = [{"id": "throughlog", "name": "throughlog", "status": "active",
              "signals": {"keywords": ["throughlog"]}}]
 
 
+def clock(hour: int) -> str:
+    """That hour as the recorder of this machine writes it: in local time."""
+    return datetime(2026, 6, 24, hour).astimezone().isoformat()
+
+
 def session(hour: int, anchor: str = "throughlog main.py - Editor", n: int = 0) -> dict:
     ev = make_event("FOCUS_SESSION", kind="os", adapter="os_focus",
-                    ts_wall=f"2026-06-24T{hour:02d}:00:00+00:00",
+                    ts_wall=clock(hour),
                     payload={"anchor": anchor, "process": "C:/Apps/Code.exe", "mode": "active",
                              "duration_sec": 1200, "ended": "focus_change",
                              "intent": {"label": "writing", "confidence": 1}}).to_dict()
@@ -50,14 +57,14 @@ class OldHours(unittest.TestCase):
         shape = server.week_shapes(self.dir, self.journal, ["2026-06-24"], PROJECTS)[0]
         rows = dict(server.project_durations(events, PROJECTS))
         archive = synthesize.build_archive_section("2026-06-24", cli.gather_events([self.path]))
-        day = journal_view.recent_days(archive)[0]
+        day = journal_view.recent_days(oldtime.without_hours(archive, self.journal))[0]
         return {shape.active_sec, rows.get("throughlog", 0), day.active_sec}
 
     def test_without_an_import_all_hours_count(self) -> None:
         self.assertEqual(self.totals(), {2400})
 
     def test_hours_before_the_switch_are_left_out_and_later_ones_count(self) -> None:
-        self.switch("2026-06-24T10:00:00+00:00")
+        self.switch(clock(10))
         self.assertEqual(self.totals(), {1200})
         self.switch("2026-06-25T10:00:00+00:00")
         self.assertEqual(self.totals(), {0})
@@ -70,7 +77,7 @@ class OldHours(unittest.TestCase):
     def test_no_text_claims_zero_seconds_and_the_intent_is_still_read(self) -> None:
         self.switch("2026-06-25T10:00:00+00:00")
         events = cli.gather_events([self.path])
-        section = synthesize.build_archive_section("2026-06-24", events)
+        section = synthesize.build_archive_section("2026-06-24", events, for_model=True)
         self.assertNotIn("0s", section)
         self.assertNotIn("Time by activity", section)
         line = next(x for x in section.splitlines() if "main.py" in x)
@@ -125,6 +132,64 @@ class OldHours(unittest.TestCase):
         self.switch("2026-06-25T10:00:00+00:00")
         for html in (page(), board()):
             self.assertIn("Hours before 2026-06-25 are not counted", html)
+
+    def synth(self, client=None, **options) -> synthesize.SynthesisRun:
+        return cli.run_pipeline(
+            cli.gather_events([self.path]), PROJECTS, journal_dir=self.journal, client=client,
+            today="2026-06-24", options=synthesize.SynthesisOptions(redo=True, **options))
+
+    def add_a_call(self) -> None:
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(session(9, "throughlog plan - Zoom Meeting")) + "\n")
+
+    def test_writing_a_day_again_keeps_the_durations_it_had(self) -> None:
+        self.add_a_call()
+        for when in (clock(10), "2026-06-25T10:00:00+00:00"):
+            with self.subTest(when):
+                (self.journal / oldtime.IMPORT_RECORD).unlink(missing_ok=True)
+                (self.dir / oldtime.IMPORT_RECORD).unlink(missing_ok=True)
+                self.synth()
+                files = [self.journal / "project_throughlog" / "archive.md",
+                         self.journal / synthesize.SHAPES_DIR / "2026-06-24.json"]
+                before = [p.read_text("utf-8") for p in files]
+                self.assertIn("1200s", before[0])
+                self.assertIn("Time by activity", before[0])
+                self.switch(when)
+                self.synth()
+                self.assertEqual([p.read_text("utf-8") for p in files], before)
+
+    def test_old_lines_of_the_day_of_the_switch_are_hidden_too(self) -> None:
+        archive = synthesize.build_archive_section("2026-06-24", cli.gather_events([self.path]))
+        self.switch(clock(10))
+        shown = oldtime.without_hours(archive, self.journal)
+        self.assertEqual((shown.count("1200s"), shown.count(oldtime.NOT_TIMED)), (1, 1))
+        self.assertNotIn("Time by activity", shown)
+
+    def test_no_prompt_gets_old_hours_from_the_journal(self) -> None:
+        prompts: list[str] = []
+
+        class Client:
+            """Fails every entry, so the day falls back to its archive text."""
+            def chat(self, system: str, user: str, *, label: str = "", **kw) -> str:
+                prompts.append(system + user)
+                raise LLMError("no answer")
+        self.add_a_call()
+        self.switch("2026-06-25T10:00:00+00:00")
+        for batch in ("day", "week"):
+            self.synth(Client(), write_entries=True, entry_batch=batch,
+                       summary_cadence="month")
+        entries = next((self.journal / "project_throughlog" / "entries").glob("*.md"))
+        self.assertIn("1200s", entries.read_text("utf-8"))
+        prior = synthesize.read_prior_entries(
+            entries.parent.parent, "20260625", synthesize.SynthesisOptions(write_entries=True))
+        synthesize.summarize_period(self.journal, "2026-06", "month", client=Client())
+        asked = "".join(p.text for p in ask.load_corpus(self.journal))
+        self.assertEqual((bool(prompts), bool(asked)), (True, True))
+        for text in (*prompts, *(body for _, body in prior), asked):
+            self.assertNotIn("1200s", text)
+            self.assertNotIn("Time by activity", text)
+        page = server.entries_html(self.journal, "throughlog", expand=True)
+        self.assertNotIn("1200s", page)
 
     def test_a_damaged_record_shows_hours_as_before(self) -> None:
         (self.dir / oldtime.IMPORT_RECORD).write_text("{", "utf-8")

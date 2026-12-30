@@ -430,7 +430,8 @@ _GEN_ROLLUP_DEPTH = 3
 
 
 def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
-                          rel_to: Sequence[str] | None = None) -> str:
+                          rel_to: Sequence[str] | None = None,
+                          for_model: bool = False) -> str:
     """The permanent, append-only record for one date — derived purely from event
     data, so it survives any LLM outage.
 
@@ -439,6 +440,9 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
     dashboard group a day's files by folder. Omitted, the output is byte-identical
     to before that option existed — so every caller that does not care, and every
     archive already on disk, is unaffected.
+
+    ``for_model`` leaves out the hours no total counts (`oldtime.py`). What is written to
+    disk keeps them.
     """
     lines: list[str] = ["---", f"## {date_label}", ""]
 
@@ -465,7 +469,7 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
             sats = [s.get("title", "") for s in p.get("satellites", []) or []
                     if isinstance(s, dict) and s.get("title")]
             sat_str = f" — also: {', '.join(sats[:4])}" if sats else ""
-            span = oldtime.NOT_TIMED if oldtime.is_old(p) else f"{dur}s"
+            span = oldtime.NOT_TIMED if for_model and oldtime.is_old(p) else f"{dur}s"
             meta = f"{span}, {mode}" if mode else span
             lines.append(f"- {_hhmm(e.ts_wall)} — {anchor} ({meta}){intent_str}{sat_str}")
         lines.append("")
@@ -479,8 +483,9 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
         # nothing — private time stays private and stays uncounted.
         kinds = activity.rollup([(str((e.payload or {}).get("anchor", "")),
                                   str((e.payload or {}).get("process", "")),
-                                  _as_int(oldtime.seconds(e.payload)))
-                                 for e in sessions if not oldtime.is_old(e.payload)])
+                                  _as_int((e.payload or {}).get("duration_sec")))
+                                 for e in sessions
+                                 if not (for_model and oldtime.is_old(e.payload))])
         if kinds:
             lines.append("### Time by activity")
             for kind, secs in sorted(kinds.items(), key=lambda kv: -kv[1]):
@@ -492,7 +497,8 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
         for e in machine:
             p = e.payload or {}
             name = p.get("process") or p.get("anchor") or "process"
-            span = oldtime.NOT_TIMED if oldtime.is_old(p) else f"{_as_int(p.get('duration_sec'))}s"
+            span = oldtime.NOT_TIMED if for_model and oldtime.is_old(p) \
+                else f"{_as_int(p.get('duration_sec'))}s"
             lines.append(f"- {_hhmm(e.ts_wall)} — {name} ({span})")
         lines.append("")
 
@@ -928,7 +934,9 @@ def _entry_for_day(project: dict[str, Any], day_events: list[NormalizedEvent],
     except LLMError as exc:
         fallback = build_archive_section(date_label, day_events,   # already a framed section
                                          rel_to=project_roots(project))
-        return (fallback, fallback, calls, f"entry LLM failed ({date_label}): {exc}")
+        feed = build_archive_section(date_label, day_events,
+                                     rel_to=project_roots(project), for_model=True)
+        return (fallback, feed, calls, f"entry LLM failed ({date_label}): {exc}")
 
 
 # --------------------------------------------------------------------------- #
@@ -1350,7 +1358,8 @@ def _entry_for_unit(project: dict[str, Any], unit: list[str],
         if not parts:                                      # every chunk failed -> archive (C5)
             fb = build_archive_section(labels[d], by_date[d],
                                        rel_to=project_roots(project))
-            return ({d: fb}, [fb], calls, errs)
+            return ({d: fb}, [build_archive_section(
+                labels[d], by_date[d], rel_to=roots, for_model=True)], calls, errs)
         entry = "\n\n".join(parts)
         return ({d: _entry_section_wrap(labels[d], entry)},
                 [f"## {labels[d]}\n{entry}"], calls, errs)
@@ -1384,7 +1393,8 @@ def _entry_for_unit(project: dict[str, Any], unit: list[str],
             fb = build_archive_section(labels[d], by_date[d],
                                        rel_to=project_roots(project))
             sections[d] = fb
-            feeds.append(fb)
+            feeds.append(build_archive_section(labels[d], by_date[d], rel_to=roots,
+                                               for_model=True))
             if not prefix:
                 errs.append(f"batched entry missing day {labels[d]}")
     return sections, feeds, calls, errs
@@ -1665,7 +1675,7 @@ def summarize_period(journal_dir: str | Path, period_key: str, period: str,
     if client is None:
         return _fallback_period_body(sections), None
     kept_here: dict[str, str] = {}
-    sent = sections
+    sent = {pid: oldtime.without_hours(text, journal_dir) for pid, text in sections.items()}
     if leaves_computer(client):
         if projects is None:
             return (_fallback_period_body(sections),
@@ -1673,7 +1683,7 @@ def summarize_period(journal_dir: str | Path, period_key: str, period: str,
                     "so nothing was sent to the model")
         tracked = {p.get("id") for p in projects}
         kept_here = {pid: text for pid, text in sections.items() if pid not in tracked}
-        sent = {pid: without_background(text) for pid, text in sections.items()
+        sent = {pid: without_background(oldtime.without_hours(text, journal_dir)) for pid, text in sections.items()
                 if pid in tracked}
         if not sent:
             return _fallback_period_body(sections), None
@@ -2000,11 +2010,24 @@ def is_due(project: dict[str, Any], today: date) -> bool:
 # --------------------------------------------------------------------------- #
 # Driver
 # --------------------------------------------------------------------------- #
+_PARTLY_READ = "its captured events could not be read completely"
+
+
+def _written_days(project_dir: Path, prior: dict[str, Any]) -> set[str]:
+    """The days a project's journal says anything about."""
+    days = set(prior.get("entered_days") or {}) | set(prior.get("synth_days") or [])
+    for path in (project_dir / "archive.md", *(project_dir / "entries").glob("*.md")):
+        if path.exists():
+            days |= {label.replace("-", "") for label, _ in
+                     _iter_dated_sections(path.read_text(encoding="utf-8"))}
+    return days
+
+
 def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str | Path,
         client: Any = None, today: str | None = None,
         options: SynthesisOptions | None = None,
         day_sizes: dict[str, int] | None = None,
-        catch_up: bool = False) -> SynthesisRun:
+        catch_up: bool = False, incomplete: set[str] | None = None) -> SynthesisRun:
     """Synthesize a batch of CATEGORIZED events into overview/archive/entries/daily/exec
     files.
 
@@ -2013,6 +2036,10 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     overview, daily paragraph, executive summary, and (opt-in) detailed monthly entries
     use the LLM when `client` is given and degrade gracefully otherwise. ``options``
     defaults to entry-writing OFF — byte-identical to before the feature.
+
+    ``incomplete`` names days of which only a part could be read. What the journal already
+    says of such a day was written from more, so it stays, even with ``redo``; the day
+    counts as failed and is tried again. One the journal has nothing of is written.
     """
     options = options or DEFAULT_SYNTHESIS
     today = today or date.today().isoformat()
@@ -2060,6 +2087,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     recent = (min(today_date, date.today()) - timedelta(days=1)).strftime("%Y%m%d")
     unsure: set[str] = set()
 
+    short: dict[str, set[str]] = {}         # day -> the projects whose journal keeps it
     for pid in sorted(groups):
         project = by_id.get(pid, {"id": pid, "name": pid})
         name = project.get("name", pid)
@@ -2068,8 +2096,21 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         overview_path = project_dir / "overview.md"
         archive_path = project_dir / "archive.md"
 
-        fp = _project_fingerprint(groups[pid]) if use_state else ""
         prior = prior_state.get(pid) or {}
+        if incomplete:
+            left = {d for d in _written_days(project_dir, prior) & incomplete
+                    if d not in (deleted or ())}
+            stays = {_date_key(e.ts_wall) for e in groups[pid]} & left
+            for d in stays:
+                short.setdefault(d, set()).add(pid)
+                outcomes.setdefault(d, {})[pid] = (daystatus.FAILED, _PARTLY_READ)
+            if stays:
+                groups[pid] = [e for e in groups[pid] if _date_key(e.ts_wall) not in stays]
+            if not groups[pid]:
+                if prior.get("daily"):
+                    paragraphs[pid] = prior["daily"]
+                continue
+        fp = _project_fingerprint(groups[pid]) if use_state else ""
         scheduled = project_synthesis_day(project) != "daily"
         day_fps = _day_fingerprints(groups[pid])
         # `--redo` means "this batch is the answer" — every day in it is rewritten.
@@ -2215,7 +2256,11 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     # per-project loop and above the reuse short-circuit below: a shape is
     # cross-project by nature (its blocks carry the attribution), it is cheap and
     # deterministic, and it must land on a run that re-bills nothing.
-    result.shapes = _write_day_shapes(journal_dir, evs, unsure | set(deleted or ()))
+    result.shapes = _write_day_shapes(journal_dir, evs, unsure | set(deleted or ())
+                                      | set(incomplete or ()))
+    result.problems += [
+        f"{_date_label(d)}: {_PARTLY_READ}. What the journal has of that day was kept"
+        for d in sorted(short)]
 
     if use_state:
         _save_synth_state(journal_dir, new_state)

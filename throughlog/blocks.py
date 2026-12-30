@@ -285,14 +285,21 @@ def event_kind(ev: Any) -> str | None:
     return None
 
 
+def _session_sec(payload: dict[str, Any], all_hours: bool) -> float:
+    """``all_hours`` is for what is written to disk; see `oldtime.py`."""
+    return max(0.0, _as_float(payload.get("duration_sec") if all_hours
+                              else oldtime.seconds(payload)))
+
+
 class _Open:
     """A block still being built. Mutable; frozen on close."""
 
     __slots__ = ("start", "end", "project_id", "kind", "active", "files",
-                 "commits", "commands", "events", "members")
+                 "commits", "commands", "events", "members", "all_hours")
 
     def __init__(self, start: datetime, end: datetime,
-                 project_id: str | None, kind: str) -> None:
+                 project_id: str | None, kind: str, all_hours: bool = False) -> None:
+        self.all_hours = all_hours
         self.start, self.end = start, end
         self.project_id, self.kind = project_id, kind
         self.active = 0.0
@@ -309,7 +316,7 @@ class _Open:
         p = _payload(ev)
         count = 1
         if etype in _TIMED_TYPES:
-            self.active += max(0.0, _as_float(oldtime.seconds(p)))
+            self.active += _session_sec(p, self.all_hours)
         elif etype == FILE_CHANGE:
             count = save_count(p)
             self.files += count
@@ -358,7 +365,8 @@ class Fold:
 
 
 def fold(events: Iterable[Any], *, gap_sec: float = GAP_SEC,
-         window: tuple[datetime, datetime] | None = None) -> Fold:
+         window: tuple[datetime, datetime] | None = None,
+         all_hours: bool = False) -> Fold:
     """Fold an event stream into blocks, ordered by when each one started.
 
     Input order does not matter: the events are sorted by their own real start
@@ -398,7 +406,7 @@ def fold(events: Iterable[Any], *, gap_sec: float = GAP_SEC,
             continue
         if open_ is not None:
             out.append(Group(open_.freeze(), tuple(open_.members)))
-        open_ = _Open(start, end, pid, kind)
+        open_ = _Open(start, end, pid, kind, all_hours)
         open_.add(ev, start, end)
     if open_ is not None:
         out.append(Group(open_.freeze(), tuple(open_.members)))
@@ -422,13 +430,13 @@ def _joins(open_: _Open, ev: Any, start: datetime, kind: str,
     return open_.kind in _ABSORBING
 
 
-def machine_seconds(events: Iterable[Any]) -> int:
+def machine_seconds(events: Iterable[Any], *, all_hours: bool = False) -> int:
     """Session time that belongs to the machine, not to the day (`sysproc.py`)."""
     total = 0.0
     for ev in events or ():
         if getattr(ev, "type", "") in _TIMED_TYPES and \
                 sysproc.is_machine_session(_payload(ev)):
-            total += max(0.0, _as_float(oldtime.seconds(_payload(ev))))
+            total += _session_sec(_payload(ev), all_hours)
     return _as_int(total)
 
 
@@ -452,7 +460,7 @@ def _day_bounds(date: str, ref: datetime | None) -> tuple[datetime, datetime] | 
 
 
 def day_fold(date: str, events: Sequence[Any], *,
-             gap_sec: float = GAP_SEC) -> Fold:
+             gap_sec: float = GAP_SEC, all_hours: bool = False) -> Fold:
     """One day's events, folded and clipped to that day.
 
     Clipped, unlike :func:`fold` on its own. A machine that was switched off for
@@ -467,13 +475,16 @@ def day_fold(date: str, events: Sequence[Any], *,
     starts = [dt for dt in (_parse(getattr(e, "ts_wall", "")) for e in evs)
               if dt is not None]
     window = _day_bounds(date, min(starts) if starts else None)
-    return fold(evs, gap_sec=gap_sec, window=window)
+    return fold(evs, gap_sec=gap_sec, window=window, all_hours=all_hours)
 
 
 def day_shape(date: str, events: Sequence[Any], *,
               gap_sec: float = GAP_SEC) -> DayShape:
-    """One day's events -> the persistable, title-free shape of that day."""
+    """One day's events -> the persistable, title-free shape of that day. It keeps the
+    hours no total counts, because the file outlives the events (`oldtime.shape` leaves them
+    out when it is read)."""
     evs = list(events or ())
     return DayShape(date=str(date),
-                    blocks=tuple(day_fold(date, evs, gap_sec=gap_sec).blocks),
-                    machine_sec=machine_seconds(evs))
+                    blocks=tuple(day_fold(date, evs, gap_sec=gap_sec,
+                                          all_hours=True).blocks),
+                    machine_sec=machine_seconds(evs, all_hours=True))
