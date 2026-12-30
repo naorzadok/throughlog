@@ -23,7 +23,7 @@ Paths are in `throughlog/`; the files to read are in `docs/dev/`.
 
 - `commands.md`: `cli`, `onboard`, `adopt`, `setup_flow`, `ask`, `report`, `demo`, `hooks`, `agent_sdk`, `sources/github_pull`, root `integrations/`, `deploy`, `lock`, `nightly`, `tray`
 - `synthesis.md`: `schema`, `timeline`, `categorize`, `intent/`, `synthesize`, `synthrun`, `catchup`, `daystatus`, entry prompts, watermarks, run windows
-- `privacy-and-deletion.md`: `privacy/`, `forget`, `retention`, `purged`, `sources/agent_ingest`, privacy/retention settings, any new payload key or deletion
+- `privacy-and-deletion.md`: `privacy/`, `titles`, `forget`, `retention`, `purged`, `sources/agent_ingest`, privacy/retention settings, any new payload key or deletion
 - `storage-and-config.md`: `store`, `bus`, `safejson`, `ownerfile`, `config`, `appconfig`, `upgrade`, example configs, reading events, new files or settings
 - `capture-sources.md`: `capture`, other `sources/`, `gitlog`
 - `derived-meaning.md`: `activity`, `sysproc`, `generated`, `blocks`, counting hours or files
@@ -41,6 +41,7 @@ Paths are in `throughlog/`; the files to read are in `docs/dev/`.
 - Ask `purged.days()` about deleted days; on `Unknown`, delete nothing and import or replace no old day.
 - `forget` and retention remove every copy.
 - Only the user's explicit action widens the allowlist (`projects.json` paths + `privacy.allowlist_extra`), never a model.
+- Only tracked projects reach a cloud model; titles outside projects are kept 7 days, or never in privacy mode.
 - Never store diff text, clipboard or raw content. Never print a key.
 - `llm.mode=local` opens no non-loopback connection, not even for metadata.
 - Trust in an agent report comes from its transport (a `_` transient), never from a sender's field.
