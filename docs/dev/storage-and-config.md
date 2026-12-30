@@ -11,7 +11,7 @@ Read before changing `throughlog/store.py`, `bus.py`, `safejson.py`, `ownerfile.
 
 - **Read captured events only through `store.py`**: `store.Captured` for a folder, `store.read_captured` for one day (rule below). `store.read_day` reads one plain file and returns `(events, damaged)`, so one bad line costs one line, never a day, a page or a run.
 - **`bus.py` flushes per event** and fsyncs every few seconds. A reopened file with an incomplete last line starts a new line first.
-- **`safejson` refuses to save over a file it could not read** (`config.json`, `projects.json`, and the host tool's settings in `hooks.py`). Missing is not the same as unreadable: never treat a parse failure as `{}` before a write.
+- **`safejson` refuses to save over a file it could not read** (`config.json`, `projects.json`, and the host tool's settings in `hooks.py`). Missing is not the same as unreadable: never treat a parse failure as `{}` before a write. A `projects.json` without a `projects` list is unreadable too. Capture still starts then, with no project folders, and the dashboard and tray show why.
 - **`.jsonl` files are recorded as file changes, `.log` files are not.** ThroughLog's own data folder is excluded, or it would record itself recording.
 
 ## The database (`throughlog/store.py`, `data/throughlog.db`)

@@ -51,8 +51,8 @@ def load_projects(path: str | Path | None = None) -> list[dict[str, Any]]:
 
 
 def registered_projects() -> list[dict[str, Any]] | None:
-    """The user's own registry, or None when it is missing or unreadable. For decisions
-    that must not mistake "unknown" for "no projects", such as deleting old days."""
+    """The user's own registry, or None when it is missing, unreadable or without its
+    ``projects`` list. For decisions that must not mistake "unknown" for "no projects", such as deleting old days."""
     try:
         return load_projects(PROJECTS_PATH)
     except (OSError, ValueError):

@@ -1240,7 +1240,8 @@ def control_bar_html(token: str, *, has_capture: bool, paused: bool,
             ("Turn on privacy mode",
              "Privacy mode is off. Turning it on deletes the window titles already saved "
              "outside your projects, and saves no new ones. This cannot be undone. App "
-             "and time stay."))
+             "and time stay. Journals already written are not changed, so a title "
+             "in them stays."))
         parts.append('<form method="post" action="/action/privacy" '
                      'style="flex-basis:100%;display:flex;gap:12px;align-items:center">'
                      f'{_hidden_token(token)}<input type="hidden" name="on" '

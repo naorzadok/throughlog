@@ -527,8 +527,9 @@ def build_runtime(*, enable_agents: bool = True,
         follow_files = cfg is None and projects is None
     cfg = cfg if cfg is not None else (
         cfgmod.load_config() if cfgmod.CONFIG_PATH.exists() else {})
-    projects = projects if projects is not None else (
-        cfgmod.load_projects() if cfgmod.PROJECTS_PATH.exists() else [])
+    # A damaged project list must not cost the day: nothing in a folder is watched until it
+    # is repaired, and the clean-up of titles reports it to the dashboard and the tray.
+    projects = projects if projects is not None else (cfgmod.registered_projects() or [])
 
     roots = cfgmod.allowlist_roots(cfg, projects)
     allow = cfgmod.build_allowlist(cfg, projects)

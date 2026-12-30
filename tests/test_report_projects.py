@@ -13,10 +13,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from throughlog import store
+from throughlog import config as cfgmod, store
 from throughlog.bus import EventBus
 from throughlog.capture import ThreadSafeEmitter
 from throughlog.privacy.allowlist import Allowlist
@@ -129,6 +130,16 @@ class NothingLeft(unittest.TestCase):
         ingest_drop_folder(self.bus, self.drop, archive=self.done)
         self.assertEqual(self.bus.written, 1)
         self.assertTrue((self.done / "r.json").exists())
+
+    def test_an_unknown_project_list_leaves_nothing(self):
+        path = self.data / "projects.json"
+        path.write_text("{}", encoding="utf-8")
+        with mock.patch.object(cfgmod, "PROJECTS_PATH", path):
+            self.bus.allowlist = cfgmod.build_allowlist({}, cfgmod.registered_projects() or [])
+        self.drop_file(report(repo=str(self.tracked)))
+        ingest_drop_folder(self.bus, self.drop, archive=self.done)
+        self.bus.close()
+        self.assertEqual(bytes_holding(self.data, SECRET), [])
 
     def test_a_mixed_file_keeps_only_the_tracked_report(self):
         good = report(repo=str(self.tracked))

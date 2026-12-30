@@ -9,9 +9,10 @@ Two rules, both about windows that belong to no project in ``projects.json``:
 ``clean`` covers every copy: the day files, the database with its temporary files, and
 the agent reports kept after reading. It changes events and never removes one, so hours
 still add up, and it keeps every record at its old length: a day whose size changes counts
-as changed and would be written into the journal again.
+as changed and would be written into the journal again. Journals already written are not
+changed, so a title in one of them stays; the controls say so.
 
-**When the project list cannot be read, nothing is cleaned**, because every title would
+**When the project list cannot be read, or the file holds no list, nothing is cleaned**, because every title would
 look like one outside a project. The reason is kept in ``titles_status.json``, which the
 dashboard and the tray show. In privacy mode, though, new titles are then not stored at
 all: that mode promises less is kept, and a title once written cannot be unwritten.
@@ -56,7 +57,7 @@ def mode_in(cfg: dict[str, Any]) -> bool:
 
 def switch(on: bool, data_dir: Path | str, journal_dir: Path | str) -> str:
     """Privacy mode on or off, for the dashboard and the tray. Switching it on also cleans
-    the titles already held; returns why that failed, or "". Raises when the setting itself
+    the titles already held, not those in written journals; returns why that failed, or "". Raises when the setting itself
     could not be saved.
 
     A recorder in another process follows within seconds and cleans once more, because it

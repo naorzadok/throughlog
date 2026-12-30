@@ -53,9 +53,14 @@ def read_object(path: str | Path) -> dict[str, Any] | None:
 
 
 def read_projects(path: str | Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """``(whole file, its projects)``; both empty when the file is missing."""
-    data = read_object(path) or {}
-    projects = data.get("projects", [])
+    """``(whole file, its projects)``; both empty when the file is missing.
+
+    A file without its ``projects`` list is damaged, not empty: "no projects" makes every
+    window title one outside a project, and those are deleted. An empty list does mean none."""
+    data = read_object(path)
+    if data is None:
+        return {}, []
+    projects = data.get("projects")
     if not isinstance(projects, list) or not all(isinstance(p, dict) for p in projects):
         raise UnreadableFile(path, '"projects" is not a list of projects')
     return data, projects

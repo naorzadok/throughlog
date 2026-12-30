@@ -5,6 +5,8 @@ every file there is.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -229,6 +231,54 @@ class WhenUnsure(Folder):
         self.assertIn("projects.json", self.clean(NOW + timedelta(days=8)).problem)
         self.assertGreaterEqual(len(self.holding(OURS)), 3)
 
+    def test_a_file_without_a_list_of_projects_is_unknown(self):
+        self.plant()
+        for damaged in ({}, {"project": PROJECTS}, {"projects": None}, {"projects": "x"}):
+            self.projects.write_text(json.dumps(damaged), encoding="utf-8")
+            for how in ({"now": NOW + timedelta(days=8)}, {"everything": True}):
+                with self.subTest(damaged=damaged, how=how):
+                    self.assertIn("projects.json", self.clean(**how).problem)
+                    self.assertIn("projects.json", titles.problem_line(self.data))
+                    self.assertGreaterEqual(len(self.holding(OURS)), 3)
+                    self.assertGreaterEqual(len(self.holding()), 3)
+
+    def test_an_empty_list_means_no_projects(self):
+        self.plant()
+        self.projects.write_text('{"projects": []}', encoding="utf-8")
+        self.assertEqual(self.clean(NOW + timedelta(days=8)).problem, "")
+        self.assertEqual(self.holding(OURS) + self.holding(), [])
+
+    def test_a_recorder_starts_without_a_known_list_and_says_so(self):
+        for damaged in ("{}", "{broken"):
+            with self.subTest(damaged):
+                self.projects.write_text(damaged, encoding="utf-8")
+                rt = capture.build_runtime(enable_agents=False, enable_git=False,
+                                           enable_shell=False)
+                self.addCleanup(rt.bus.close)
+                self.assertEqual(rt.roots, [])      # nothing extra is watched
+                self.assertTrue(rt.bus.emit(window(SECRET)))
+
+    def test_the_app_opens_without_a_known_list(self):
+        from throughlog import cli, nightly, server
+        self.projects.write_text("{}", encoding="utf-8")
+        args = mock.Mock(host="127.0.0.1", port=1, no_capture=True, no_browser=True)
+        with mock.patch.object(cli, "BASE_DIR", self.root), \
+                mock.patch.object(cli, "_server_running", return_value=False), \
+                mock.patch.object(nightly, "NightlyTimer"), \
+                mock.patch.object(server, "serve") as serve, \
+                contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(cli.cmd_up(args), 0)
+        self.assertEqual(serve.call_args.kwargs["projects"], [])
+        self.assertIn("projects.json could not be read", said.getvalue())
+
+    def test_no_folder_is_suggested_from_an_unknown_list(self):
+        from throughlog import cli
+        from throughlog.safejson import UnreadableFile
+        self.projects.write_text("{}", encoding="utf-8")
+        with mock.patch.object(cli, "BASE_DIR", self.root), \
+                self.assertRaises(UnreadableFile):
+            cli.cmd_suggest(mock.Mock(min_minutes=0, limit=5))
+
     def test_there_never_was_a_list(self):
         self.projects.unlink()
         self.plant()
@@ -279,11 +329,13 @@ class PrivacyMode(Folder):
 
     def test_an_unknown_project_list_stores_no_title(self):
         self.set_mode(True)
-        self.projects.write_text("{broken", encoding="utf-8")
-        bus = self.bus(titles.Guard())
-        bus.emit(window(OURS))
-        self.assertEqual(self.holding(f'"{OURS}'), [])
-        self.assertEqual(bus.written, 1)
+        for damaged in ("{broken", "{}"):
+            with self.subTest(damaged):
+                self.projects.write_text(damaged, encoding="utf-8")
+                bus = self.bus(titles.Guard())
+                bus.emit(window(OURS))
+                self.assertEqual(self.holding(f'"{OURS}'), [])
+                self.assertEqual(bus.written, 1)
 
     def test_an_unreadable_config_keeps_the_last_known_mode(self):
         for on in (True, False):
@@ -396,6 +448,7 @@ class Switch(Folder):
         url = self.serve()
         page = self.get(url)
         self.assertIn("Turning it on deletes the window titles", page)
+        self.assertIn("Journals already written are not changed", page)
         self.assertNotIn("Privacy mode on<", page)
         token = re.search(r'name="_token" value="([^"]+)"', page).group(1)
         with self.assertRaises(urllib.error.HTTPError) as refused:
@@ -427,6 +480,7 @@ class Switch(Folder):
         from throughlog import tray
         self.plant().close()
         self.assertIn("deletes", tray.privacy_label(False))
+        self.assertIn("not from journals", tray.privacy_label(False))
         self.assertIn("is on", tray.privacy_label(True))
         self.assertIn("privacy mode", tray.status_line({}, True))
         self.assertNotIn("privacy mode", tray.status_line({}))

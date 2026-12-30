@@ -915,7 +915,11 @@ def cmd_up(args: argparse.Namespace) -> int:
         return 0
 
     cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
-    projects = load_projects()
+    try:
+        projects = load_projects()
+    except UnreadableFile as exc:       # recording goes on without the project folders
+        print(f"[tl] {exc}")
+        projects = []
 
     rt = None
     hb_stop: threading.Event | None = None

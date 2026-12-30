@@ -8,7 +8,8 @@ tray icon so the day-long recording is visible and controllable without a consol
   * *Pause / Resume* flips the privacy pause (events are dropped while paused) —
     also bound to the global ``Ctrl+Shift+P`` hotkey;
   * *Turn on privacy mode* keeps no window titles outside tracked projects, and deletes
-    those already kept; the line has a tick while it is on;
+    those already kept, except in journals already written; the line has a tick
+    while it is on;
   * *Whisper note…* pops the intent dialog — also bound to ``Ctrl+Shift+M``;
   * *Synthesize now* runs the analysis pipeline over what's captured so far;
   * *Open dashboard* raises the web dashboard in the browser — the tray serves it
@@ -64,7 +65,7 @@ def problem_line(status: dict[str, Any], titles_problem: str = "") -> str:
 def privacy_label(on: bool) -> str:
     """One click, so the line itself has to say beforehand that switching on deletes."""
     return ("Privacy mode is on (click to turn off)" if on else
-            "Turn on privacy mode (deletes saved titles outside projects)")
+            "Turn on privacy mode (deletes saved titles outside projects, not from journals)")
 
 
 def switch_privacy(on: bool, data_dir: Any, journal_dir: Any) -> str:

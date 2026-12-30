@@ -15,7 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from throughlog import appconfig, ask, cli, onboard, synthesize
+from throughlog import appconfig, ask, cli, config as cfgmod, onboard, synthesize
 from throughlog.categorize import categorize_events
 from throughlog.llm.client import LLMClient, LLMConfig, leaves_computer
 from throughlog.schema import FOCUS_SESSION, NARRATION, make_event
@@ -170,6 +170,18 @@ class Journal(unittest.TestCase):
             self.assertFalse(answer.used_llm)
             self.assertIn("girder", answer.text)
             self.assertIn("nothing was sent", answer.note)
+
+    def test_a_project_file_without_a_list_counts_as_unknown(self):
+        path = self.dir / "projects.json"
+        with mock.patch.object(cfgmod, "PROJECTS_PATH", path):
+            for text, known in (("{}", None), ('{"projects": null}', None),
+                                ('{"projects": []}', [])):
+                path.write_text(text, encoding="utf-8")
+                self.assertEqual(cfgmod.registered_projects(), known)
+                model = Recorder()
+                self._ask(model, cfgmod.registered_projects())
+                self._summary(model, cfgmod.registered_projects())
+                self.assertEqual(model.prompts, [])
 
     def test_ask_with_a_local_model_uses_everything(self):
         model = Recorder(cloud=False)
