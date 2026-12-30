@@ -42,8 +42,8 @@ from throughlog.schema import NormalizedEvent, now_iso
 from throughlog.bus import EventBus
 from throughlog.lock import CaptureLock
 from throughlog.store import DB_NAME, Database
-from throughlog.privacy.allowlist import Allowlist
 from throughlog import config as cfgmod
+from throughlog import titles
 from throughlog.sources import (os_focus, proc_monitor, fs_git, intent_bridge,
                                 agent_ingest, shell)
 
@@ -338,6 +338,24 @@ class Supervisor:
                        encoding="utf-8")
         tmp.replace(self.status_path)   # atomic swap so readers never see a half file
 
+    def note(self, name: str, problem: str) -> None:
+        """A problem that did not stop a source, or "" once it is gone."""
+        if problem:
+            self.errors[name] = problem
+        else:
+            self.errors.pop(name, None)
+
+    def beat(self) -> None:
+        """One heartbeat. Every way of running capture calls it, so none of them misses a
+        changed setting."""
+        self.write_status()
+        self._sync_bus()
+        if self.on_tick is not None:
+            try:
+                self.on_tick()
+            except Exception as exc:       # a reload failure must never stop capture
+                self.note("on_tick", f"{type(exc).__name__}: {exc}")
+
     def run_forever(self) -> None:
         """Blocking. Installs signal handlers (main thread only), runs the
         heartbeat loop, and shuts down cleanly on stop."""
@@ -345,13 +363,7 @@ class Supervisor:
         self.start()
         try:
             while not self._stop.is_set():
-                self.write_status()
-                self._sync_bus()
-                if self.on_tick is not None:
-                    try:
-                        self.on_tick()
-                    except Exception as exc:   # a reload failure must never stop capture
-                        self.errors["on_tick"] = f"{type(exc).__name__}: {exc}"
+                self.beat()
                 self._stop.wait(self.heartbeat_sec)
         except KeyboardInterrupt:
             pass
@@ -462,7 +474,7 @@ def _reload_registry(sup: Supervisor, bus: EventBus, *, exclude_dirs: list[Path]
 
     roots = cfgmod.allowlist_roots(cfg, projects)
     policy = cfgmod.diff_policy_from(cfg, projects)
-    bus.allowlist = Allowlist(roots)
+    bus.allowlist = cfgmod.build_allowlist(cfg, projects)
     bus.diff_policy = policy
     bus.app_policy = cfgmod.app_policy_from(cfg)
 
@@ -505,16 +517,22 @@ def build_runtime(*, enable_agents: bool = True,
                   enable_git: bool = True, enable_shell: bool = True,
                   heartbeat_sec: float = 30.0,
                   cfg: dict[str, Any] | None = None,
-                  projects: list[dict[str, Any]] | None = None) -> Runtime:
-    """Resolve config -> allowlist -> bus -> sources -> Supervisor (not started)."""
-    _explicit_cfg = cfg is not None or projects is not None
+                  projects: list[dict[str, Any]] | None = None,
+                  follow_files: bool | None = None) -> Runtime:
+    """Resolve config -> allowlist -> bus -> sources -> Supervisor (not started).
+
+    ``follow_files``: go by ``config.json`` and ``projects.json`` as they change. By
+    default only when neither was passed in, so a test or simulator stays hermetic."""
+    if follow_files is None:
+        follow_files = cfg is None and projects is None
     cfg = cfg if cfg is not None else (
         cfgmod.load_config() if cfgmod.CONFIG_PATH.exists() else {})
-    projects = projects if projects is not None else (
-        cfgmod.load_projects() if cfgmod.PROJECTS_PATH.exists() else [])
+    # A damaged project list must not cost the day: nothing in a folder is watched until it
+    # is repaired, and the clean-up of titles reports it to the dashboard and the tray.
+    projects = projects if projects is not None else (cfgmod.registered_projects() or [])
 
     roots = cfgmod.allowlist_roots(cfg, projects)
-    allow = Allowlist(roots)
+    allow = cfgmod.build_allowlist(cfg, projects)
     ddir = cfgmod.data_dir(cfg)
     journal_dir = cfgmod.BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
     diff_policy = cfgmod.diff_policy_from(cfg, projects)
@@ -537,9 +555,12 @@ def build_runtime(*, enable_agents: bool = True,
 
     # Adopting a project from the dashboard rewrites projects.json; without this the
     # new folder stays unwatched until the daemon is restarted, which reads as "the
-    # tool is broken". Only wire it up when we own config resolution (`cfg`/`projects`
-    # passed in explicitly means a test/simulator harness, which must stay hermetic).
-    if not _explicit_cfg:
+    # tool is broken". The clean-up of old window titles goes by the same two files.
+    if follow_files:
+        bus.title_rule = titles.Guard()
+        sup.sources.append(SourceSpec("titles", lambda _e, stop: titles.keep_clean(
+            ddir, journal_dir, stop, flush=bus.store.flush,
+            report=lambda problem: sup.note("titles", problem))))
         watcher = RegistryWatcher([cfgmod.CONFIG_PATH, cfgmod.PROJECTS_PATH])
 
         def _on_tick() -> None:
@@ -547,6 +568,7 @@ def build_runtime(*, enable_agents: bool = True,
                 _reload_registry(sup, bus, exclude_dirs=[ddir, journal_dir],
                                  state_dir=ddir, enable_git=enable_git,
                                  enable_shell=enable_shell, log=print)
+                sup.note("on_tick", "")
 
         sup.on_tick = _on_tick
 

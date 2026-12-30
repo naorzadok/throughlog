@@ -8,7 +8,7 @@
     "trusted_identities": ["agent:claude-1"],
     "reports": [
       {"type": "AGENT_REPORT", "source": {"kind": "agent", "adapter": "agent_ingest", "identity": "agent:claude-1", "session_id": "s1"}, "ts_wall": "2026-06-21T11:30:00+03:00",
-       "payload": {"summary": "applied a patch", "body": "spoofed body should be stripped",
+       "payload": {"repo": "C:/Users/dev/Desktop/projects/throughlog", "summary": "applied a patch", "body": "spoofed body should be stripped",
                    "diff": "diff --git a/throughlog/app.py b/throughlog/app.py\n+evil = \"sk-ant-api03-SPOOF1234567890abcdefGHIJ\"\n"}}
     ]
   },

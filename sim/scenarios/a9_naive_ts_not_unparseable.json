@@ -6,7 +6,7 @@
     "now": "2026-06-24T10:00:00+03:00",
     "future_tolerance_sec": 120,
     "reports": [
-      {"type": "AGENT_REPORT", "source": {"kind": "agent", "adapter": "agent_ingest", "identity": "agent:claude-1", "session_id": "s1"}, "ts_wall": "2026-06-24 09:05:00", "payload": {"summary": "ran the nightly synthesis"}}
+      {"type": "AGENT_REPORT", "source": {"kind": "agent", "adapter": "agent_ingest", "identity": "agent:claude-1", "session_id": "s1"}, "ts_wall": "2026-06-24 09:05:00", "payload": {"repo": "C:/Users/dev/Desktop/projects/throughlog", "summary": "ran the nightly synthesis"}}
     ]
   },
   "expect": {

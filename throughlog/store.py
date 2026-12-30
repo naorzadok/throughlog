@@ -783,6 +783,22 @@ class Database:
             conn.executemany("DELETE FROM events WHERE event_id = ?",
                              [(_text(i),) for i in ids])
 
+    def replace_events(
+            self, changes: Iterable[tuple[int, dict[str, Any], dict[str, Any]]]) -> int:
+        """``(row, old, new)``: put ``new`` where ``old`` still is, and say how many were.
+        Filled up with spaces to the old length, so the day does not count as changed and
+        is not written into the journal a second time."""
+        done = 0
+        with self._writing_already() as conn:
+            for row, old, new in changes:
+                found = conn.execute("SELECT body FROM events WHERE id = ?", (row,)).fetchone()
+                if found is None or _load_event(found[0]) != old:
+                    continue
+                conn.execute("UPDATE events SET body = ? WHERE id = ?",
+                             (_dump(new).ljust(len(found[0])), row))
+                done += 1
+        return done
+
     def set_file(self, day: str, path: str, row: FileRow | None) -> None:
         """Replace one file's record for a day, or remove it."""
         with self._writing_already() as conn:

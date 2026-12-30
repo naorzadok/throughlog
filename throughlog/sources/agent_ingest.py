@@ -32,7 +32,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from throughlog.privacy.gate import FIRST_PARTY_KEY
+from throughlog.privacy.gate import (FIRST_PARTY_KEY, REPORT_FOLDER_KEYS,
+                                     REPORTED_KEY)
 from throughlog.schema import (
     NormalizedEvent, Source, validate, now_iso,
     AGENT_REPORT, SCHEMA_VERSION,
@@ -71,6 +72,8 @@ def _anomalies(ev: NormalizedEvent, now: str, cfg: AgentIngestConfig) -> list[st
 def _rejected_stub(raw: dict, errors: list[str], now: str) -> NormalizedEvent:
     """An audit record that a report was rejected — without trusting its content."""
     ident = ""
+    said = raw.get("payload")
+    said = said if isinstance(said, dict) else {}
     src = raw.get("source")
     if isinstance(src, dict):
         ident = str(src.get("identity", ""))[:80]
@@ -79,7 +82,10 @@ def _rejected_stub(raw: dict, errors: list[str], now: str) -> NormalizedEvent:
         source=Source(kind="agent", adapter="agent_ingest", identity=ident),
         ts_wall=now,
         payload={"rejected": True, "reasons": errors,
-                 "claimed_type": str(raw.get("type", ""))[:40]},
+                 "claimed_type": str(raw.get("type", ""))[:40],
+                 # For the gate only: a stub from an untracked folder is not kept.
+                 REPORTED_KEY: {k: said[k] for k in (*REPORT_FOLDER_KEYS, "files")
+                                if said.get(k)}},
         recv_ts=now,
         trust="rejected",
     )
@@ -89,8 +95,8 @@ def _rejected_stub(raw: dict, errors: list[str], now: str) -> NormalizedEvent:
 def ingest_report(raw: dict, *, now: str | None = None,
                   cfg: AgentIngestConfig | None = None,
                   first_party: bool = False) -> NormalizedEvent:
-    """Validate + trust-classify one agent report. Always returns an event
-    (never drops): rejected reports become audit stubs.
+    """Validate + trust-classify one agent report. Always returns an event: rejected
+    reports become audit stubs. The gate then refuses the ones from untracked folders.
 
     ``first_party`` says the report came in over a **local** transport — today that
     means the drop folder, a filesystem path only local processes can write. It
@@ -117,6 +123,7 @@ def ingest_report(raw: dict, *, now: str | None = None,
     # `_first_party` (or `_diff_clean`) loses it here, before we set ours.
     ev = NormalizedEvent.from_dict(rec)
     ev.recv_ts = now
+    ev.payload[REPORTED_KEY] = True
     reasons = _anomalies(ev, now, cfg)
     if reasons:
         ev.trust = "low_trust"
@@ -138,7 +145,10 @@ def ingest_report(raw: dict, *, now: str | None = None,
 def ingest_drop_folder(emitter, folder, *, cfg: AgentIngestConfig | None = None,
                        archive=None, first_party: bool = True) -> int:
     """Ingest every *.json report file in ``folder`` through the gate/bus. Each
-    file may hold one report object or a list of them. Returns the count emitted.
+    file may hold one report object or a list of them. Returns the count offered.
+
+    The delivered file holds text that never went through the gate, so ``archive``
+    receives only the reports that were stored. The rest is deleted with the file.
 
     ``first_party`` defaults to True because that is what this function *is*: a
     local filesystem folder, writable only by processes already running as this
@@ -160,12 +170,26 @@ def ingest_drop_folder(emitter, folder, *, cfg: AgentIngestConfig | None = None,
             count += 1
             continue
         reports = data if isinstance(data, list) else [data]
+        kept = []
         for raw in reports:
-            emitter.emit(ingest_report(raw, cfg=cfg, first_party=first_party))
+            ev = ingest_report(raw if isinstance(raw, dict) else {}, cfg=cfg,
+                               first_party=first_party)
+            # A malformed report that names no folder leaves only its stub.
+            placed = ev.payload.get(REPORTED_KEY)
+            if emitter.emit(ev) is not False and placed:
+                kept.append(raw)
             count += 1
-        if archive is not None:
-            from pathlib import Path as _P
-            f.replace(_P(archive) / f.name)
+        if archive is None:
+            continue
+        if not kept:
+            f.unlink()
+        elif len(kept) == len(reports):
+            f.replace(Path(archive) / f.name)
+        else:
+            tmp = Path(archive) / f"{f.name}.tmp"
+            tmp.write_text(json.dumps(kept, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(Path(archive) / f.name)
+            f.unlink()
     return count
 
 

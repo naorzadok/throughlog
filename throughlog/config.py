@@ -51,8 +51,8 @@ def load_projects(path: str | Path | None = None) -> list[dict[str, Any]]:
 
 
 def registered_projects() -> list[dict[str, Any]] | None:
-    """The user's own registry, or None when it is missing or unreadable. For decisions
-    that must not mistake "unknown" for "no projects", such as deleting old days."""
+    """The user's own registry, or None when it is missing, unreadable or without its
+    ``projects`` list. For decisions that must not mistake "unknown" for "no projects", such as deleting old days."""
     try:
         return load_projects(PROJECTS_PATH)
     except (OSError, ValueError):
@@ -89,6 +89,15 @@ def allowlist_roots(config: dict[str, Any] | None = None,
             seen.add(key)
             out.append(r)
     return out
+
+
+def build_allowlist(config: dict[str, Any], projects: list[dict[str, Any]]) -> Any:
+    """The boundary capture works within: the tracked folders, and the git addresses of
+    the same projects for reports that name one instead of a folder."""
+    from throughlog.privacy.allowlist import Allowlist
+    remotes = [r for p in projects
+               for r in (p.get("signals", {}) or {}).get("git_remotes", []) or [] if r]
+    return Allowlist(allowlist_roots(config, projects), remotes)
 
 
 def data_dir(config: dict[str, Any] | None = None) -> Path:

@@ -1,0 +1,83 @@
+{
+  "name": "a10_untracked_report",
+  "description": "A10 — agent reports obey the project list. Four reports arrive over the local transport: one from a tracked folder, one from a folder no project covers, one that names no folder, and a malformed one from the untracked folder. Only the first is stored, and no word of the others reaches the disk.",
+  "allowlist": [
+    "C:/Users/dev/Desktop/projects/throughlog"
+  ],
+  "agents": {
+    "now": "2026-06-24T10:01:00+03:00",
+    "first_party": true,
+    "reports": [
+      {
+        "schema_version": 2,
+        "type": "AGENT_REPORT",
+        "ts_wall": "2026-06-24T10:00:00+03:00",
+        "source": {
+          "kind": "agent",
+          "adapter": "claude-code",
+          "identity": "agent:claude-code"
+        },
+        "payload": {
+          "repo": "C:/Users/dev/Desktop/projects/throughlog",
+          "summary": "tidied the parser"
+        }
+      },
+      {
+        "schema_version": 2,
+        "type": "AGENT_REPORT",
+        "ts_wall": "2026-06-24T10:00:10+03:00",
+        "source": {
+          "kind": "agent",
+          "adapter": "claude-code",
+          "identity": "agent:claude-code"
+        },
+        "payload": {
+          "repo": "C:/Users/dev/Desktop/private/taxes",
+          "summary": "zebrafish totals"
+        }
+      },
+      {
+        "schema_version": 2,
+        "type": "AGENT_REPORT",
+        "ts_wall": "2026-06-24T10:00:20+03:00",
+        "source": {
+          "kind": "agent",
+          "adapter": "claude-code",
+          "identity": "agent:claude-code"
+        },
+        "payload": {
+          "summary": "walrus without a folder"
+        }
+      },
+      {
+        "schema_version": 2,
+        "type": "AGENT_REPORT",
+        "source": {
+          "kind": "agent",
+          "adapter": "claude-code",
+          "identity": "agent:narwhal"
+        },
+        "payload": {
+          "repo": "C:/Users/dev/Desktop/private/taxes",
+          "summary": "narwhal malformed"
+        }
+      }
+    ]
+  },
+  "expect": {
+    "written": 1,
+    "event_types": {
+      "AGENT_REPORT": 1
+    },
+    "dropped": {
+      "not_in_allowlist": 2,
+      "missing_path": 1
+    },
+    "persisted_absent": [
+      "zebrafish",
+      "walrus",
+      "narwhal",
+      "taxes"
+    ]
+  }
+}

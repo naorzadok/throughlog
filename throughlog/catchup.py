@@ -120,11 +120,13 @@ def owed(records: dict[str, dict[str, Any]], sizes: dict[str, int], *,
 # --------------------------------------------------------------------------- #
 def run(files: dict[str, Path], *, journal_dir: Path, client: Any, options: Any,
         limit: int, model_ok: bool,
-        run_day: Callable[[Path, dict[str, int], Any], Any], total: Any) -> Report:
+        run_day: Callable[[Path, dict[str, int], Any], Any], total: Any,
+        projects: list[dict[str, Any]] | None = None) -> Report:
     """Catch up on ``files`` (``{day: path}``, already without the main run's days).
 
     ``run_day(path, sizes, client)`` runs the ordinary pipeline over one day in catch-up
-    mode; its day counts and problems are added to ``total``, the main run's result."""
+    mode; its day counts and problems are added to ``total``, the main run's result.
+    ``projects`` decides what a rebuilt summary may send to a cloud model."""
     report = Report()
     journal_dir = Path(journal_dir)
     sizes = daystatus.day_sizes(list(files.values()))
@@ -170,7 +172,7 @@ def run(files: dict[str, Path], *, journal_dir: Path, client: Any, options: Any,
         if asking and failures >= MAX_FAILURES:
             asking = False
 
-    _rebuild(journal_dir, periods, client if asking else None, has_model, report)
+    _rebuild(journal_dir, periods, client if asking else None, has_model, report, projects)
     total.summaries.extend(pk for pk in report.summaries if pk not in total.summaries)
     total.problems.extend(report.problems)
     # Nothing is dropped for being tried this run: a day that failed again still waits.
@@ -217,14 +219,15 @@ def _add_period(periods: dict[str, str], day: str, options: Any) -> None:
 
 
 def _rebuild(journal_dir: Path, periods: dict[str, str], client: Any, has_model: bool,
-             report: Report) -> None:
+             report: Report, projects: list[dict[str, Any]] | None) -> None:
     """Rebuild each owed summary once. A summary already there is replaced only by one the
     model wrote; until then it stays owed."""
     for pk, gran in sorted(periods.items()):
         exists = (journal_dir / "summaries" / f"{pk}.md").exists()
         if client is None and (exists or has_model):
             continue
-        body, err = synthesize.summarize_period(journal_dir, pk, gran, client=client)
+        body, err = synthesize.summarize_period(journal_dir, pk, gran, client=client,
+                                                projects=projects)
         if err:
             report.problems.append(err)
         if body and not (err and exists):

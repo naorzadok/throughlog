@@ -8,12 +8,15 @@ by the redactors.
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable
 from pathlib import Path
 
 
 class Allowlist:
-    def __init__(self, roots: list[Path] | list[str]):
+    def __init__(self, roots: list[Path] | list[str],
+                 remotes: Iterable[str] = ()):
         self._roots: list[str] = [self._norm(r) for r in roots]
+        self._remotes = {self._remote(r) for r in remotes if r}
 
     @staticmethod
     def _norm(p: Path | str) -> str:
@@ -36,6 +39,17 @@ class Allowlist:
             if np == r or np.startswith(r + os.sep):
                 return True
         return False
+
+    def allows_remote(self, remote: str) -> bool:
+        """True if ``remote`` is the git address of a tracked project. Agent reports and
+        pulled pull requests name one instead of a folder."""
+        return self._remote(remote) in self._remotes
+
+    @staticmethod
+    def _remote(url: str) -> str:
+        from throughlog.onboard import normalize_remote
+        out = (normalize_remote(url) or url).strip().rstrip("/")
+        return out.casefold().removesuffix(".git")
 
     def __bool__(self) -> bool:
         return bool(self._roots)

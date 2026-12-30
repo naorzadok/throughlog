@@ -26,6 +26,7 @@
     "shell_coalesce_sec": 120
   },
   "privacy": {
+    "privacy_mode": false,
     "allowlist_extra": [],
     "diff_digest": true,
     "commit_body": true,

@@ -80,6 +80,15 @@ class DamagedFilesAreKept(TempCase):
 
 
 class HealthyFilesStillSave(TempCase):
+    def test_a_registry_without_its_list_is_kept(self):
+        folder = self.dir / "work"
+        folder.mkdir()
+        for raw in (b"{}", b'{"project": []}'):
+            self.projects.write_bytes(raw)
+            with self.assertRaises(safejson.UnreadableFile):
+                appconfig.add_project(folder)
+            self.assertEqual(self.projects.read_bytes(), raw)
+
     def test_missing_registry_is_created(self):
         folder = self.dir / "newapp"
         folder.mkdir()

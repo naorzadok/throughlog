@@ -8,7 +8,7 @@ it and passes it through the privacy gate like every other event.
 
     AgentReporter(identity="agent:claude-code").report(
         summary="refactored the parser; all tests green",
-        project="throughlog",
+        repo="C:/work/throughlog",      # default: the current folder
         files=["throughlog/categorize.py"], tool="claude-code")
 
 There is deliberately no network transport. A folder on this machine is something
@@ -18,6 +18,9 @@ post to an address. It also works when capture is not running: the report waits.
   * ``build_report(...)`` is a pure builder for the dict ``schema.validate`` accepts.
   * ``AgentReporter.send(report)`` writes it and never raises, because an agent's
     main job must not fail when the journal does.
+
+A report is stored only when it comes from a folder of a tracked project, so one that
+names no folder is sent with the folder the agent runs in.
 
 No LLM. Standard library only.
 """
@@ -107,6 +110,8 @@ class AgentReporter:
 
     def report(self, summary: str, **kw: Any) -> SendResult:
         """Build a report from the given fields and send it."""
+        if not kw.get("repo") and not any(os.path.isabs(str(f)) for f in kw.get("files") or []):
+            kw["repo"] = os.getcwd()
         report = build_report(
             summary=summary, identity=self.identity,
             tool=kw.pop("tool", self.tool),

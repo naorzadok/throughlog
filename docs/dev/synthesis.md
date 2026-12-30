@@ -33,7 +33,7 @@ path 0.95 > jira 0.85 > git-remote 0.82 > domain 0.80 > title-keyword ≤0.78 > 
 
 - Title-keyword scales with hits (`0.50 + 0.08·hits`, capped at 0.78), so its rank depends on the data. `app` is the *weakest* signal.
 - At or above `THRESHOLD` (0.51) the project is assigned deterministically with **no model call**.
-- Only the ambiguous, text-bearing residue is sent, batched into **one** call (per-event calls die on rate-limited free models). Hallucinated project ids and sub-threshold answers become `needs_review`.
+- Only the ambiguous, text-bearing residue is sent. A cloud model gets only events that tie between tracked projects; events matching no project go only to a model on this computer, otherwise they stay `needs_review` (see [privacy-and-deletion.md](privacy-and-deletion.md)). It is batched into **one** call (per-event calls die on rate-limited free models). Hallucinated project ids and sub-threshold answers become `needs_review`.
 - **Attribution is never frozen to disk.** `run_pipeline` recategorizes on every run and writes nothing back. `tl adopt` depends on this; `tests/test_adopt.py::LateAttribution` guards it.
 
 ## Intent (`throughlog/intent/ladder.py`)

@@ -290,7 +290,8 @@ class ThroughTheGate(unittest.TestCase):
         # whole opt-in block is skipped and the diff falls through to the strip.
         ev = NormalizedEvent(event_id="a1", type="AGENT_REPORT", ts_wall=now_iso(),
                              source=Source(adapter="agent", identity="claude", kind="agent"),
-                             payload={"summary": "did work", "diff": PY_DIFF})
+                             payload={"summary": "did work", "diff": PY_DIFF,
+                                      "repo": os.path.join(os.sep, "repo")})
         out = gate(ev, self.allow, dp.DiffPolicy(diff_digest=True))
         self.assertIsInstance(out, NormalizedEvent)
         self.assertNotIn("diff_digest", out.payload)

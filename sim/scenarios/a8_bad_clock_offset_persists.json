@@ -7,7 +7,7 @@
     "trusted_identities": ["agent:claude-1"],
     "future_tolerance_sec": 120,
     "reports": [
-      {"type": "AGENT_REPORT", "source": {"kind": "agent", "adapter": "agent_ingest", "identity": "agent:claude-1", "session_id": "s1"}, "ts_wall": "2026-06-24T11:30:00+03:00", "clock_offset_sec": "abc", "payload": {"summary": "ran the nightly synthesis"}}
+      {"type": "AGENT_REPORT", "source": {"kind": "agent", "adapter": "agent_ingest", "identity": "agent:claude-1", "session_id": "s1"}, "ts_wall": "2026-06-24T11:30:00+03:00", "clock_offset_sec": "abc", "payload": {"repo": "C:/Users/dev/Desktop/projects/throughlog", "summary": "ran the nightly synthesis"}}
     ]
   },
   "expect": {

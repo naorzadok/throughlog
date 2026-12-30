@@ -6,9 +6,9 @@
     "now": "2026-06-21T18:00:00+03:00",
     "trusted_identities": ["agent:claude-1", "agent:claude-2"],
     "reports": [
-      {"type": "AGENT_REPORT", "source": {"kind": "agent", "adapter": "agent_ingest", "identity": "agent:claude-1", "session_id": "s-a1"}, "ts_wall": "2026-06-21T17:00:00+03:00", "payload": {"summary": "agent one built the parser"}},
-      {"type": "AGENT_REPORT", "source": {"kind": "agent", "adapter": "agent_ingest", "identity": "agent:claude-2", "session_id": "s-a2"}, "ts_wall": "2026-06-21T17:01:00+03:00", "payload": {"summary": "agent two ran the test suite"}},
-      {"type": "AGENT_REPORT", "source": {"kind": "agent", "adapter": "agent_ingest", "identity": "agent:claude-1", "session_id": "s-a1"}, "ts_wall": "2026-06-21T17:05:00+03:00", "payload": {"summary": "agent one wrote the docs"}}
+      {"type": "AGENT_REPORT", "source": {"kind": "agent", "adapter": "agent_ingest", "identity": "agent:claude-1", "session_id": "s-a1"}, "ts_wall": "2026-06-21T17:00:00+03:00", "payload": {"repo": "C:/Users/dev/Desktop/projects/throughlog", "summary": "agent one built the parser"}},
+      {"type": "AGENT_REPORT", "source": {"kind": "agent", "adapter": "agent_ingest", "identity": "agent:claude-2", "session_id": "s-a2"}, "ts_wall": "2026-06-21T17:01:00+03:00", "payload": {"repo": "C:/Users/dev/Desktop/projects/throughlog", "summary": "agent two ran the test suite"}},
+      {"type": "AGENT_REPORT", "source": {"kind": "agent", "adapter": "agent_ingest", "identity": "agent:claude-1", "session_id": "s-a1"}, "ts_wall": "2026-06-21T17:05:00+03:00", "payload": {"repo": "C:/Users/dev/Desktop/projects/throughlog", "summary": "agent one wrote the docs"}}
     ]
   },
   "expect": {

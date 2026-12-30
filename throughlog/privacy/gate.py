@@ -1,11 +1,12 @@
 """The privacy gate — the mandatory chokepoint before persistence/egress.
 
-gate(event, allowlist, policy=DEFAULT_POLICY, app_policy=DEFAULT_APP_POLICY)
+gate(event, allowlist, policy=DEFAULT_POLICY, app_policy=DEFAULT_APP_POLICY, inside=None)
     -> NormalizedEvent (stamped) | Dropped
 
 Deterministic. Runs:
   0. consume the ``_first_party`` transient (see FIRST_PARTY_KEY),
   1. allowlist check on path-bearing event types,
+  1a. the same check on agent reports, by the folders or files they name,
   1b. (opt-in, default OFF) sensitive-app denylist — a denied focus/deep-work
       session is anonymized to a duration-only time block rather than dropped,
   2. refuse CLIPBOARD events: clipboard capture was removed, so nothing from a
@@ -18,6 +19,8 @@ Deterministic. Runs:
       line); its text is never stored,
   3. content-field stripping (metadata-by-default) for everything not kept above,
   4. recursive redaction of every remaining string value (secrets + home paths),
+  4b. (privacy mode, default OFF) windows outside the tracked projects keep only their
+      app and time (``privacy/titles.py``),
   5. privacy audit stamp.
 
 The agent-report trust split is by **transport, not by content**: a report read
@@ -32,17 +35,20 @@ stripped, and no title is anonymized.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
+from pathlib import PureWindowsPath
 from typing import Any
 
 from throughlog.schema import (NormalizedEvent, Privacy, now_iso, AGENT_REPORT, CLIPBOARD,
                                DEEP_WORK, FILE_CHANGE, FOCUS_SESSION, GIT_COMMIT,
-                               SHELL_COMMAND)
+                               LONG_RUN, SHELL_COMMAND)
 from throughlog.privacy.allowlist import Allowlist
 from throughlog.privacy import redactors
 from throughlog.privacy import app_policy as ap
 from throughlog.privacy import diff_digest as dd
 from throughlog.privacy import diff_policy as dp
+from throughlog.privacy import titles
 from throughlog.privacy.app_policy import AppPolicy, DEFAULT_APP_POLICY
 from throughlog.privacy.diff_policy import DiffPolicy, DEFAULT_POLICY
 from throughlog.store import iter_lines
@@ -58,9 +64,9 @@ _PATH_GATED: dict[str, str] = {FILE_CHANGE: "path", GIT_COMMIT: "repo",
                                SHELL_COMMAND: "cwd"}
 
 # Event types carrying a window title/process, i.e. the ones the app denylist can
-# reduce to an anonymous time block. LONG_RUN is deliberately absent: it is an
-# unattended background process, not something a person is looking at.
-_ANONYMIZABLE_TYPES = frozenset({FOCUS_SESSION, DEEP_WORK})
+# reduce to an anonymous time block. A long run has no title, but its command line says
+# as much (`viewer.exe "tax return.pdf"`), so it counts as one here.
+_ANONYMIZABLE_TYPES = frozenset({FOCUS_SESSION, DEEP_WORK, LONG_RUN})
 
 # Only first-party local events may ever retain a diff/body. These two are
 # first-party by construction — they are produced by an adapter running on this
@@ -80,6 +86,11 @@ _DIFF_AWARE_TYPES = frozenset({FILE_CHANGE, GIT_COMMIT})
 # consumes it — it is popped before anything else runs, so it can never be
 # persisted even by a future writer that forgets the transient rule.
 FIRST_PARTY_KEY = "_first_party"
+
+# The transient that says "this event came in as a report", whatever type it claims.
+# For the stub of a malformed report it is a dict of the folders the report named.
+REPORTED_KEY = "_reported"
+REPORT_FOLDER_KEYS = ("repo", "cwd")
 
 # Raw content fields that are stripped entirely (metadata-by-default).
 _CONTENT_DROP_KEYS = ("content", "file_contents", "diff", "body", "text_full", "snippet_full")
@@ -152,9 +163,57 @@ def _capture_diff(event: NormalizedEvent, policy: DiffPolicy,
         redactions.add(dp.DIFF_DIGESTED)
 
 
+def _is_absolute(path: str) -> bool:
+    return bool(PureWindowsPath(path).root)       # also true for a POSIX "/path"
+
+
+def _report_outside(payload: dict[str, Any], reported: Any,
+                    allowlist: Allowlist) -> str:
+    """Why an agent report may not be stored, or "". Removes the files of a storable
+    report that lie outside every tracked project.
+
+    Every folder the report names must be tracked. One that names no folder is judged by
+    its files; one that names neither cannot be placed, so it is refused like any other
+    event without a path. The stub of a malformed report carries the folders it claimed
+    in ``reported``, and is kept only when it claimed none or a tracked one."""
+    stub = isinstance(reported, dict)
+    claims = reported if stub else payload
+    folders = [claims[k] for k in REPORT_FOLDER_KEYS if claims.get(k)]
+    base = ""
+    for folder in folders:
+        if not isinstance(folder, str):
+            return "not_in_allowlist"
+        if _is_absolute(folder):
+            if not allowlist.allows(folder):
+                return "not_in_allowlist"
+            base = base or folder
+        elif not allowlist.allows_remote(folder):
+            return "not_in_allowlist"
+
+    listed = claims.get("files")
+    files = [listed] if isinstance(listed, str) else (
+        [f for f in listed if isinstance(f, str)] if isinstance(listed, list) else [])
+    absolute = [f for f in files if _is_absolute(f)]
+    if not folders:
+        if not any(allowlist.allows(f) for f in absolute):
+            return "not_in_allowlist" if absolute else "" if stub else "missing_path"
+
+    if files and not stub:
+        def inside(f: str) -> bool:
+            if _is_absolute(f):
+                return allowlist.allows(f)
+            if base:
+                return allowlist.allows(os.path.join(base, f))
+            return ".." not in PureWindowsPath(f).parts
+
+        payload["files"] = [f for f in files if inside(f)]
+    return ""
+
+
 def gate(event: NormalizedEvent, allowlist: Allowlist,
          policy: DiffPolicy = DEFAULT_POLICY,
-         app_policy: AppPolicy = DEFAULT_APP_POLICY) -> NormalizedEvent | Dropped:
+         app_policy: AppPolicy = DEFAULT_APP_POLICY,
+         inside: titles.Inside | None = None) -> NormalizedEvent | Dropped:
     redactions: set[str] = set()
 
     # 0. Consume the transient. Popped first and unconditionally: it must not
@@ -173,12 +232,20 @@ def gate(event: NormalizedEvent, allowlist: Allowlist,
         if not allowlist.allows(str(path)):
             return Dropped("not_in_allowlist", event)
 
+    # 1a. Agent reports follow the project list like everything else. A report from a
+    #     folder that is not tracked stores nothing, not even that it arrived.
+    reported = event.payload.pop(REPORTED_KEY, None)
+    if reported is not None or event.type == AGENT_REPORT:
+        reason = _report_outside(event.payload, reported, allowlist)
+        if reason:
+            return Dropped(reason, event)
+
     # 1b. Sensitive-app denylist. A denied session is anonymized, never dropped, so
     #     the day still adds up to its real hours and a private stretch reads as
     #     "deliberately not recorded" rather than an unexplained gap. A denied window
     #     seen only in the *background* costs that one satellite, not the session.
     if app_policy.enabled and event.type in _ANONYMIZABLE_TYPES:
-        if ap.is_denied(str(event.payload.get("anchor", "")),
+        if ap.is_denied(str(event.payload.get("anchor") or event.payload.get("cmdline", "")),
                         str(event.payload.get("process", "")), app_policy):
             event.payload = ap.anonymize_focus(event.payload)
             redactions.add(ap.APP_DENIED)
@@ -239,6 +306,14 @@ def gate(event: NormalizedEvent, allowlist: Allowlist,
 
     # 4. Redact every remaining string value (secrets + home paths).
     event.payload = _redact_walk(event.payload, redactions)
+
+    # 4b. Privacy mode: outside the tracked projects only the app and the time stay.
+    #     After the scrub, so the title is judged as it would be stored.
+    if inside is not None:
+        kept = titles.trim(event.type, event.payload, inside)
+        if kept is not event.payload:
+            event.payload = kept
+            redactions.add(titles.TITLE_NOT_KEPT)
 
     # 5. Stamp the audit trail.
     event.privacy = Privacy(gate_version=GATE_VERSION,

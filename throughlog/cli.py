@@ -28,7 +28,8 @@ from typing import Any
 from throughlog import catchup, daystatus, diskcrypt, store, synthesize
 from throughlog.safejson import UnreadableFile
 from throughlog.schema import GIT_COMMIT, NormalizedEvent
-from throughlog.categorize import categorize_events
+from throughlog.categorize import categorize_events, title_rule
+from throughlog.privacy.titles import trim
 from throughlog.config import (
     load_config, load_projects, data_dir, diff_policy_from, synthesis_options_from, BASE_DIR,
 )
@@ -243,9 +244,22 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
                 ev.payload.pop("body", None)
     generated.mark_generated(events)
     categorize_events(events, projects, client=client)
+    _drop_outside_titles(events, projects)
     return synthesize.run(events, projects, journal_dir=journal_dir,
                           client=client, today=today, options=options,
                           day_sizes=day_sizes, catch_up=catch_up)
+
+
+def _drop_outside_titles(events: list[NormalizedEvent],
+                         projects: list[dict[str, Any]]) -> None:
+    """The journal is kept for good, so it never gets a title that is kept for days. A
+    window that a model gave to a project keeps its title. One that got there by a signal is
+    judged by its own words: the signal may be a project window that was open behind it."""
+    inside = title_rule(projects)
+    for ev in events:
+        a = ev.attribution
+        ev.payload = trim(ev.type, ev.payload, inside, own=bool(
+            a and a.project_id and not str(a.method or "").startswith("signal")))
 
 
 def _attribution_counts(events: list[NormalizedEvent]) -> dict[str, int]:
@@ -281,7 +295,8 @@ def _catch_up(cfg: dict[str, Any], ddir: Path, projects: list[dict[str, Any]],
     try:
         report = catchup.run(
             files, journal_dir=journal_dir, client=client, options=options, limit=limit,
-            model_ok=not synthrun.model_problems(res, client)[0], run_day=run_day, total=res)
+            model_ok=not synthrun.model_problems(res, client)[0], run_day=run_day, total=res,
+            projects=projects)
     except Exception as exc:                    # noqa: BLE001
         import traceback
         synthrun.append_log(ddir, traceback.format_exc())
@@ -435,6 +450,11 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
             f"({m['prompt_tokens']} in / {m['completion_tokens']} out), "
             f"{m['latency_sec']}s")
 
+    from throughlog import titles
+    problem = titles.clean(ddir, journal_dir).problem
+    if problem:
+        say(f"[tl] old window titles could not be deleted: {problem}")
+
     # Clean-up of old raw days. It lives here rather than in nightly.py because every
     # scheduled route (the in-process timer, the admin schtasks job, the tray's
     # "Synthesize now") reaches the world through this one command, and the archive
@@ -479,6 +499,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
     Reads the already-synthesized entries/archive sections (never the bus) and writes
     journal/summaries/<period>.md. The automatic path is `synthesize` with
     synthesis.summary_cadence on; this is the on-demand/backfill convenience."""
+    from throughlog import config as cfgmod
     cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
     journal_dir = Path(args.journal_dir) if args.journal_dir \
         else BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
@@ -487,7 +508,8 @@ def cmd_summarize(args: argparse.Namespace) -> int:
     period_key = synthesize._period_key(anchor, period)
     client = build_client(cfg, enable=not args.no_llm)
 
-    body, err = synthesize.summarize_period(journal_dir, period_key, period, client=client)
+    body, err = synthesize.summarize_period(journal_dir, period_key, period, client=client,
+                                            projects=cfgmod.registered_projects())
     if not body:
         print(f"[tl] no activity recorded for {period} {period_key} under {journal_dir}.")
         return 0
@@ -502,6 +524,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
 def cmd_init(args: argparse.Namespace) -> int:
     """Auto-discover git repos under a root into a ready-to-edit projects.json."""
     from throughlog import onboard
+    from throughlog.llm.client import leaves_computer
     root = Path(args.root).expanduser()
     if not root.exists():
         print(f"[tl] scan root does not exist: {root}")
@@ -513,7 +536,10 @@ def cmd_init(args: argparse.Namespace) -> int:
     if getattr(args, "llm", False):
         cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
         client = build_client(cfg, enable=True)
-        if client:
+        if client and args.dry_run and leaves_computer(client):
+            print("[tl] dry run: nothing is sent to a cloud model, so keywords and "
+                  "descriptions are the plain ones.")
+        elif client:
             print("[tl] LLM enrichment on — sending each repo's structure + README "
                   "(never file contents) to refine keywords/description.")
     discovered, existing, path = onboard.init_registry(
@@ -538,15 +564,15 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
-def _load_raw_events(events_dir: Path) -> list[dict]:
-    """Every persisted event dict under `events_dir`, un-reconciled.
+def _load_raw_events(events_dir: Path, days: list[Path] | None = None) -> list[dict]:
+    """Every persisted event dict under `events_dir` (or of `days`), un-reconciled.
 
     `adopt`'s analysis works on raw dicts (it only reads type/payload/ts_wall) and
     wants every copy, so it deliberately skips the reconcile step `gather_events`
     does — de-duplication would not change any answer here."""
     from throughlog.timeline import load_jsonl
     raw: list[dict] = []
-    for p in store.captured_days(events_dir):
+    for p in store.captured_days(events_dir) if days is None else days:
         raw.extend(load_jsonl(p))
     return raw
 
@@ -686,18 +712,22 @@ def cmd_suggest(args: argparse.Namespace) -> int:
     it; this closes that loop."""
     from throughlog import adopt as adoptmod
     from throughlog import config as cfgmod
+    from throughlog import titles
     from throughlog.privacy.allowlist import Allowlist
 
     cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
     projects = load_projects()
     events_dir = cfgmod.data_dir(cfg) / "events"
+    if titles.mode_in(cfg):
+        print("[tl] no suggestions while privacy mode is on.")
+        return 0
     if not events_dir.is_dir():
         print(f"[tl] no captured events under {events_dir} — run `tl up` first.")
         return 0
 
     allow = Allowlist([str(r) for r in cfgmod.allowlist_roots(cfg, projects)])
     suggestions = adoptmod.suggest_untracked(
-        _load_raw_events(events_dir), allow,
+        _load_raw_events(events_dir, titles.suggestion_days(events_dir, cfg)), allow,
         min_seconds=max(0.0, args.min_minutes) * 60.0, limit=args.limit,
         search_roots=adoptmod.search_roots_from(projects),
         known_names=adoptmod.tracked_names(projects))
@@ -885,7 +915,11 @@ def cmd_up(args: argparse.Namespace) -> int:
         return 0
 
     cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
-    projects = load_projects()
+    try:
+        projects = load_projects()
+    except UnreadableFile as exc:       # recording goes on without the project folders
+        print(f"[tl] {exc}")
+        projects = []
 
     rt = None
     hb_stop: threading.Event | None = None
@@ -896,14 +930,14 @@ def cmd_up(args: argparse.Namespace) -> int:
                                enable_git=not args.no_git,
                                enable_shell=not args.no_shell,
                                heartbeat_sec=args.heartbeat, cfg=cfg,
-                               projects=projects)
+                               projects=projects, follow_files=True)
             rt.sup.start()
             hb_stop = threading.Event()
 
             def _heartbeat() -> None:
                 while not hb_stop.is_set():
                     try:
-                        rt.sup.write_status()
+                        rt.sup.beat()
                     except Exception:
                         pass
                     hb_stop.wait(args.heartbeat)
@@ -1054,6 +1088,7 @@ def cmd_report(args: argparse.Namespace) -> int:
 def cmd_ask(args: argparse.Namespace) -> int:
     """Answer a natural-language question grounded in the synthesized journal."""
     from throughlog import ask as askmod
+    from throughlog import config as cfgmod
     cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
     journal_dir = Path(args.journal_dir) if args.journal_dir \
         else BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
@@ -1070,8 +1105,11 @@ def cmd_ask(args: argparse.Namespace) -> int:
         return 1
 
     client = build_client(cfg, enable=not args.no_llm)
-    ans = askmod.answer(question, corpus, client, top_k=args.top)
+    ans = askmod.answer(question, corpus, client, top_k=args.top,
+                        projects=cfgmod.registered_projects())
     print(ans.text)
+    if ans.note:
+        print(f"\n[tl] {ans.note}")
     if ans.error:
         print(f"\n[tl] (llm unavailable: {ans.error} — showed retrieved sections instead)")
     if args.show_sources and ans.sources:
@@ -1084,7 +1122,6 @@ def cmd_pull(args: argparse.Namespace) -> int:
     import os
     from throughlog import config as cfgmod
     from throughlog.bus import EventBus
-    from throughlog.privacy.allowlist import Allowlist
     from throughlog.sources import github_pull
 
     cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
@@ -1102,9 +1139,8 @@ def cmd_pull(args: argparse.Namespace) -> int:
         print("[tl] no GitHub remotes in projects.json signals.git_remotes — nothing to pull.")
         return 0
 
-    roots = cfgmod.allowlist_roots(cfg, projects)
     ddir = cfgmod.data_dir(cfg)
-    bus = EventBus(ddir / "events", Allowlist([str(r) for r in roots]),
+    bus = EventBus(ddir / "events", cfgmod.build_allowlist(cfg, projects),
                    store=store.Database(ddir / store.DB_NAME))
     print(f"[tl] pulling {len(pullable)} GitHub repo(s){' (watch)' if args.watch else ''}…")
     try:

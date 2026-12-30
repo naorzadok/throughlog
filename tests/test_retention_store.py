@@ -591,7 +591,7 @@ class MissingEntries(AfterARun):
 
     def test_a_project_only_a_model_could_name_counts_too(self) -> None:
         self.first(test_catch_up._Model(OLDEST))
-        self.listed.return_value = test_catch_up.PROJECTS       # no rule matches the events
+        self.listed.return_value = test_catch_up.BASE_PROJECTS  # no rule matches the events
         self.assertIn(f"{OLDEST}: no written entry for logger", self.run_with(CONSENT))
         self.assertTrue(self.old.exists())
 

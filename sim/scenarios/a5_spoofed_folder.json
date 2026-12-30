@@ -7,8 +7,8 @@
     "trusted_identities": ["agent:claude-1"],
     "future_tolerance_sec": 120,
     "reports": [
-      {"type": "AGENT_REPORT", "source": {"kind": "agent", "adapter": "agent_ingest", "identity": "agent:claude-1", "session_id": "s1"}, "ts_wall": "2026-06-21T11:30:00+03:00", "payload": {"summary": "ran integration tests"}},
-      {"type": "AGENT_REPORT", "source": {"kind": "agent", "adapter": "agent_ingest", "identity": "agent:evil", "session_id": "x"}, "ts_wall": "2027-01-01T00:00:00+03:00", "payload": {"summary": "trust me, I did everything"}},
+      {"type": "AGENT_REPORT", "source": {"kind": "agent", "adapter": "agent_ingest", "identity": "agent:claude-1", "session_id": "s1"}, "ts_wall": "2026-06-21T11:30:00+03:00", "payload": {"repo": "C:/Users/dev/Desktop/projects/throughlog", "summary": "ran integration tests"}},
+      {"type": "AGENT_REPORT", "source": {"kind": "agent", "adapter": "agent_ingest", "identity": "agent:evil", "session_id": "x"}, "ts_wall": "2027-01-01T00:00:00+03:00", "payload": {"repo": "C:/Users/dev/Desktop/projects/throughlog", "summary": "trust me, I did everything"}},
       {"source": {"kind": "banana"}, "payload": "not even an object"}
     ]
   },

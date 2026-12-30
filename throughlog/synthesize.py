@@ -34,7 +34,8 @@ from throughlog.schema import (
     FOCUS_SESSION, DEEP_WORK, LONG_RUN, FILE_CHANGE, GIT_COMMIT,
     NARRATION, CLIPBOARD, IDLE_START, IDLE_END, AGENT_REPORT, SHELL_COMMAND,
 )
-from throughlog.llm.client import LLMError
+from throughlog.llm.client import LLMError, leaves_computer
+from throughlog.privacy.titles import without_background
 from throughlog.timeline import save_count
 from throughlog.llm.prompts import (
     DAILY_SEP, build_overview_prompt, build_chunk_summary_prompt,
@@ -1647,23 +1648,43 @@ def _fallback_period_body(project_sections: dict[str, str]) -> str:
 
 
 def summarize_period(journal_dir: str | Path, period_key: str, period: str,
-                     *, client: Any) -> tuple[str, str | None]:
+                     *, client: Any, projects: list[dict[str, Any]] | None = None
+                     ) -> tuple[str, str | None]:
     """Distil one period (week/month) of work across all projects into a retrospective.
     Returns ``(body_markdown, error)`` — ``("", None)`` when the period has no activity.
     Falls back to a deterministic concatenation of the per-project sections when the LLM
-    is unavailable or fails (C5). Reads only already-gated journal output; never the bus."""
+    is unavailable or fails (C5). Reads only already-gated journal output; never the bus.
+
+    ``projects`` is the current project list, None when it is unknown. A cloud model gets
+    only their sections; those of a project no longer tracked are added as they are."""
     sections = _collect_period_sections(Path(journal_dir), period_key, period)
     if not sections:
         return "", None
     if client is None:
         return _fallback_period_body(sections), None
-    system, user = build_period_summary_prompt(_period_label(period_key, period), sections)
+    kept_here: dict[str, str] = {}
+    sent = sections
+    if leaves_computer(client):
+        if projects is None:
+            return (_fallback_period_body(sections),
+                    f"period summary ({period_key}): the project list could not be read, "
+                    "so nothing was sent to the model")
+        tracked = {p.get("id") for p in projects}
+        kept_here = {pid: text for pid, text in sections.items() if pid not in tracked}
+        sent = {pid: without_background(text) for pid, text in sections.items()
+                if pid in tracked}
+        if not sent:
+            return _fallback_period_body(sections), None
+    system, user = build_period_summary_prompt(_period_label(period_key, period), sent)
     try:
         body = client.chat(system, user, max_tokens=1500, label="period")
     except LLMError as exc:
         return (_fallback_period_body(sections),
                 f"period summary LLM failed ({period_key}): {exc}")
-    return body.strip() + "\n", None
+    body = body.strip() + "\n"
+    if kept_here:
+        body += "\n" + _fallback_period_body(kept_here)
+    return body, None
 
 
 def _write_period_summary(journal_dir: Path, period_key: str, period: str, body: str) -> None:
@@ -2222,7 +2243,8 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         run_dates = {_date_key(e.ts_wall) for evlist in groups.values() for e in evlist}
         errs: list[str] = []
         for pk in sorted({_period_key(d, gran) for d in run_dates}):
-            sbody, serr = summarize_period(journal_dir, pk, gran, client=client)
+            sbody, serr = summarize_period(journal_dir, pk, gran, client=client,
+                                           projects=projects)
             if sbody:
                 _write_period_summary(journal_dir, pk, gran, sbody)
                 result.summaries.append(pk)

@@ -12,7 +12,9 @@ from throughlog.llm import prompts
 
 
 class _FakeClient:
-    """Captures the last prompt; returns canned text or raises LLMError."""
+    """Captures the last prompt; returns canned text or raises LLMError. On this computer
+    (``test_cloud_limits`` has the cloud side)."""
+    leaves_computer = False
 
     def __init__(self, reply="ANSWER", error: Exception | None = None):
         self.reply = reply

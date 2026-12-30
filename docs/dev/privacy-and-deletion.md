@@ -1,7 +1,7 @@
 # Privacy, trust and deletion
 
 Covers what may reach the disk or a model, what is kept of a change, how agent reports are trusted, and how captured data is removed.
-Read before changing `throughlog/privacy/` (all of it), `forget.py`, `retention.py`, `purged.py`, `sources/agent_ingest.py`, the privacy and retention settings in `appconfig.py`, or any payload key.
+Read before changing `throughlog/privacy/` (all of it), `titles.py`, `forget.py`, `retention.py`, `purged.py`, `sources/agent_ingest.py`, the privacy and retention settings in `appconfig.py`, or any payload key.
 
 Related: [storage-and-config.md](storage-and-config.md) for deletion inside the database, [llm.md](llm.md) for `llm.mode` and key storage.
 
@@ -27,6 +27,36 @@ Window titles are the widest capture surface: a focus session is not path-gated,
 - **The default is ON, unlike `DiffPolicy`.** The dataclass default is `enabled=False`, so `DEFAULT_APP_POLICY` does nothing and library callers and tests stay byte-identical, but `config.py::app_policy_from` defaults `privacy.deny_sensitive_apps` to **true**. A diff toggle that defaults off is a guarantee; a denylist that defaults off is a hole.
 - **Precision over recall, and it fails open.** The shipped list rejects generic words ("chase", "signal", "credit card") that collide with engineering prose, and omits Slack/Discord/Teams/email as usually work. `privacy.app_denylist` is additive on both axes; a `-entry` removes a shipped term (a payments developer may work in such an app all day). User docs must keep saying **a denylist cannot be complete** and name `tl forget` as the mitigation.
 
+- **A denied `LONG_RUN` is anonymized too** (`p12_denied_long_run`): its command line can say as much as a title.
+
+## Titles outside tracked projects, and privacy mode (`throughlog/titles.py`, `throughlog/privacy/titles.py`)
+
+A window that belongs to no tracked project keeps its title for 7 days (`KEEP_DAYS`), so it can still be linked to a project or suggested. After that only the app and the time remain. With `privacy.privacy_mode` on (off by default) such a title is never stored, and the ones already held are deleted. Neither rule touches `journal/`, and every control or text that promises deletion has to say so.
+
+- **One rule, three users.** `privacy/titles.py::trim` is applied by the gate (step 4b, privacy mode), by the clean-up, and before a journal or prompt is built (`cli._drop_outside_titles`). Which windows are inside a project comes from `categorize.title_rule` over the current `projects.json`; it is never stored. `KEEP_KEYS` is a keep-list.
+- **Each window is judged alone.** A private window in front of a project window loses its title even when the event is attributed to that project, and so does a private one behind project work.
+- **`titles.clean` covers every copy**: day files, the database and its temporary files (`Database.clean_up`), processed agent reports. It changes events and never removes one, so hours still add up. Day-file lines are overwritten in place at the same length, because capture may have the file open and a changed size would make the day look changed to retention and synthesis.
+- **It runs** when capture starts, once a day, when the mode is switched on (`keep_clean`, the `titles` source), and in every `tl synthesize`. A failed run is tried again after 10 minutes.
+- **An unreadable or vanished project list deletes nothing**, because every title would look like one outside a project. A file whose `projects` key is missing or not a list counts as unreadable (`safejson.read_projects`); an explicit `"projects": []` means no projects. `data/titles_status.json` holds the reason; dashboard, tray and synthesis output show it. In privacy mode a new title is then not stored at all.
+- **The switch** is `titles.switch`: one click in the tray and on the Overview (POST `/action/privacy`, CSRF-guarded). Both controls say before the click that saved titles are deleted and that written journals are not changed. `titles.Guard` checks the two files' stamps for every event, so a running recorder follows without a restart.
+- **Project suggestions** read only the last 7 days, and nothing in privacy mode (`titles.suggestion_days`).
+- **Limits.** Journals already written are not rewritten. Damaged lines are kept and counted. A title that only a model gave to a project still leaves the raw data after 7 days. Removing a project makes its old titles outside ones.
+
+`tests/test_titles.py` plants a title, moves the clock 8 days and searches the raw bytes of every file. Keep it passing.
+
+## Only tracked projects reach a cloud model
+
+`llm/client.py::leaves_computer` decides; what counts as cloud is in [llm.md](llm.md). Every place that builds a prompt must keep to this:
+
+| Prompt | What a cloud model may get |
+|---|---|
+| Categorization | only events that tie between tracked projects, with outside titles trimmed; the rest is `needs_review` |
+| Entry, overview, daily | events attributed to a project, after `cli._drop_outside_titles` |
+| Period summary, `tl ask` | sections of projects in `projects.json`; a shared file (daily, summaries) only when every `project_*` folder is tracked. `titles.without_background` removes "also: ..." lists from older archives |
+| Init enrichment | only a project already registered; a dry run sends nothing |
+
+When the project list cannot be read, summaries and `tl ask` send nothing and say so. A model on this computer has none of these limits. `tests/test_cloud_limits.py` looks for a planted title in every prompt.
+
 ## What is kept of a change (`diff_policy.py`, `diff_digest.py`)
 
 | Level | Config | Default | What lands |
@@ -48,6 +78,8 @@ Invariants on this path:
 - **Never crash, never drop.** `scrub_diff` is fully guarded and degrades to "no diff" (binary, PEM block, oversized, non-string). `digest_diff`/`digest_file`/`render_digest` degrade to an empty digest, including on a malformed payload from an older store. The event itself is always saved.
 
 ## Agent reports: trust is split by transport (`sources/agent_ingest.py`, `gate.py`)
+
+**A report is stored only when every folder it names is tracked** (gate step 1a, `_report_outside`; a remote address is compared with the projects' `git_remotes`). One that names no folder is judged by its absolute file paths. A refused report leaves nothing in the day file, the database or the processed reports, and listed files outside every project are removed from an accepted one. A malformed report that names no folder leaves only a stub with the reasons, never its text. A file that is not valid JSON leaves such a stub and stays in the drop folder.
 
 `AGENT_REPORT` is the spoof surface, so the gate strips it. But a hook writing to a folder on this machine is not an anonymous stranger, and overseeing agents is one of the journal's three purposes. Transport is the only trust boundary here that can actually be observed.
 

@@ -110,5 +110,13 @@ class Transport(unittest.TestCase):
             self.assertEqual(Path(res.path).parent, watched)
             self.assertEqual(watched, root / "store" / "agent_drop")
 
+class DefaultFolder(unittest.TestCase):
+    def test_a_report_without_a_folder_names_the_current_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            AgentReporter(identity="agent:x", drop_dir=d).report("did it")
+            f, = Path(d).glob("*.json")
+            self.assertEqual(json.loads(f.read_text("utf-8"))["payload"]["repo"], os.getcwd())
+
+
 if __name__ == "__main__":
     unittest.main()

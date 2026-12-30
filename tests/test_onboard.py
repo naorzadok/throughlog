@@ -283,13 +283,14 @@ class EnrichProject(unittest.TestCase):
             base, _ = self._base(d)
             self.assertIs(onboard.enrich_project(base, "digest", _Boom()), base)
 
-    def test_discover_enriches_when_client_given(self):
+    def test_init_enriches_when_client_given(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             _make_repo(root, "acme-api", remote="https://github.com/acme/acme-api.git",
                        readme="# Acme API\nBilling service.")
             client = _EnrichClient('{"keywords":["enriched-kw"]}')
-            projects = onboard.discover_projects(root, today="2026-06-24", client=client)
+            projects, _, _ = onboard.init_registry(root, root / "projects.json",
+                                                   today="2026-06-24", client=client)
             self.assertIn("enriched-kw", projects[0]["signals"]["keywords"])
 
 

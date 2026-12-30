@@ -714,7 +714,7 @@ class UntrackedWorkReader(unittest.TestCase):
                                payload={"anchor": "Code", "duration_sec": 1200.0,
                                         "active_file": r"~\dev\newapp\main.py"}).to_dict()
                     for i in range(3)]
-            (ev / "20260805.jsonl").write_text(
+            (ev / f"{datetime.now():%Y%m%d}.jsonl").write_text(
                 "\n".join(json.dumps(r) for r in rows), encoding="utf-8")
             out = server.untracked_work(Path(td), {}, [], min_seconds=60.0)
             self.assertTrue(any("newapp" in s.root for s in out))

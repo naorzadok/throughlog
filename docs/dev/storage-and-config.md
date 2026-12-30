@@ -11,7 +11,7 @@ Read before changing `throughlog/store.py`, `bus.py`, `safejson.py`, `ownerfile.
 
 - **Read captured events only through `store.py`**: `store.Captured` for a folder, `store.read_captured` for one day (rule below). `store.read_day` reads one plain file and returns `(events, damaged)`, so one bad line costs one line, never a day, a page or a run.
 - **`bus.py` flushes per event** and fsyncs every few seconds. A reopened file with an incomplete last line starts a new line first.
-- **`safejson` refuses to save over a file it could not read** (`config.json`, `projects.json`, and the host tool's settings in `hooks.py`). Missing is not the same as unreadable: never treat a parse failure as `{}` before a write.
+- **`safejson` refuses to save over a file it could not read** (`config.json`, `projects.json`, and the host tool's settings in `hooks.py`). Missing is not the same as unreadable: never treat a parse failure as `{}` before a write. A `projects.json` without a `projects` list is unreadable too. Capture still starts then, with no project folders, and the dashboard and tray show why.
 - **`.jsonl` files are recorded as file changes, `.log` files are not.** ThroughLog's own data folder is excluded, or it would record itself recording.
 
 ## The database (`throughlog/store.py`, `data/throughlog.db`)
@@ -40,6 +40,7 @@ Written beside the day files, which are still written too. Only `store.py` opens
 | `data/diffs/<sha256>.patch` | exists only in stores written by older versions; still purgeable |
 | `data/demo/` | the regenerated demo store and journal |
 | `data/synth_status.json`, `data/synthesize.log` | the last run's status and output |
+| `data/titles_status.json` | the last clean-up of old window titles: time, counts and any problem, no captured text |
 | `data/daemon_status.json` | capture heartbeat, for display only |
 | `data/git_watermarks.json`, `data/model_catalog.json` | commit watcher state; provider model cache |
 | `journal/project_<id>/archive.md` | tier 1: deterministic, raw, one section per day, append-only across days |
@@ -91,7 +92,7 @@ A default added to `config.example.json` never reaches an existing `config.json`
   - `entry_batch`, `max_input_tokens`, `max_batch_days` (7): packing. `"auto"` is half the model's window (`llm.context_window` if set, else the provider catalog, else a guess from the model id). A day over budget is split by `chunk_day_by_budget`, never sent whole.
   - `skip_unchanged`: **on** in `config.example.json`, off in `SynthesisOptions`. A *project-level* shortcut on top of the per-day watermark. `synthesize.run` fingerprints each project's whole batch (sha256 over the gated event dicts) into `journal/.synth_state.json`; when it is identical to the last run **and no day is still owed an entry**, the project's model tiers are skipped (the archive is still rewritten, and the stored daily paragraph is reused so the executive summary stays complete). It is not what keeps days from being re-entried (`entered_days` does that), so turning it off costs one overview call per project, not a re-run of history. Also `--skip-unchanged/--no-skip-unchanged`; forced off by `--redo`.
 - **`init`**: `llm_enrich` (default **off**), the opt-in metadata-only enrichment for newly added projects. Editable in Settings (`appconfig.update_init`). The server builds a client only when this is on **and** a key resolves.
-- **`privacy`** (editable in Settings, `appconfig.update_privacy`): `diff_max_lines` (400), `diff_max_bytes` (65536), `ignore_globs`, `allowlist_extra`, `deny_sensitive_apps` (**on**), `app_denylist` (additive; `-term` removes a shipped default), and `diff_digest`/`commit_body`/`diffstat` (**on in `config.example.json`, `False` in the dataclass**).
+- **`privacy`** (editable in Settings, `appconfig.update_privacy`): `diff_max_lines` (400), `diff_max_bytes` (65536), `ignore_globs`, `allowlist_extra`, `deny_sensitive_apps` (**on**), `app_denylist` (additive; `-term` removes a shipped default), `privacy_mode` (**off**; only a real `true` counts; switched in the tray or on the Overview, not in the Settings form, and never offered after an upgrade because it deletes), and `diff_digest`/`commit_body`/`diffstat` (**on in `config.example.json`, `False` in the dataclass**).
 - **`capture`**: `enable_git` (**true**) / `git_poll_sec` (30); `enable_shell` (**true**) / `shell_poll_sec` (2) / `shell_coalesce_sec` (120); sessionizer knobs `idle_threshold_sec` / `heartbeat_sec`. Each CLI `--no-*` flag ANDs with its config key, so either can turn a source off. This block is *not* in Settings: it switches the capture surface, so it stays a deliberate file edit.
 - **`retention`**: `enabled` (true), `raw_days` (90), `sidecar_days` (90), `auto_delete_agreed` (empty; the time consent was given). Governs `data/events/` and `data/diffs/`; `journal/` is never covered. Editable in Settings (`appconfig.update_retention`, which *rejects* a junk or negative window, unlike `retention.policy_from`).
 - **`schedule`**: `synthesize_at`, the in-process nightly time.

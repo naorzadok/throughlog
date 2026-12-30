@@ -43,7 +43,8 @@ LLM_MODES = frozenset({"cloud", "local", "hybrid"})
 ALLOWED_PRIVACY = frozenset({"diff_max_lines", "diff_max_bytes",
                              "allowlist_extra", "ignore_globs",
                              "deny_sensitive_apps", "app_denylist",
-                             "diff_digest", "commit_body", "diffstat"})
+                             "diff_digest", "commit_body", "diffstat",
+                             "privacy_mode"})
 ALLOWED_RETENTION = frozenset({"enabled", "raw_days", "sidecar_days",
                                "auto_delete_agreed"})
 ALLOWED_SYNTHESIS = frozenset({"write_entries", "entry_period", "summary_cadence",
@@ -71,10 +72,11 @@ WITHOUT_KEY: dict[str, dict[str, Any]] = {
     "init": {"llm_enrich": False},
 }
 # What the offer of new defaults (upgrade.py) may write: never a key, where prompts may
-# go, what may be observed, or the agreement to automatic deletion.
+# go, what may be observed, the switch that deletes titles, or the agreement to automatic
+# deletion.
 _OFFERABLE = {
     "llm": ALLOWED_LLM - {"api_key", "mode", "provider", "base_url"},
-    "privacy": ALLOWED_PRIVACY - {"allowlist_extra"},
+    "privacy": ALLOWED_PRIVACY - {"allowlist_extra", "privacy_mode"},
     "retention": ALLOWED_RETENTION - {"auto_delete_agreed"},
     "synthesis": ALLOWED_SYNTHESIS,
 }
@@ -354,8 +356,8 @@ def add_project(folder: str | Path, *, projects_path: str | Path | None = None,
     and append it to ``projects.json`` (merge-only). Returns the new entry. Works for
     non-git folders too (``build_project`` just yields empty ``git_remotes``).
 
-    When ``client`` is given, the entry is enriched by one metadata-only LLM call
-    (:func:`throughlog.onboard.enrich_project`) — descriptive signals only; ``signals.paths``
+    When ``client`` is given, the entry is then enriched by one metadata-only LLM call
+    (:func:`throughlog.onboard.enrich_registered`) — descriptive signals only; ``signals.paths``
     stays deterministic so the privacy allowlist is never widened by the model.
 
     Raises ``ValueError`` if ``folder`` is not a real directory or its path is
@@ -374,10 +376,8 @@ def add_project(folder: str | Path, *, projects_path: str | Path | None = None,
 
     taken_ids = {pr.get("id") for pr in existing if pr.get("id")}
     entry = onboard.build_project(p, today or date.today().isoformat(), taken_ids)
-    if client is not None:
-        entry = onboard.enrich_project(entry, onboard.build_repo_digest(p), client)
     safejson.write_atomic(path, {**data, "projects": existing + [entry]})
-    return entry
+    return onboard.enrich_registered(path, [entry], client)[0]
 
 
 def update_project_synthesis(project_id: str, day: str, *,

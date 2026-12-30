@@ -31,7 +31,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from throughlog import diskcrypt, keystore, retention, store, upgrade
+from throughlog import config as cfgmod
+from throughlog import diskcrypt, keystore, retention, store, titles, upgrade
 from throughlog.timeline import save_count
 from throughlog.config import BASE_DIR, data_dir, load_config, load_projects
 from throughlog.safejson import UnreadableFile
@@ -207,6 +208,7 @@ padding:6px 12px;border-radius:999px;border:1px solid var(--bd);background:var(-
 .badge .dot{width:9px;height:9px;border-radius:50%;background:var(--grey)}
 .badge.live .dot{background:var(--green);box-shadow:0 0 0 3px rgba(63,185,80,.18)}
 .badge.paused .dot{background:var(--amber)}
+.badge.private .dot{background:var(--acc)}.badge.private{margin-left:auto;margin-right:16px}
 .badge.live{color:#7ee2a8}.badge.paused{color:#f0d58c}
 .layout{display:grid;grid-template-columns:240px 1fr;min-height:calc(100vh - 57px)}
 nav{border-right:1px solid var(--bd);background:var(--panel);padding:16px 12px}
@@ -417,10 +419,13 @@ letter-spacing:.04em;margin:10px 0 .3em}
 
 
 def render_page(title: str, body: str, *, projects: list[tuple[str, str]],
-                active: str = "", status: dict[str, Any] | None = None) -> str:
+                active: str = "", status: dict[str, Any] | None = None,
+                privacy_mode: bool = False, titles_problem: str = "") -> str:
     badge_cls, badge_lbl = status_badge(status)
-    problem = store.problem_line(status) if badge_cls != "off" else ""
-    if problem:
+    problems = [store.problem_line(status) if badge_cls != "off" else "", titles_problem]
+    mode = ('<div class="badge private"><span class=dot></span>Privacy mode on</div>'
+            if privacy_mode else "")
+    for problem in filter(None, problems):
         body = f'<div class=problem role=status>{html.escape(problem)}</div>{body}'
     proj_links = "".join(
         f'<a href="/project/{html.escape(pid, quote=True)}"'
@@ -433,7 +438,7 @@ def render_page(title: str, body: str, *, projects: list[tuple[str, str]],
         f"<title>{html.escape(title)} · ThroughLog</title><style>{_CSS}</style></head><body>"
         '<header><div class=brand><b>ThroughLog</b>'
         '<span class=sub>private · local</span></div>'
-        f'<div class="badge {badge_cls}"><span class=dot></span>{html.escape(badge_lbl)}</div></header>'
+        f'{mode}<div class="badge {badge_cls}"><span class=dot></span>{html.escape(badge_lbl)}</div></header>'
         '<div class=layout><nav>'
         f'<a href="/" class="{"active" if active == "overview" else ""}">Overview</a>'
         f'<a href="/timeline" class="{"active" if active == "timeline" else ""}">Timeline</a>'
@@ -785,14 +790,13 @@ def day_events(data_dir_path: Path, date_key: str,
 
 
 def untracked_work(data_dir_path: Path, cfg: dict[str, Any],
-                   projects: list[dict[str, Any]], *, days: int = 30,
+                   projects: list[dict[str, Any]], *, now: datetime | None = None,
                    min_seconds: float = 900.0, limit: int = 5) -> list[Any]:
     """Folders (or editor workspaces) with recorded focus time that no project covers.
 
     Reads only events already on the log — this surfaces work, it never widens
-    capture. Bounded on purpose: it runs on every Settings render, so it looks at the
-    most recent ``days`` day-files rather than the whole corpus, and the answer only
-    ever concerns work recent enough to still be worth adopting. Degrades to ``[]`` on
+    capture. It looks at the last days only, as long as titles outside projects are kept,
+    and at nothing in privacy mode (``titles.suggestion_days``). Degrades to ``[]`` on
     any read problem — a suggestion card must never be able to break Settings."""
     from throughlog import adopt as adoptmod
     from throughlog.config import allowlist_roots
@@ -800,7 +804,7 @@ def untracked_work(data_dir_path: Path, cfg: dict[str, Any],
     from throughlog.timeline import load_jsonl
 
     try:
-        files = store.captured_days(Path(data_dir_path) / "events")[-max(1, days):]
+        files = titles.suggestion_days(Path(data_dir_path) / "events", cfg, now=now)
         raw: list[dict] = []
         for p in files:
             raw.extend(load_jsonl(p))
@@ -1181,7 +1185,7 @@ def _reasoning_select(current: Any) -> str:
 
 def control_bar_html(token: str, *, has_capture: bool, paused: bool,
                      can_quit: bool = False, capture_elsewhere: bool = False,
-                     synth_status: str = "") -> str:
+                     synth_status: str = "", privacy_mode: bool | None = None) -> str:
     """The Overview action bar: Pause/Resume (only when capture is running here),
     Synthesize now (always), and Quit the app (only when ``tl up`` is the running
     process — the fool-proof stop when it was launched detached with no console).
@@ -1195,7 +1199,10 @@ def control_bar_html(token: str, *, has_capture: bool, paused: bool,
     the button that produces it. Synthesis is minutes of work in another process, so
     without this the button was a no-op as far as the page was concerned — press it,
     watch nothing change, conclude the pipeline is broken. Empty (a machine that has
-    never synthesized) renders nothing rather than reassuring furniture."""
+    never synthesized) renders nothing rather than reassuring furniture.
+
+    ``privacy_mode`` is the state of that switch; None leaves it out. It is one click, so
+    the words beside the button have to say beforehand that switching it on deletes."""
     parts = ['<section class="card controls">']
     if has_capture:
         act = "/action/resume" if paused else "/action/pause"
@@ -1224,6 +1231,22 @@ def control_bar_html(token: str, *, has_capture: bool, paused: bool,
         else:
             parts.append('<span class="empty" style="font-size:13px">capture not running '
                          '— start it with <code>tl up</code></span>')
+    if privacy_mode is not None:
+        label, words = (
+            ("Turn off privacy mode",
+             "Privacy mode is on: windows outside your projects are saved as app and time "
+             "only, never with their title.")
+            if privacy_mode else
+            ("Turn on privacy mode",
+             "Privacy mode is off. Turning it on deletes the window titles already saved "
+             "outside your projects, and saves no new ones. This cannot be undone. App "
+             "and time stay. Journals already written are not changed, so a title "
+             "in them stays."))
+        parts.append('<form method="post" action="/action/privacy" '
+                     'style="flex-basis:100%;display:flex;gap:12px;align-items:center">'
+                     f'{_hidden_token(token)}<input type="hidden" name="on" '
+                     f'value="{0 if privacy_mode else 1}"><button class="btn">{label}</button>'
+                     f'<span class="empty" style="font-size:13px">{words}</span></form>')
     parts.append('</section>')
     return "".join(parts)
 
@@ -1249,6 +1272,8 @@ def answer_html(ans: Any) -> str:
                 f'{html.escape(", ".join(dict.fromkeys(srcs)))}</p>') if srcs else ""
     note = ('<p class="note">model unavailable — showing the matching overview '
             'sections.</p>') if getattr(ans, "error", "") else ""
+    if getattr(ans, "note", ""):
+        note += f'<p class="note">{html.escape(ans.note)}</p>'
     return f'<div class="answer">{note}{body}{src_html}</div>'
 
 
@@ -2119,7 +2144,9 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
             projects_nav = discover_projects(journal_dir, registry)
             status = read_status(data_dir_path)
             self._send(render_page(title, body, projects=projects_nav, active=active,
-                                   status=status), code=code)
+                                   status=status, privacy_mode=titles.mode_on(),
+                                   titles_problem=titles.problem_line(data_dir_path)),
+                       code=code)
 
         def _redirect(self, location: str) -> None:
             self.send_response(303)            # POST -> GET, so reloads don't re-POST
@@ -2142,6 +2169,15 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                 return project_time_svg(project_durations(events, plist))
             except Exception:
                 return ""
+
+        def _privacy_mode(self) -> bool | None:
+            """None where the switch would be about other data than the page shows, as in
+            the demo."""
+            try:
+                own = cfgmod.data_dir().resolve() == Path(data_dir_path).resolve()
+            except (ValueError, OSError):
+                return None
+            return titles.mode_on() if own else None
 
         def _synth_status(self) -> str:
             """What the last/current synthesis run did — read fresh per request, since
@@ -2167,7 +2203,7 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                 can_quit=ctrl.can_quit,
                 capture_elsewhere=(not ctrl.has_capture
                                    and capture_is_live(data_dir_path)),
-                synth_status=self._synth_status())
+                synth_status=self._synth_status(), privacy_mode=self._privacy_mode())
             ask = ask_box_html(token, question=question, answer_html=ans_html)
             body = overview_html(journal_dir, projects_nav,
                                  controls_html=self._new_defaults(upgrade.banner_html)
@@ -2292,6 +2328,10 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                     self._handle_ask(field("q").strip())
                 elif path in ("/action/pause", "/action/resume"):
                     ctrl.toggle_pause()
+                    self._redirect("/")
+                elif path == "/action/privacy" and self._privacy_mode() is not None \
+                        and field("on") in ("0", "1"):
+                    titles.switch(field("on") == "1", data_dir_path, journal_dir)
                     self._redirect("/")
                 elif path == "/action/synthesize":
                     ctrl.synthesize()
@@ -2545,7 +2585,8 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                 from throughlog import ask as askmod
                 corpus = askmod.load_corpus(journal_dir)
                 client = _llm_client(self._cfg())
-                ans = askmod.answer(question, corpus, client)
+                ans = askmod.answer(question, corpus, client,
+                                    projects=cfgmod.registered_projects())
                 ans_html = answer_html(ans)
             self._render_overview(question=question, ans_html=ans_html)
 

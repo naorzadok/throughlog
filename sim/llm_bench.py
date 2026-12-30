@@ -80,6 +80,10 @@ class FakeMeteredClient:
         # exec / period / chunk / init_enrich / ask
         return "Overall a productive span; steady progress across projects, nothing blocked."
 
+    # The most calls a run can make: only a model on this computer gets the narrations that
+    # match no project, so a cloud run has no categorize call here.
+    leaves_computer = False
+
     def chat(self, system: str, user: str, *, temperature: float = 0.0,
              max_tokens: int = 1500, label: str = "") -> str:
         reply = self._reply_for(label, user)
