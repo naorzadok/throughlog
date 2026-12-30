@@ -32,7 +32,6 @@ from throughlog.categorize import categorize_events, title_rule
 from throughlog.privacy.titles import trim
 from throughlog.config import (
     load_config, load_projects, data_dir, diff_policy_from, synthesis_options_from, BASE_DIR,
-    removed_settings_notice,
 )
 
 
@@ -1437,6 +1436,42 @@ def cmd_key(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_defaults(args: argparse.Namespace) -> int:
+    """Show the new defaults this settings file does not use, apply the named ones, or
+    keep everything as it is. Only the last two write to config.json."""
+    from throughlog import upgrade
+
+    try:
+        if args.names and args.action != "apply":
+            raise ValueError(f"`tl defaults {args.action}` takes no names. "
+                             "Nothing was changed.")
+        if args.action == "apply":
+            print(f"[tl] {upgrade.applied_message(upgrade.apply(args.names))}")
+            return 0
+    except ValueError as exc:
+        print(f"[tl] {exc}")
+        return 1
+    if args.action == "dismiss":
+        upgrade.dismiss()
+        print(f"[tl] {upgrade.DISMISSED}")
+        return 0
+    try:
+        config = load_config()
+    except FileNotFoundError:
+        config = None
+    n = upgrade.current()
+    if config is None or not n:
+        print("[tl] There are no new defaults to review.")
+        return 0
+    print("[tl] New in this version. Nothing changes unless you choose it.")
+    for line in upgrade.text_lines(n, config):
+        print(f"  {line}")
+    if n.offers:
+        print("[tl] Use some of them: tl defaults apply NAME [NAME ...]")
+    print("[tl] Keep your settings and hide this: tl defaults dismiss")
+    return 0
+
+
 def _setup_print_plan(state, steps) -> None:
     """Read-only: print the detected machine state + recommended steps. This is what
     ``tl setup --plan`` emits — the call an agent makes to surface options to the
@@ -1601,15 +1636,12 @@ def _accept_removed_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-clipboard", action="store_true", help=argparse.SUPPRESS)
 
 
-def _name_removed_settings() -> None:
-    """Say once that settings of removed features are being ignored."""
-    try:
-        config = load_config()
-    except Exception:          # absent, or unreadable: whoever needs it reports that
-        return
-    notice = removed_settings_notice(config)
-    if notice:
-        print(f"[tl] {notice}", file=sys.stderr)
+def _name_new_defaults() -> None:
+    """Name new defaults that are not active, and settings of removed features, until the
+    user has answered."""
+    from throughlog import upgrade
+    for line in upgrade.start_lines(upgrade.current()):
+        print(f"[tl] {line}", file=sys.stderr)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1710,6 +1742,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="move: from config.json to Windows Credential Manager; "
                          "remove: delete it from there")
     kp.set_defaults(func=cmd_key)
+
+    dp = sub.add_parser("defaults", help="new defaults your settings file does not use yet")
+    dp.add_argument("action", nargs="?", choices=["status", "apply", "dismiss"],
+                    default="status",
+                    help="apply: use the named ones; dismiss: keep your settings as they are")
+    dp.add_argument("names", nargs="*", metavar="NAME", help="for example llm.reasoning_effort")
+    dp.set_defaults(func=cmd_defaults)
 
     fg = sub.add_parser("forget",
                         help="permanently remove already-captured events from the log")
@@ -1941,7 +1980,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         pass
     args = build_parser().parse_args(argv)
-    _name_removed_settings()
+    if args.func is not cmd_defaults:      # which says it itself
+        _name_new_defaults()
     try:
         return args.func(args)
     except UnreadableFile as exc:      # a damaged settings file is a message, not a traceback

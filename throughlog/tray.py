@@ -34,7 +34,7 @@ import threading
 from typing import Any
 
 from throughlog import config as cfgmod
-from throughlog import store, titles
+from throughlog import store, titles, upgrade
 from throughlog.capture import build_runtime
 from throughlog.lock import AlreadyRecording
 from throughlog.proc import NO_WINDOW
@@ -74,6 +74,12 @@ def switch_privacy(on: bool, data_dir: Any, journal_dir: Any) -> str:
     except (OSError, ValueError) as exc:
         return f"Privacy mode could not be changed: {exc}"
     return ""
+
+
+def upgrade_line() -> str:
+    """New defaults that are not active, or "". A click opens the choice in Settings."""
+    line = upgrade.current().line
+    return f"{line} Review…" if line else ""
 
 
 def menu_label(base: str, shortcut: str | None) -> str:
@@ -280,6 +286,12 @@ def run_tray(*, enable_agents: bool = True,
         except Exception:
             pass
 
+    def on_new_defaults(_icon: Any, _item: Any) -> None:
+        try:
+            webbrowser.open(dash_url + "settings")
+        except Exception:
+            pass
+
     restart = threading.Event()
 
     def on_restart(_icon: Any, _item: Any) -> None:
@@ -304,6 +316,8 @@ def run_tray(*, enable_agents: bool = True,
                          enabled=False),
         pystray.MenuItem(lambda _i: _problem(), None, enabled=False,
                          visible=lambda _i: bool(_problem())),
+        pystray.MenuItem(lambda _i: upgrade_line(), on_new_defaults,
+                         visible=lambda _i: bool(upgrade_line())),
         pystray.MenuItem(lambda _i: journal_line(rt.data_dir), None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(lambda _i: menu_label(
