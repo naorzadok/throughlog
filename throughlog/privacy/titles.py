@@ -15,6 +15,7 @@ project work, and a project's own behind something private.
 
 from __future__ import annotations
 
+import re
 from pathlib import PureWindowsPath
 from typing import Any, Callable, Mapping
 
@@ -29,6 +30,16 @@ KEEP_KEYS = ("duration_sec", "ended", "mode", "private", "started", "unattended"
 
 # Named in the event's audit trail when the gate took a title out.
 TITLE_NOT_KEPT = "title_outside_project"
+
+
+# What the archive appends for the windows open behind the work.
+_ALSO = re.compile(r"[ \t]*[—–-][ \t]*also:.*$", re.IGNORECASE | re.MULTILINE)
+
+
+def without_background(text: str) -> str:
+    """Journal text without its "also: ..." lists. Archives written before titles were
+    judged one by one can name windows of no project there."""
+    return _ALSO.sub("", text)
 
 
 def nothing_inside(_type: str, _payload: Mapping[str, Any]) -> bool:

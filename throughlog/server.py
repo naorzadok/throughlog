@@ -1271,6 +1271,8 @@ def answer_html(ans: Any) -> str:
                 f'{html.escape(", ".join(dict.fromkeys(srcs)))}</p>') if srcs else ""
     note = ('<p class="note">model unavailable — showing the matching overview '
             'sections.</p>') if getattr(ans, "error", "") else ""
+    if getattr(ans, "note", ""):
+        note += f'<p class="note">{html.escape(ans.note)}</p>'
     return f'<div class="answer">{note}{body}{src_html}</div>'
 
 
@@ -2555,7 +2557,8 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                 from throughlog import ask as askmod
                 corpus = askmod.load_corpus(journal_dir)
                 client = _llm_client(self._cfg())
-                ans = askmod.answer(question, corpus, client)
+                ans = askmod.answer(question, corpus, client,
+                                    projects=cfgmod.registered_projects())
                 ans_html = answer_html(ans)
             self._render_overview(question=question, ans_html=ans_html)
 

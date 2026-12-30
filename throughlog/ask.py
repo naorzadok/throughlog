@@ -27,12 +27,13 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from throughlog.llm.client import LLMError
+from throughlog.llm.client import LLMError, leaves_computer
 from throughlog.llm import prompts
+from throughlog.privacy.titles import without_background
 
 
 # --------------------------------------------------------------------------- #
@@ -44,6 +45,8 @@ class Passage:
     source: str
     text: str
     score: float = 0.0
+    # The projects it may tell about. A shared file (daily, summaries) can mention any.
+    projects: tuple[str, ...] = ()
 
 
 def _label_base(rel: Path) -> str:
@@ -90,9 +93,12 @@ def load_corpus(journal_dir: str | Path, *, project: str | None = None) -> list[
     root = Path(journal_dir)
     if not root.exists():
         return []
+    everyone = tuple(d.name[len("project_"):] for d in sorted(root.glob("project_*")))
     out: list[Passage] = []
     for md in sorted(root.rglob("*.md")):
         rel = md.relative_to(root)
+        top = rel.parts[0]
+        about = (top[len("project_"):],) if top.startswith("project_") else everyone
         if project and not _matches_project(rel, project):
             continue
         base = _label_base(rel)
@@ -101,7 +107,7 @@ def load_corpus(journal_dir: str | Path, *, project: str | None = None) -> list[
             label = f"{base} › {heading}" if heading else base
             content = (f"{heading}\n{body}" if heading else body).strip()
             if content:
-                out.append(Passage(source=label, text=content))
+                out.append(Passage(source=label, text=content, projects=about))
     return out
 
 
@@ -136,7 +142,7 @@ def rank_passages(question: str, passages: list[Passage], *, top_k: int = 6) -> 
     """Return the top-``k`` passages scoring > 0, deterministically ordered."""
     q_terms = set(_tokens(question))
     scored = [
-        Passage(source=p.source, text=p.text, score=s)
+        replace(p, score=s)
         for p in passages
         if (s := score_passage(q_terms, p.text)) > 0
     ]
@@ -165,6 +171,7 @@ class Answer:
     sources: list[str]
     used_llm: bool
     error: str = ""
+    note: str = ""          # what was kept from the model, and why
 
 
 _NO_MATCH = "I couldn't find anything in your journal about that."
@@ -179,10 +186,21 @@ def _deterministic_answer(passages: list[Passage]) -> str:
     return "\n".join(lines).strip()
 
 
+def _may_send(passages: list[Passage], projects: list[dict[str, Any]] | None) -> list[Passage]:
+    """What a cloud model may see: text about tracked projects and no others."""
+    tracked = {p.get("id") for p in projects or []}
+    return [replace(p, text=without_background(p.text)) for p in passages
+            if p.projects and tracked.issuperset(p.projects)]
+
+
 def answer(question: str, passages: list[Passage], client: Any, *,
-           top_k: int = 6, max_chars: int = 6000) -> Answer:
+           top_k: int = 6, max_chars: int = 6000,
+           projects: list[dict[str, Any]] | None = None) -> Answer:
     """Retrieve deterministically, then answer with one LLM call if a client is
-    given; degrade to the ranked passages on no client / any ``LLMError``."""
+    given; degrade to the ranked passages on no client / any ``LLMError``.
+
+    ``projects`` is the current project list, None when it is unknown. A cloud model gets
+    only sections about those projects; what is shown here is never limited."""
     ranked = rank_passages(question, passages, top_k=top_k)
     if not ranked:
         return Answer(_NO_MATCH, [], used_llm=False)
@@ -191,6 +209,17 @@ def answer(question: str, passages: list[Passage], client: Any, *,
     sources = [p.source for p in selected]
     if client is None:
         return Answer(_deterministic_answer(selected), sources, used_llm=False)
+
+    if leaves_computer(client):
+        selected = _budget(rank_passages(question, _may_send(passages, projects),
+                                         top_k=top_k), max_chars)
+        if not selected:
+            shown = _budget(ranked, max_chars)
+            why = ("the project list could not be read" if projects is None
+                   else "no matching section is only about tracked projects")
+            return Answer(_deterministic_answer(shown), [p.source for p in shown],
+                          used_llm=False, note=f"{why}, so nothing was sent to the model.")
+        sources = [p.source for p in selected]
 
     system, user = prompts.build_ask_prompt(
         question, [(p.source, p.text) for p in selected])

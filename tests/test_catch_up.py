@@ -20,12 +20,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from throughlog import catchup, cli, daystatus, synthrun
 from throughlog.llm.client import LLMError
 from throughlog.llm.prompts import DAILY_SEP, ENTRY_SYSTEM
-from tests.test_synthesize import PROJECTS, TieredFake, focus
+from tests.test_synthesize import PROJECTS as BASE_PROJECTS, TieredFake, focus
 
 OLD = ("20260601", "20260602", "20260603", "20260604", "20260605")
 LAST = "20260621"
 ENTRY = "Reworked the parser so malformed rows are reported instead of dropped."
 OVERVIEW = "# Logger\n\n## Current State\nWritten from the latest day.\n"
+
+
+# The titles match a project, as attributed ones do: any other leaves the journal.
+PROJECTS = [{**p, "signals": {"keywords": ["parser"]}} if p["id"] == "logger" else p
+            for p in BASE_PROJECTS]
 
 
 @functools.cache                # one identity per day: a new event id is a changed day
@@ -255,7 +260,7 @@ class SummariesThatIncludeTheDay(_Home):
         self.calls = []
 
     def rebuild(self, client, reply=("Rebuilt by the model.", None)):
-        def fake(journal_dir, pk, gran, *, client):
+        def fake(journal_dir, pk, gran, *, client, projects):
             self.calls.append((pk, client is not None))
             return reply if client is not None else ("raw list", None)
         with mock.patch.object(catchup.synthesize, "summarize_period", side_effect=fake):

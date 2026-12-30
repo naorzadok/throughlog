@@ -249,6 +249,12 @@ _THINK_OPEN = re.compile(r"<think\b[^>]*>", re.IGNORECASE)
 _THINK_TAG = re.compile(r"</?think\b[^>]*>", re.IGNORECASE)
 
 
+def leaves_computer(client: Any) -> bool:
+    """Can a prompt given to ``client`` reach another machine? Then it may hold only what
+    belongs to a tracked project. A client that does not say counts as a cloud one."""
+    return bool(getattr(client, "leaves_computer", True))
+
+
 def strip_reasoning(text: str) -> str:
     """Drop a reasoning model's ``<think>…</think>`` preamble from a reply.
 
@@ -416,6 +422,14 @@ class LLMClient:
         self._windows: dict[str, int] = {}
 
     # -- public ------------------------------------------------------------- #
+    @property
+    def leaves_computer(self) -> bool:
+        """True when any endpoint this client may try is not on this machine: a hybrid's
+        fallback counts, whichever answers. So does a model name that a local server only
+        forwards (Ollama's ``-cloud`` models)."""
+        return any(not t.is_local or t.model.lower().endswith(("-cloud", ":cloud"))
+                   for t in self._targets())
+
     def chat(self, system: str, user: str, *, temperature: float = 0.0,
              max_tokens: int = 1500, label: str = "") -> str:
         """Send system+user, return assistant text. Egress-scrubs the outbound

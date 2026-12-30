@@ -254,11 +254,13 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
 def _drop_outside_titles(events: list[NormalizedEvent],
                          projects: list[dict[str, Any]]) -> None:
     """The journal is kept for good, so it never gets a title that is kept for days. A
-    window that this run gave to a project is that project's, whoever decided it."""
+    window that a model gave to a project keeps its title. One that got there by a signal is
+    judged by its own words: the signal may be a project window that was open behind it."""
     inside = title_rule(projects)
     for ev in events:
-        ev.payload = trim(ev.type, ev.payload, inside,
-                          own=bool(ev.attribution and ev.attribution.project_id))
+        a = ev.attribution
+        ev.payload = trim(ev.type, ev.payload, inside, own=bool(
+            a and a.project_id and not str(a.method or "").startswith("signal")))
 
 
 def _attribution_counts(events: list[NormalizedEvent]) -> dict[str, int]:
@@ -294,7 +296,8 @@ def _catch_up(cfg: dict[str, Any], ddir: Path, projects: list[dict[str, Any]],
     try:
         report = catchup.run(
             files, journal_dir=journal_dir, client=client, options=options, limit=limit,
-            model_ok=not synthrun.model_problems(res, client)[0], run_day=run_day, total=res)
+            model_ok=not synthrun.model_problems(res, client)[0], run_day=run_day, total=res,
+            projects=projects)
     except Exception as exc:                    # noqa: BLE001
         import traceback
         synthrun.append_log(ddir, traceback.format_exc())
@@ -497,6 +500,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
     Reads the already-synthesized entries/archive sections (never the bus) and writes
     journal/summaries/<period>.md. The automatic path is `synthesize` with
     synthesis.summary_cadence on; this is the on-demand/backfill convenience."""
+    from throughlog import config as cfgmod
     cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
     journal_dir = Path(args.journal_dir) if args.journal_dir \
         else BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
@@ -505,7 +509,8 @@ def cmd_summarize(args: argparse.Namespace) -> int:
     period_key = synthesize._period_key(anchor, period)
     client = build_client(cfg, enable=not args.no_llm)
 
-    body, err = synthesize.summarize_period(journal_dir, period_key, period, client=client)
+    body, err = synthesize.summarize_period(journal_dir, period_key, period, client=client,
+                                            projects=cfgmod.registered_projects())
     if not body:
         print(f"[tl] no activity recorded for {period} {period_key} under {journal_dir}.")
         return 0
@@ -520,6 +525,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
 def cmd_init(args: argparse.Namespace) -> int:
     """Auto-discover git repos under a root into a ready-to-edit projects.json."""
     from throughlog import onboard
+    from throughlog.llm.client import leaves_computer
     root = Path(args.root).expanduser()
     if not root.exists():
         print(f"[tl] scan root does not exist: {root}")
@@ -531,7 +537,10 @@ def cmd_init(args: argparse.Namespace) -> int:
     if getattr(args, "llm", False):
         cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
         client = build_client(cfg, enable=True)
-        if client:
+        if client and args.dry_run and leaves_computer(client):
+            print("[tl] dry run: nothing is sent to a cloud model, so keywords and "
+                  "descriptions are the plain ones.")
+        elif client:
             print("[tl] LLM enrichment on — sending each repo's structure + README "
                   "(never file contents) to refine keywords/description.")
     discovered, existing, path = onboard.init_registry(
@@ -1076,6 +1085,7 @@ def cmd_report(args: argparse.Namespace) -> int:
 def cmd_ask(args: argparse.Namespace) -> int:
     """Answer a natural-language question grounded in the synthesized journal."""
     from throughlog import ask as askmod
+    from throughlog import config as cfgmod
     cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
     journal_dir = Path(args.journal_dir) if args.journal_dir \
         else BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
@@ -1092,8 +1102,11 @@ def cmd_ask(args: argparse.Namespace) -> int:
         return 1
 
     client = build_client(cfg, enable=not args.no_llm)
-    ans = askmod.answer(question, corpus, client, top_k=args.top)
+    ans = askmod.answer(question, corpus, client, top_k=args.top,
+                        projects=cfgmod.registered_projects())
     print(ans.text)
+    if ans.note:
+        print(f"\n[tl] {ans.note}")
     if ans.error:
         print(f"\n[tl] (llm unavailable: {ans.error} — showed retrieved sections instead)")
     if args.show_sources and ans.sources:
