@@ -1,0 +1,77 @@
+# Storage, files on disk and configuration
+
+Covers the day files, the database, safe file handling, where everything lives on disk, and every config block.
+Read before changing `throughlog/store.py`, `bus.py`, `safejson.py`, `ownerfile.py`, `config.py`, `appconfig.py`, `config.example.json` or `projects.example.json`, or before adding code that reads captured events.
+
+## Reading and saving files safely
+
+- **Read captured events only through `store.py`**: `store.Captured` for a folder, `store.read_captured` for one day (rule below). `store.read_day` reads one plain file and returns `(events, damaged)`, so one bad line costs one line, never a day, a page or a run.
+- **`bus.py` flushes per event** and fsyncs every few seconds. A reopened file with an incomplete last line starts a new line first.
+- **`safejson` refuses to save over a file it could not read** (`config.json`, `projects.json`, and the host tool's settings in `hooks.py`). Missing is not the same as unreadable: never treat a parse failure as `{}` before a write.
+- **`.jsonl` files are recorded as file changes, `.log` files are not.** ThroughLog's own data folder is excluded, or it would record itself recording.
+
+## The database (`throughlog/store.py`, `data/throughlog.db`)
+
+Written beside the day files, which are still written too. Only `store.py` opens it, and only `bus.py` hands it captured events; `tests/test_database.py::OneWayIn` fails otherwise.
+
+- **One reader rule** (`store.Captured`, used by synthesis, the pages, `adopt`, `forget`, retention and the audit): a day is what the database holds for it, plus every line of its day file the database does not know, minus everything forgotten. A day in only one place, or half in the database, is read whole and never counted twice. If the database cannot be used the day files remain, and `Captured.problem` says so.
+- **Readers get spans and counts, not one event per save.** A `FILE_CHANGE` they receive stands for one file on one day (`saves`, spans, actions). Count with `timeline.save_count`, never with `len(events)`.
+- **`forgotten` holds fingerprints of what was forgotten**, never its text. The database, the bus and the reader all check it, so a repeated delivery or a later import cannot bring it back.
+- **Deleting really deletes**: `secure_delete` is on, and `Database.clean_up` empties the `-wal` file afterwards or says what is in the way.
+- **A database problem never stops capture and never touches the day file.** A locked, full or damaged database does not make `Database.add_event` raise, and the bus catches anything else. What could not be written waits in memory (bounded) and is retried; the problem shows in `daemon_status.json` under `errors.database`.
+- **File saves are not events here.** Each file has one row per day with a count and the spans it was being changed; a span ends after 15 quiet minutes (`SPAN_GAP_SEC`, the same number as `blocks.GAP_SEC`). Build output is a count per folder. Saves are written in groups at most 2 seconds apart; everything else at once.
+- **The same event twice is one event** (`timeline._prefer` picks the copy). A repeated save is counted once, because its id is remembered in `save_ids`.
+- **A file it cannot understand is refused, never replaced**: damaged (`DamagedStore`), a newer format (`NewerFormat`), or another program's database.
+- **Only the owner's account can open it**, side files included (`ownerfile.py`). When that cannot be set it warns and keeps recording.
+- **`model_sends` records what left for a model**: when, why, which model and host, how much, and the result, never the text. The row is written before the send. `LLMClient(send_log=...)` is optional; the app supplies it, library callers and tests do not.
+
+## Files on disk
+
+`data/` and `journal/` are gitignored runtime output, so nothing captured lands in the repo.
+
+| Path | What it is |
+|---|---|
+| `data/events/YYYYMMDD.jsonl` | the live day file |
+| `data/throughlog.db` | the database above |
+| `data/diffs/<sha256>.patch` | exists only in stores written by older versions; still purgeable |
+| `data/demo/` | the regenerated demo store and journal |
+| `data/synth_status.json`, `data/synthesize.log` | the last run's status and output |
+| `data/daemon_status.json` | capture heartbeat, for display only |
+| `data/git_watermarks.json`, `data/model_catalog.json` | commit watcher state; provider model cache |
+| `journal/project_<id>/archive.md` | tier 1: deterministic, raw, one section per day, append-only across days |
+| `journal/project_<id>/entries/<period>.md` | tier 2: model-written, detail-preserving; one file per `<YYYY-MM>` (default) or `<YYYY-Www>` (`synthesis.entry_period`), always one section per day |
+| `journal/project_<id>/overview.md` | tier 3: model-written living document, rewritten each run |
+| `journal/daily.md`, `journal/executive_summary.md` | cross-project |
+| `journal/summaries/<period>.md` | cross-project weekly/monthly summary (`2026-W26.md`, `2026-06.md`), overwritten idempotently |
+| `journal/shapes/<YYYY-MM-DD>.json` | one `blocks.DayShape` per day: numbers and enums only, no title, path or anchor (a 2,686-event day is about 5KB). Written on every synthesis, so the timeline and board still draw a day after `data/events/` has aged out |
+| `journal/unassigned.md` | counts of work in no project, written before a day is purged |
+| `journal/purged_days.json`, `journal/purged_days.copy.json` | the days clean-up has deleted, in two copies, no captured text; read only through `purged.days()`, see [privacy-and-deletion.md](privacy-and-deletion.md) |
+| `journal/day_status.json`, `journal/.synth_state.json`, `journal/.catch_up.json` | run state, see [synthesis.md](synthesis.md) |
+
+## `projects.json`
+
+The project registry. `signals.*` drive both categorization *and* the privacy allowlist, so it is security-relevant. It is **gitignored and user-specific**. `projects.example.json` is the template, and `load_projects()` falls back to it when `projects.json` is absent. That fails closed: the example's paths do not exist, so nothing is observed until the user configures it or runs `tl init`.
+
+Per-project extras: `signals.entry_extract` (optional list) tunes what the entry call must capture; without it the project description and keywords are used. `signals.ignore_globs` adds diff-ignore globs.
+
+## `config.json`
+
+Gitignored; copy from `config.example.json`. Settings of removed features (`capture_diffs`, `clipboard_preview*`, `enable_clipboard`, relay/sync blocks) are ignored and named once, never errors. Several product defaults live in `config.example.json` while the dataclass/function default is off, so library callers and tests stay byte-identical.
+
+The dashboard writes through `appconfig.py` only: guarded, atomic, known keys only, one `update_*` per section, enums validated server-side.
+
+- **`llm`**: the key resolves as inline `llm.api_key`, then Windows Credential Manager, then `$OPENROUTER_API_KEY` (`keystore.find_key`). Default model `nvidia/nemotron-3-super-120b-a12b:free`. With no key the pipeline runs deterministically, prints a notice and behaves like `--no-llm`. Other keys are covered in [llm.md](llm.md).
+- **`synthesis`** (all toggles editable in Settings, `appconfig.update_synthesis`):
+  - `run_window_days` (**3**): bounds a bare `tl synthesize`. The most important number here, because every automatic trigger takes it (`synthrun.window_days`). `0` means the whole corpus; junk resolves to the default, never to `0`.
+  - `catch_up_days` (3): older missed days revisited after a bare run; `0` = off.
+  - `write_entries`: **on** in `config.example.json`, off in `SynthesisOptions`.
+  - `entry_max_tokens`: 1500 in code, **4000** in `config.example.json` (the default model reasons first, see [llm.md](llm.md)).
+  - `entry_period` (`month` | `week`, default `month`): file grouping only; entries stay per day.
+  - `summary_cadence` (`off` | `weekly` | `monthly`): `weekly` in `config.example.json`, `off` in code. Drives `journal/summaries/<period>.md`.
+  - `entry_batch`, `max_input_tokens`, `max_batch_days` (7): packing. `"auto"` is half the model's window (`llm.context_window` if set, else the provider catalog, else a guess from the model id). A day over budget is split by `chunk_day_by_budget`, never sent whole.
+  - `skip_unchanged`: **on** in `config.example.json`, off in `SynthesisOptions`. A *project-level* shortcut on top of the per-day watermark. `synthesize.run` fingerprints each project's whole batch (sha256 over the gated event dicts) into `journal/.synth_state.json`; when it is identical to the last run **and no day is still owed an entry**, the project's model tiers are skipped (the archive is still rewritten, and the stored daily paragraph is reused so the executive summary stays complete). It is not what keeps days from being re-entried (`entered_days` does that), so turning it off costs one overview call per project, not a re-run of history. Also `--skip-unchanged/--no-skip-unchanged`; forced off by `--redo`.
+- **`init`**: `llm_enrich` (default **off**), the opt-in metadata-only enrichment for newly added projects. Editable in Settings (`appconfig.update_init`). The server builds a client only when this is on **and** a key resolves.
+- **`privacy`** (editable in Settings, `appconfig.update_privacy`): `diff_max_lines` (400), `diff_max_bytes` (65536), `ignore_globs`, `allowlist_extra`, `deny_sensitive_apps` (**on**), `app_denylist` (additive; `-term` removes a shipped default), and `diff_digest`/`commit_body`/`diffstat` (**on in `config.example.json`, `False` in the dataclass**).
+- **`capture`**: `enable_git` (**true**) / `git_poll_sec` (30); `enable_shell` (**true**) / `shell_poll_sec` (2) / `shell_coalesce_sec` (120); sessionizer knobs `idle_threshold_sec` / `heartbeat_sec`. Each CLI `--no-*` flag ANDs with its config key, so either can turn a source off. This block is *not* in Settings: it switches the capture surface, so it stays a deliberate file edit.
+- **`retention`**: `enabled` (true), `raw_days` (90), `sidecar_days` (90), `auto_delete_agreed` (empty; the time consent was given). Governs `data/events/` and `data/diffs/`; `journal/` is never covered. Editable in Settings (`appconfig.update_retention`, which *rejects* a junk or negative window, unlike `retention.policy_from`).
+- **`schedule`**: `synthesize_at`, the in-process nightly time.
