@@ -231,8 +231,8 @@ def _examine(path: Path, captured: store.Captured, sections: dict[str, set[str]]
     except OSError:
         cand.reason = "it could not be read"
         return cand
-    if captured.problem:
-        cand.reason = captured.problem
+    if captured.problem or day in captured.incomplete:
+        cand.reason = captured.problem or "only a part of it could be read"
         return cand
     if not raw and not damaged:
         return None

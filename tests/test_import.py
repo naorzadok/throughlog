@@ -432,17 +432,21 @@ class Reading_(Importing):
 class Journal(Importing):
     def test_no_old_day_is_written_again(self) -> None:
         self.assertEqual(importer._SYNTH_STATE, synthesize.SYNTH_STATE_FILE)
-        self.day_file([no_id(window(1, 0, "Holiday plans"))])
+        self.day_file([no_id(window(1, 0, "Holiday plans")), no_id(focus(5, 20))])
         path = self.journal / synthesize.SYNTH_STATE_FILE
-        path.write_text(json.dumps({"throughlog": {
-            "fingerprint": "f", "entered_days": {DAY: "abc", "20260623": "def"}}}), "utf-8")
+        events, _ = cli.read_days([self.file])
+        cli.attribute(events, PROJECTS, client=None)
+        (pid, group), = synthesize.group_by_project(events).items()
+        written = synthesize._day_fingerprints(group)[DAY]
+        path.write_text(json.dumps({pid: {
+            "fingerprint": "f", "entered_days": {DAY: written, "20260623": "def"}}}), "utf-8")
         page = self.journal / "project_throughlog" / "archive.md"
         page.parent.mkdir()
         page.write_text("## 2026-06-24\nprose\n", "utf-8")
         with mock.patch.object(llm_client.LLMClient, "__init__",
                                side_effect=AssertionError("a model was used")):
             self.run_import()
-        prior = json.loads(path.read_text("utf-8"))["throughlog"]
+        prior = json.loads(path.read_text("utf-8"))[pid]
         self.assertEqual(prior["entered_days"], {DAY: "", "20260623": "def"})
         self.assertEqual(synthesize._days_to_enter({DAY: "other"}, prior), set())
         self.assertEqual(page.read_text("utf-8"), "## 2026-06-24\nprose\n")

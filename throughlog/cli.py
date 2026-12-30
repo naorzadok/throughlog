@@ -38,11 +38,23 @@ from throughlog.config import (
 # --------------------------------------------------------------------------- #
 # Event sourcing
 # --------------------------------------------------------------------------- #
-def gather_events(paths: list[Path]) -> list[NormalizedEvent]:
+def gather_events(paths: list[Path],
+                  incomplete: set[str] | None = None) -> list[NormalizedEvent]:
     """Load one or more captured days and reconcile to a single ordered, de-duplicated
-    timeline of NormalizedEvents. A day nothing holds is skipped."""
+    timeline of NormalizedEvents. A day nothing holds is skipped. Days of which only a part
+    could be read are added to ``incomplete``, for ``run_pipeline``."""
+    events, notes = read_days(paths, incomplete)
+    for note in notes:
+        print(f"[tl] {note}")
+    return events
+
+
+def read_days(paths: list[Path], incomplete: set[str] | None = None
+              ) -> tuple[list[NormalizedEvent], list[str]]:
+    """``gather_events``, with what there is to say returned instead of printed."""
     from throughlog.timeline import reconcile
     raw: list[dict] = []
+    notes: list[str] = []
     problems: list[str] = []
     for p in paths:
         with store.Captured(p.parent) as captured:
@@ -53,16 +65,17 @@ def gather_events(paths: list[Path]) -> list[NormalizedEvent]:
             finally:
                 if captured.problem and captured.problem not in problems:
                     problems.append(captured.problem)
+                if incomplete is not None:
+                    incomplete |= captured.incomplete
             raw.extend(events)
             if damaged:
-                print(f"[tl] {p.name}: skipped {damaged} damaged line(s); "
-                      f"the other {len(events)} event(s) were read.")
-    for problem in problems:
-        print(f"[tl] {problem}")
+                notes.append(f"{p.name}: skipped {damaged} damaged line(s); "
+                             f"the other {len(events)} event(s) were read.")
+    notes += problems
     events = [NormalizedEvent.from_dict(d) for d in reconcile(raw)]
     for folder in {p.parent.parent for p in paths}:
         oldtime.mark(events, folder)
-    return events
+    return events, notes
 
 
 def _resolve_sources(args: argparse.Namespace, cfg: dict[str, Any]) -> list[Path]:
@@ -228,7 +241,8 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
                  options: synthesize.SynthesisOptions | None = None,
                  use_commit_bodies: bool = True,
                  day_sizes: dict[str, int] | None = None,
-                 catch_up: bool = False
+                 catch_up: bool = False,
+                 incomplete: set[str] | None = None
                  ) -> synthesize.SynthesisRun:
     """Phase 0 (mark build output) then Phase 1 (categorize) then Phase 2 (synthesize).
 
@@ -239,7 +253,19 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
     ``use_commit_bodies=False`` (``privacy.commit_body`` is off) leaves bodies out of
     this run, in memory only. The gate stops new ones being stored; this stops the
     ones stored earlier from still being sent to the model.
+
+    ``incomplete`` names the days ``gather_events`` could only read in part.
     """
+    attribute(events, projects, client=client, use_commit_bodies=use_commit_bodies)
+    return synthesize.run(events, projects, journal_dir=journal_dir,
+                          client=client, today=today, options=options,
+                          day_sizes=day_sizes, catch_up=catch_up, incomplete=incomplete)
+
+
+def attribute(events: list[NormalizedEvent], projects: list[dict[str, Any]], *,
+              client: Any, use_commit_bodies: bool = True) -> None:
+    """Everything ``run_pipeline`` does to the events before they are written up. The
+    import asks for it too, to tell whether a day's entry is up to date."""
     from throughlog import generated
     if not use_commit_bodies:
         for ev in events:
@@ -248,9 +274,6 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
     generated.mark_generated(events)
     categorize_events(events, projects, client=client)
     _drop_outside_titles(events, projects)
-    return synthesize.run(events, projects, journal_dir=journal_dir,
-                          client=client, today=today, options=options,
-                          day_sizes=day_sizes, catch_up=catch_up)
 
 
 def _drop_outside_titles(events: list[NormalizedEvent],
@@ -290,10 +313,11 @@ def _catch_up(cfg: dict[str, Any], ddir: Path, projects: list[dict[str, Any]],
         return
 
     def run_day(path: Path, sizes: dict[str, int], day_client: Any) -> synthesize.SynthesisRun:
-        return run_pipeline(gather_events([path]), projects, journal_dir=journal_dir,
+        partial: set[str] = set()
+        return run_pipeline(gather_events([path], partial), projects, journal_dir=journal_dir,
                             client=day_client, today=today, options=options,
                             use_commit_bodies=diff_policy_from(cfg, projects).commit_body,
-                            day_sizes=sizes, catch_up=True)
+                            day_sizes=sizes, catch_up=True, incomplete=partial)
 
     try:
         report = catchup.run(
@@ -369,6 +393,7 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
     # data/ thin-log is gitignored runtime output) falls back to the built-in
     # demo day, so the documented first command always produces something.
     sizes: dict[str, int] = {}
+    partial: set[str] = set()
     if args.replay and not sources:
         from throughlog import demo as demomod
         say("[tl] no corpus in data/events_replay — using the built-in demo "
@@ -382,7 +407,7 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         # Measured before reading: an event landing in between then shows as "outdated",
         # never as a day that silently looks complete.
         sizes = daystatus.day_sizes(sources)
-        events = gather_events(sources)
+        events = gather_events(sources, partial)
 
     if not events:
         say(f"[tl] sources had no events: {[str(s) for s in sources]}")
@@ -417,7 +442,7 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         res = run_pipeline(events, projects, journal_dir=journal_dir,
                            client=client, today=today, options=options,
                            use_commit_bodies=diff_policy_from(cfg, projects).commit_body,
-                           day_sizes=sizes or None)
+                           day_sizes=sizes or None, incomplete=partial)
     except Exception as exc:                    # noqa: BLE001 — must not vanish silently
         import traceback
         say(f"[tl] FAILED: {exc.__class__.__name__}: {exc}")
@@ -690,13 +715,15 @@ def cmd_adopt(args: argparse.Namespace) -> int:
           f"-> {journal_dir}")
     reattributed = 0
     for day in sorted(days):
-        events = gather_events([events_dir / f"{day}.jsonl"])
+        partial: set[str] = set()
+        events = gather_events([events_dir / f"{day}.jsonl"], partial)
         if not events:
             continue
         today = f"{day[:4]}-{day[4:6]}-{day[6:8]}" if len(day) == 8 else day
         run_pipeline(events, projects, journal_dir=journal_dir,
                      client=client, today=today, options=options,
-                     use_commit_bodies=diff_policy_from(cfg, projects).commit_body)
+                     use_commit_bodies=diff_policy_from(cfg, projects).commit_body,
+                     incomplete=partial)
         hit = sum(1 for e in events
                   if e.attribution and e.attribution.project_id in
                   {p.get("id") for p in targets})

@@ -207,10 +207,10 @@ class WhenTheModelIsNotThere(_Home):
         self.capture(OLD[0], OLD[1], LAST)
         real = cli.gather_events
 
-        def gather(paths):
+        def gather(paths, *rest):
             if [p.stem for p in paths] == [OLD[1]]:
                 raise RuntimeError("cannot read")
-            return real(paths)
+            return real(paths, *rest)
         with mock.patch.object(cli, "gather_events", side_effect=gather):
             self.synthesize(_Model())
         self.assertEqual(self.statuses(),

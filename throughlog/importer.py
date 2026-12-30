@@ -12,7 +12,9 @@ the database that replaced them. What it promises:
   clipboard, and titles outside projects older than 7 days. Forgotten events and deleted
   days do not come back. When a rule cannot be applied (no readable project list, no
   readable list of deleted days), nothing is imported.
-- No journal day is written again because of it, and no model is called.
+- No journal day is written again because of it, and no model is called. A day whose entry
+  was still owed stays owed.
+- A line this program cannot handle is named and stays in its old file; the others go on.
 
 ``import_record.json``, in ``data/`` and copied to ``journal/``, says which days are in the
 database, how far each file was read, and since when the hours can be trusted.
@@ -159,12 +161,17 @@ def _prepare(path: Path, setup: Setup) -> _Prepared:
                 out.read = len(data) - len(part)
             continue
         result.types[str(old.get("type") or "unknown")] += 1
-        ev = gate.rescrub(old, setup.app_policy)
+        try:
+            ev = gate.rescrub(old, setup.app_policy)
+            bare = cleaner.cleaned(ev, fallback) if ev is not None else None
+        except Exception:               # one odd line must cost only itself
+            result.differences["damaged"] += 1
+            result.damaged_lines.append(number)
+            continue
         if ev is None:
             result.differences["clipboard"] += 1
             continue
         result.differences["scrubbed"] += ev is not old
-        bare = cleaner.cleaned(ev, fallback)
         if bare is not None:
             result.differences["titles"] += 1
             ev = _noted(bare)
@@ -182,8 +189,8 @@ def _prepare(path: Path, setup: Setup) -> _Prepared:
 
 def _noted(ev: dict[str, Any]) -> dict[str, Any]:
     privacy = ev.get("privacy") if isinstance(ev.get("privacy"), dict) else {}
-    had = [r for r in privacy.get("redactions") or [] if isinstance(r, str)]
-    return {**ev, "privacy": {**privacy, "redactions": sorted({*had, TITLE_NOT_KEPT})}}
+    return {**ev, "privacy": {**privacy, "redactions": sorted(
+        gate.noted(privacy) | {TITLE_NOT_KEPT})}}
 
 
 # --------------------------------------------------------------------------- #
@@ -205,8 +212,13 @@ def verify(lines: list[OldEvent], done: ImportedDay) -> None:
     versions: dict[str, list[str]] = {}
     files: dict[str, list[dict[str, Any]]] = {}
     folders: dict[str, list[str]] = {}
+    summaries: list[store.Summary] = []
     added = 0
     for (_, ev, was), fate in zip(lines, what):
+        if (summary := store.summary_of(ev)) is not None:
+            if fate != "forgotten":
+                summaries.append(summary)
+            continue
         if store.is_countable_save(ev):
             if fate == "new":
                 folder = store.folder_of(ev)
@@ -232,20 +244,26 @@ def verify(lines: list[OldEvent], done: ImportedDay) -> None:
     left = Counter(store._dump(ev) for _, eid, ev in after.events if not eid and ev)
     if left - loose or any(eid not in held for eid in had):
         raise CheckFailed("an event that was in the database before is gone or was doubled")
-    for name, new, old_rows, rows in (("file", files, before.files, after.files),
-                                      ("folder", folders, before.folders, after.folders)):
-        if set(rows) != set(old_rows) | set(new):
+    if after.damaged:                   # nothing can be compared with it
+        raise CheckFailed(store.DAMAGED_DAY)
+    wanted_files, wanted_folders = _expected(before, files, folders, summaries)
+    for name, wanted, rows in (("file", wanted_files, after.files),
+                               ("folder", wanted_folders, after.folders)):
+        if set(rows) != set(wanted):
             raise CheckFailed(f"a {name} is missing from the database")
         for key, row in rows.items():
-            count = (old_rows[key].saves if key in old_rows else 0) + len(new.get(key, ()))
+            count = wanted[key].saves
             if row.saves != count:
                 raise CheckFailed(f"a {name} has {row.saves} saves instead of {count}")
+    for one in summaries:
+        row = (after.folders if one.folder else after.files)[one.name]
+        spans = [[row.first, row.last, {"": row.saves}]] if one.folder else row.spans
+        if not any(store._covers(span, one.span) for span in spans):
+            raise CheckFailed("saves are missing from the times kept for their file")
     for path, saves in files.items():
         row = after.files[path]
         spans = row.spans or []
-        # Spans of a record that was damaged before this import no longer add up.
-        whole = path not in before.files or before.files[path].spans is not None
-        if whole and sum(sum(a.values()) for _, _, a in spans) != row.saves:
+        if sum(sum(a.values()) for _, _, a in spans) != row.saves:
             raise CheckFailed("the times of a file do not add up to its saves")
         ranges = [(_at(s), _at(e)) for s, e, _ in spans]
         if not all(any(s <= _at(ev["ts_wall"]) <= e for s, e in ranges) for ev in saves):
@@ -254,6 +272,20 @@ def verify(lines: list[OldEvent], done: ImportedDay) -> None:
         row = after.folders[folder]
         if not all(_at(row.first) <= _at(t) <= _at(row.last) for t in times):
             raise CheckFailed("a save is outside the times kept for its folder")
+
+
+def _expected(before: store.DayRows, files: dict[str, list[dict[str, Any]]],
+              folders: dict[str, list[str]], summaries: list[store.Summary]
+              ) -> tuple[dict[str, store.FileRow], dict[str, store.FolderRow]]:
+    """The records of a day once these saves are in them. Raises ``StoreError`` for an
+    exported line that does not fit."""
+    all_files, all_folders = dict(before.files), dict(before.folders)
+    for path, saves in files.items():
+        all_files[path] = store._merge_file(all_files.get(path), saves)
+    for folder, times in folders.items():
+        all_folders[folder] = store._merge_folder(all_folders.get(folder), times)
+    store.add_summaries(all_files, all_folders, summaries)
+    return all_files, all_folders
 
 
 def _at(ts: Any) -> float:
@@ -286,20 +318,55 @@ def _entry(ready: _Prepared, db_size: int) -> dict[str, Any]:
             "damaged_lines": r.damaged_lines}
 
 
-def _settle_entries(journal: Path, day: str) -> None:
-    """Record a written journal day as done whatever its events look like, because their
-    form is about to change and nothing else did. Before the day is stored, so that no
-    stop in between lets the next night write it again."""
+def _finished(setup: Setup, path: Path) -> set[str]:
+    """The projects whose journal entry for this day is up to date. Asked before the day is
+    stored, because the import changes how its events look, and an entry that is still owed
+    must not be taken for one that only looks different.
+
+    An entry is up to date when the day still has the fingerprint it was written from. When
+    a model had to place some of its events, that cannot be worked out here; then the day's
+    size at that time decides."""
+    from throughlog import cli, daystatus, synthesize
+    day = path.stem
+    state = safejson.read_object(setup.journal / _SYNTH_STATE) or {}
+    owned = {pid: project["entered_days"][day] for pid, project in state.items()
+             if isinstance(project, dict) and isinstance(project.get("entered_days"), dict)
+             and project["entered_days"].get(day)}
+    done: set[str] = set()
+    for bodies in (True, False) if owned else ():
+        events, _ = cli.read_days([path])
+        cli.attribute(events, setup.projects, client=None, use_commit_bodies=bodies)
+        for pid, group in synthesize.group_by_project(events).items():
+            if owned.get(pid) == synthesize._day_fingerprints(group).get(day):
+                done.add(pid)
+        if done >= owned.keys():
+            return done
+    if owned and any(ev.attribution.method == "needs_review" for ev in events):
+        record = daystatus.load(setup.journal).get(day) or {}
+        with store.Captured(setup.events) as captured:
+            same = record.get("size") == captured.size(path)
+        done |= {pid for pid in owned if same and daystatus.project_status(record, pid).get(
+            "status") in (daystatus.WRITTEN, daystatus.FACTS_ONLY)}
+    return done
+
+
+def _settle_entries(journal: Path, day: str, finished: dict[str, str] | set[str]) -> dict[str, str]:
+    """Record a finished journal day as done whatever its events look like, because their
+    form is about to change and nothing else did. Just before the day is stored, so that no
+    stop in between lets the next night write it again. Returns the fingerprints that were
+    there; given those, it puts them back."""
     path = journal / _SYNTH_STATE
     state = safejson.read_object(path)
-    changed = False
-    for project in (state or {}).values():
+    was: dict[str, str] = {}
+    for pid, project in (state or {}).items():
         entered = project.get("entered_days") if isinstance(project, dict) else None
-        if isinstance(entered, dict) and entered.get(day):
-            entered[day] = ""
-            changed = True
-    if changed:
+        if pid in finished and isinstance(entered, dict) and day in entered:
+            new = finished[pid] if isinstance(finished, dict) else ""
+            if entered[day] != new:
+                was[pid], entered[day] = entered[day], new
+    if was:
         safejson.write_atomic(path, state)
+    return was
 
 
 # --------------------------------------------------------------------------- #
@@ -340,22 +407,29 @@ def _fate_counts(result: DayResult, lines: list[OldEvent], what: Iterable[str]) 
     result.files, result.folders = len(files), len(folders)
 
 
-def _foresee(db: Database | None, ready: _Prepared) -> None:
+def _foresee(db: Database | None, ready: _Prepared) -> list[str]:
     """What ``import_day`` would say, without writing."""
     day, lines = ready.result.day, ready.lines
+    rows = db.day_rows(day) if db else store.DayRows([], {}, {})
     stored = db.known([ev for _, ev, _ in lines]).stored if db else {}
     marks = _present(db, "save_ids", [m for m, ev, _ in lines if store.is_countable_save(ev)])
     gone = _present(db, "forgotten", [x for m, ev, _ in lines
                                       for x in (m, store.fingerprint(ev))])
-    loose = Counter(store._dump(ev) for _, eid, ev in db.day_rows(day).events
-                    if not eid and ev) if db else Counter()
+    loose = Counter(store._dump(ev) for _, eid, ev in rows.events if not eid and ev)
     seen: set[bytes] = set()
     what = []
+    summaries: dict[int, store.Summary] = {}
+    files: dict[str, list[dict[str, Any]]] = {}
+    folders: dict[str, list[str]] = {}
     for mark, ev, was in lines:
         save = store.is_countable_save(ev)
         own = mark if save else store.fingerprint(ev)
         if mark in gone or store.fingerprint(ev) in gone:
             what.append("forgotten")
+            continue
+        if (summary := store.summary_of(ev)) is not None:
+            summaries[len(what)] = summary
+            what.append("")
             continue
         again = own in seen
         seen.add(own)
@@ -371,7 +445,19 @@ def _foresee(db: Database | None, ready: _Prepared) -> None:
             what.append("known")
         else:
             what.append("new")
+            if save and (folder := store.folder_of(ev)) is not None:
+                folders.setdefault(folder, []).append(ev["ts_wall"])
+            elif save:
+                files.setdefault(store._text(ev["payload"]["path"]), []).append(ev)
+    if rows.broken:
+        raise CheckFailed(store.DAMAGED_DAY)
+    if summaries:
+        all_files, all_folders = _expected(rows, files, folders, [])
+        fates = store.add_summaries(all_files, all_folders, list(summaries.values()))
+        for at, fate in zip(summaries, fates):
+            what[at] = fate
     _fate_counts(ready.result, lines, what)
+    return what
 
 
 def _present(db: Database | None, table: str, marks: list[bytes]) -> set[bytes]:
@@ -394,6 +480,11 @@ def _unchanged(path: Path, entry: Any, db: Database | None, day: str) -> bool:
             entry.get("size") == path.stat().st_size and db.is_imported(day))
 
 
+def _done(path: Path, entry: Any, db: Database | None, day: str) -> bool:
+    """Imported, unchanged, and still readable. A damaged record is worth another try."""
+    return _unchanged(path, entry, db, day) and not db.day_rows(day).damaged
+
+
 def preview(setup: Setup) -> Result:
     """What ``run`` would do. Writes nothing."""
     _check_setup(setup)
@@ -407,16 +498,18 @@ def preview(setup: Setup) -> Result:
             day = path.stem
             if day in deleted:
                 out.days.append(DayResult(day, skipped="deleted"))
-            elif _unchanged(path, entries.get(day), db, day):
-                out.days.append(DayResult(day, skipped="done"))
-            else:
-                try:
-                    ready = _prepare(path, setup)
-                    _foresee(db, ready)
-                except (OSError, store.StoreError) as exc:
-                    out.days.append(DayResult(day, problem=_words(exc)))
+                continue
+            ready = None
+            try:
+                if _done(path, entries.get(day), db, day):
+                    out.days.append(DayResult(day, skipped="done"))
                     continue
-                out.days.append(ready.result)
+                ready = _prepare(path, setup)
+                _foresee(db, ready)
+            except Exception as exc:    # one day must not stop the others
+                out.days.append(_failed(day, ready, exc))
+                continue
+            out.days.append(ready.result)
     finally:
         if db is not None:
             db.close()
@@ -426,7 +519,15 @@ def preview(setup: Setup) -> Result:
 def _words(exc: Exception) -> str:
     if isinstance(exc, OSError):        # its text may hold a path
         return f"a file could not be used: {exc.strerror or type(exc).__name__}"
-    return str(exc)
+    if isinstance(exc, (CheckFailed, Refused, store.StoreError, safejson.UnreadableFile)):
+        return str(exc)
+    return f"it could not be handled ({type(exc).__name__})"    # nor captured text
+
+
+def _failed(day: str, ready: _Prepared | None, exc: Exception) -> DayResult:
+    result = ready.result if ready else DayResult(day)
+    result.problem = _words(exc)
+    return result
 
 
 def run(setup: Setup, *, say: Callable[[str], None] = lambda text: None) -> Result:
@@ -469,7 +570,12 @@ def _run(setup: Setup, say: Callable[[str], None]) -> Result:
             out.days.append(result)
             if result.problem:
                 record["unverified"][result.day] = result.problem
-                _save_record(setup, record)
+                try:
+                    _save_record(setup, record)
+                except OSError as exc:
+                    note = f"The import record could not be saved: {_words(exc)}"
+                    if note not in out.problems:
+                        out.problems.append(note)
                 say(f"{result.day}: not imported, still read from its file. {result.problem}")
             elif not result.skipped:
                 say(f"{result.day}: {result.new} added, {result.known} already there")
@@ -481,17 +587,19 @@ def _one_day(setup: Setup, db: Database, path: Path, record: dict[str, Any],
     day = path.stem
     entries = record["days"]
     ready: _Prepared | None = None
+    settled: dict[str, str] = {}
+    stored = False
     try:
         if day in _ask_deleted(setup):
             return DayResult(day, skipped="deleted")
-        if _unchanged(path, entries.get(day), db, day):
+        before = entries.get(day)
+        if _done(path, before, db, day):
             return DayResult(day, skipped="done")
         ready = _prepare(path, setup)
         # The journal reads stretches of saves either way, so only these change a day.
         changed = any(ready.result.differences[k]
                       for k in ("titles", "scrubbed", "named", "clipboard"))
-        if day < today and changed:
-            _settle_entries(setup.journal, day)
+        finished = _finished(setup, path) if day < today and changed else set()
         kept: list[ImportedDay] = []
 
         def check(done: ImportedDay) -> None:
@@ -500,16 +608,32 @@ def _one_day(setup: Setup, db: Database, path: Path, record: dict[str, Any],
             if day in _ask_deleted(setup):
                 raise CheckFailed("the day was deleted in the meantime")
             kept.append(done)
+            settled.update(_settle_entries(setup.journal, day, finished))
 
         db_size = db.import_day(day, ready.lines, check)
+        stored = True
         _fate_counts(ready.result, ready.lines, kept[0].what)
-        entries[day] = _entry(ready, db_size)
-        _save_record(setup, record)
+        entry = _entry(ready, db_size)
+        if isinstance(before, dict) and (before.get("file_deleted")
+                                         or before.get("size", 0) > ready.size):
+            entry["file_deleted"] = True        # the database has more than this file
+        entries[day] = entry
+        try:
+            _save_record(setup, record)
+        except BaseException:
+            # The day is stored, but not on record: a later save must not claim it is.
+            entries.pop(day)
+            if before is not None:
+                entries[day] = before
+            raise
         return ready.result
-    except (OSError, ValueError, CheckFailed, Refused, store.StoreError) as exc:
-        failed = ready.result if ready else DayResult(day)
-        failed.problem = _words(exc)
-        return failed
+    except Exception as exc:            # one day must not stop the others
+        if settled and not stored:
+            try:
+                _settle_entries(setup.journal, day, settled)
+            except (OSError, ValueError):
+                pass                    # the entry was up to date, so nothing is lost
+        return _failed(day, ready, exc)
 
 
 # --------------------------------------------------------------------------- #
@@ -588,6 +712,7 @@ def sentences(result: Result, *, done: bool) -> list[str]:
             out.append(f"{n} days {words}.")
     for d in result.failed:
         out.append(f"{d.day} was NOT imported and is still read from its file: {d.problem}")
+    out += result.problems
     if result.other_files:
         out.append(f"{len(result.other_files)} other files in data/events were left alone.")
     return out
@@ -634,8 +759,63 @@ _BACKUP_NAME = re.compile(r"(^|[._-])(backup|bak|old|orig)([._-]|\d|$)", re.IGNO
 _NOT_BACKUPS = {"demo", "events_replay"}
 
 
+def _not_held(db: Database, path: Path, entry: dict[str, Any], setup: Setup) -> str:
+    """Why an old file must stay: something in it that the database, as it is now, does not
+    give back. "" when it could go. Compares the content of every line, because a record
+    can be damaged or missing long after the import was checked."""
+    day = path.stem
+    try:
+        ready = _prepare(path, setup)
+        what = _foresee(db, ready)
+        rows = db.day_rows(day)
+        if ready.result.lines != entry.get("lines") or \
+                ready.result.damaged_lines != entry.get("damaged_lines"):
+            return "its lines are not the ones that were imported"
+        if rows.damaged:
+            return store.DAMAGED_DAY
+        if "new" in what:
+            return "the database no longer holds everything in it"
+        held = {eid: ev for _, eid, ev in rows.events if eid}
+        stored = db.known([ev for _, ev, _ in ready.lines]).stored \
+            if "elsewhere" in what else {}
+        for other in {stored[store._text(ev["event_id"])]
+                      for (_, ev, _), fate in zip(ready.lines, what) if fate == "elsewhere"}:
+            held.update((eid, ev) for _, eid, ev in db.day_rows(other).events if eid)
+        files: dict[str, dict[bytes, dict[str, Any]]] = {}
+        folders: dict[str, dict[bytes, str]] = {}
+        for (mark, ev, _), fate in zip(ready.lines, what):
+            if fate == "forgotten" or store.summary_of(ev) is not None:
+                continue
+            if store.is_countable_save(ev):
+                folder = store.folder_of(ev)
+                if folder is not None:
+                    folders.setdefault(folder, {})[mark] = ev["ts_wall"]
+                else:
+                    files.setdefault(store._text(ev["payload"]["path"]), {})[mark] = ev
+                continue
+            got = held.get(store._text(ev["event_id"]))
+            if got is None or got.get("type") != ev.get("type"):
+                return "the database no longer holds everything in it"
+        for name, saves in files.items():
+            row = rows.files.get(name)
+            if row is None or row.saves < len(saves) or \
+                    sum(map(store._saves_in, row.spans)) != row.saves or \
+                    not all(any(_at(s) <= _at(ev["ts_wall"]) <= _at(e)
+                                for s, e, _ in row.spans) for ev in saves.values()):
+                return "the database no longer holds all of its file saves"
+        for name, times in folders.items():
+            row = rows.folders.get(name)
+            if row is None or row.saves < len(times) or \
+                    not all(_at(row.first) <= _at(t) <= _at(row.last) for t in times.values()):
+                return "the database no longer holds all of its file saves"
+    except Exception as exc:            # in doubt it stays
+        return _words(exc)
+    return ""
+
+
 def old_files(setup: Setup) -> OldFiles:
-    """What could be deleted once the owner trusts the database. Deletes nothing."""
+    """What could be deleted once the owner trusts the database: every line of a day file
+    is looked up in it first. Deletes nothing."""
     out = OldFiles()
     entries = _days(read_record(setup.data))
     today = datetime.now().strftime("%Y%m%d")
@@ -646,7 +826,9 @@ def old_files(setup: Setup) -> OldFiles:
             if path.stem >= today:
                 out.kept[path.name] = "still being written"
             elif not _unchanged(path, entry, db, path.stem):
-                out.kept[path.name] = "not imported, or changed since"
+                out.kept[path.name] = "not imported into the database, or changed since"
+            elif why := _not_held(db, path, entry, setup):
+                out.kept[path.name] = why
             else:
                 out.days.append(path)
                 if entry.get("damaged_lines"):
@@ -654,6 +836,12 @@ def old_files(setup: Setup) -> OldFiles:
     finally:
         if db is not None:
             db.close()
+    out.backups = _backups(setup)
+    return out
+
+
+def _backups(setup: Setup) -> list[Path]:
+    out: list[Path] = []
     for folder, below, names in os.walk(setup.data):
         here = Path(folder)
         if here == setup.data:
@@ -668,33 +856,54 @@ def old_files(setup: Setup) -> OldFiles:
                 continue
             copy = ".jsonl" in name and re.match(r"\d{8}", name)
             if inside_backup or copy or _BACKUP_NAME.search(name):
-                out.backups.append(path)
+                out.append(path)
     return out
 
 
 def delete_old(setup: Setup, paths: Iterable[Path]) -> tuple[list[Path], list[str]]:
     """Delete files ``old_files`` listed and the owner agreed to. ``(deleted, problems)``.
-    Each is judged again first, because it may have changed since the question."""
-    allowed = old_files(setup)
+    Each is compared with the database again right before it goes, because either may have
+    changed since the question."""
+    days, backups = set(day_files(setup.events)[0]), set(_backups(setup))
+    today = datetime.now().strftime("%Y%m%d")
     record = read_record(setup.data)
     done, problems = [], []
     db = _reader(setup)
     try:
         for path in paths:
-            if path in allowed.days:
-                if db is None:
-                    continue
-                entry = _days(record)[path.stem]
-                entry.update(size=path.stat().st_size, db_size=db.day_size(path.stem))
-                _save_record(setup, record)     # first: the day must keep its size
-            elif path not in allowed.backups:
-                problems.append(f"{path.name}: kept, it is not a checked old file")
-                continue
+            entry = before = None
             try:
+                if path in days:
+                    size = path.stat().st_size
+                    entry = _days(record).get(path.stem)
+                    if path.stem >= today or not _unchanged(path, entry, db, path.stem):
+                        problems.append(f"{path.name}: kept, it is not a checked old file")
+                        continue
+                    if why := _not_held(db, path, entry, setup):
+                        problems.append(f"{path.name}: kept, {why}")
+                        continue
+                    before = dict(entry)
+                    # Saved first: the day must keep its size, and all of a new file of
+                    # this name would be new.
+                    entry.update(read=0, size=size, db_size=db.day_size(path.stem),
+                                 file_deleted=True)
+                    _save_record(setup, record)
+                    if path.stat().st_size != size:
+                        raise OSError(0, "it changed just now")
+                elif path not in backups:
+                    problems.append(f"{path.name}: kept, it is not a checked old file")
+                    continue
                 path.unlink()
                 done.append(path)
-            except OSError as exc:
-                problems.append(f"{path.name}: {exc.strerror or type(exc).__name__}")
+            except (OSError, store.StoreError) as exc:
+                problems.append(f"{path.name}: {_words(exc)}")
+                if before is not None:          # it is still there, so still imported
+                    entry.clear()
+                    entry.update(before)
+                    try:
+                        _save_record(setup, record)
+                    except OSError:
+                        pass                    # then all of the file is read: no loss
     finally:
         if db is not None:
             db.close()

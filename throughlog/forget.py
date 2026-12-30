@@ -329,15 +329,29 @@ def _decide(day: str, lines: list[_Line], rows: DayRows, known: Known,
         out.total += 1
         take(line)
 
-    # Events: a match in either copy removes every copy.
-    gone = {store.fingerprint(line.ev) for line in whole
+    # Events: a match in either copy removes every copy. An import gives an event without an
+    # id one made from its content. That id says which row is the line's copy, also when the
+    # row no longer has the title the line matches by.
+    in_rows = {eid for _, eid, _ in rows.events if eid}
+    nth: Counter[str] = Counter()
+    marks: list[bytes] = []
+    for line in whole:
+        mark = store.fingerprint(line.ev)
+        if not line.ev.get("event_id"):
+            first = store.line_id(day, line.ev, 0)
+            eid = store.line_id(day, line.ev, nth[first]) if nth[first] else first
+            nth[first] += 1
+            if eid in in_rows:
+                mark = store.fingerprint({"event_id": eid})
+        marks.append(mark)
+    gone = {mark for mark, line in zip(marks, whole)
             if _hit(line.ev, criteria) or store.fingerprint(line.ev) in known.forgotten}
     gone |= {store.fingerprint(ev) for _, _, ev in rows.events
              if ev is not None and _hit(ev, criteria)}
-    in_file = {store.fingerprint(line.ev) for line in whole}
-    for line in whole:
+    in_file = set(marks)
+    for mark, line in zip(marks, whole):
         out.total += 1
-        if store.fingerprint(line.ev) in gone:
+        if mark in gone:
             take(line)
             if line.ev.get("event_id"):
                 out.ids.add(str(line.ev["event_id"]))
@@ -372,7 +386,8 @@ def _decide(day: str, lines: list[_Line], rows: DayRows, known: Known,
             row = None
         spans: list[list[Any]] = list(row.spans) if row else []
         for line in here:
-            spans = store.add_span(spans, store.save_span(line.ev))
+            summary = store.summary_of(line.ev)
+            spans = store.add_span(spans, summary.span if summary else store.save_span(line.ev))
         in_row = list(store.file_events(day, path, row)) if row else []
         removed: list[list[Any]] = []
         for span in spans:
@@ -406,7 +421,9 @@ def _decide(day: str, lines: list[_Line], rows: DayRows, known: Known,
         counted_n = sum(store.fingerprint(line.ev) in known.counted for line in here)
         only_stored = max((count.saves if count else 0) - counted_n, 0)
         out.total += len(here) + only_stored
-        direct = [line for line in here if _hit(line.ev, criteria)]
+        direct = [line for line in here if _hits_between(
+            line.ev, line.ev["ts_wall"], line.ev["payload"].get("until") or line.ev["ts_wall"],
+            criteria)]
         summary = store.folder_event(day, folder, count) if count else None
         if not direct and not (summary and _hits_between(
                 summary, count.first, count.last, criteria)):

@@ -161,6 +161,7 @@ DB_NAME = "throughlog.db"
 FORMAT_VERSION = 1
 _APPLICATION_ID = 0x54684C67        # "ThLg": tells our file from any other SQLite file
 
+DAMAGED_DAY = "the database holds a damaged record of this day"
 SPAN_GAP_SEC = 900.0                # same quiet time as blocks.GAP_SEC (a test compares them)
 GROUP_SEC = 2.0                     # how long file saves may wait to be written together
 GROUP_MAX = 2_000                   # or this many events, so a burst never fills the queue
@@ -369,6 +370,135 @@ class FolderRow(NamedTuple):
     last: str
 
 
+class CountsDiffer(StoreError):
+    """A day file and the database tell different stories about how often a file was saved."""
+
+    def __init__(self) -> None:
+        super().__init__("its counts of file saves do not fit those in the database")
+
+
+class Summary(NamedTuple):
+    """A line of an exported day file (``file_events``, ``folder_event``) that already
+    stands for several saves."""
+    folder: bool
+    name: str                   # the path, or the folder
+    span: list[Any]             # [start, end, {action: count}]
+    last: dict[str, Any]        # its latest save, as far as the line still tells
+
+
+def summary_of(ev: dict[str, Any]) -> Summary | None:
+    """What an exported line stands for; None for a single save or anything else."""
+    if not str(ev.get("event_id") or "").startswith(_SUMMARY) or not is_countable_save(ev):
+        return None
+    payload = ev["payload"]
+    count, start, end = payload.get("saves"), ev["ts_wall"], payload.get("until")
+    if type(count) is not int or count < 1 or (_instant(end) or 0) < (_instant(start) or 0):
+        return None
+    name = _text(payload["path"])
+    if payload.get("folder") is True:
+        return Summary(True, "" if name == "." else name, [start, end, {"": count}], ev)
+    actions = payload.get("actions")
+    if not (isinstance(actions, dict) and all(type(n) is int for n in actions.values())
+            and sum(actions.values()) == count):
+        actions = {str(payload.get("action") or "modified"): count}
+    single = {k: v for k, v in payload.items() if k not in ("saves", "actions", "until")}
+    return Summary(False, name, [start, end, actions],
+                   {**ev, "ts_wall": end, "payload": single})
+
+
+def _saves_in(span: list[Any]) -> int:
+    return sum(span[2].values())
+
+
+def _covers(outer: list[Any], inner: list[Any]) -> bool:
+    """Whether everything in ``inner`` can be part of ``outer``."""
+    return ((_instant(outer[0]) or 0) <= (_instant(inner[0]) or 0)
+            and (_instant(inner[1]) or 0) <= (_instant(outer[1]) or 0)
+            and _saves_in(inner) <= _saves_in(outer))
+
+
+def _touch(a: list[Any], b: list[Any]) -> bool:
+    return ((_instant(a[0]) or 0) <= (_instant(b[1]) or 0)
+            and (_instant(b[0]) or 0) <= (_instant(a[1]) or 0))
+
+
+def _fit(have: list[list[Any]], given: list[list[Any]]
+         ) -> tuple[list[list[Any]], list[str]]:
+    """``have`` with the stretches of ``given`` it lacks, and what each one was: ``new``,
+    ``known`` or ``again``. A stretch cannot say which saves it counted, so one that lies
+    within another is taken to be part of it, and one that only partly overlaps another
+    raises ``CountsDiffer``: adding it could count twice, leaving it out could lose saves."""
+    fates = ["new"] * len(given)
+    for i, one in enumerate(given):
+        for j, other in enumerate(given):
+            if i == j or fates[j] == "again" or not _touch(one, other):
+                continue
+            if _covers(other, one):
+                fates[i] = "again"
+                break
+            if not _covers(one, other):
+                raise CountsDiffer()
+    inside: dict[int, int] = {}
+    replaced: set[int] = set()
+    for i, one in enumerate(given):
+        if fates[i] == "again":
+            continue
+        near = [n for n, span in enumerate(have) if _touch(span, one)]
+        around = next((n for n in near if _covers(have[n], one)), None)
+        if around is not None:
+            fates[i] = "known"
+            inside[around] = inside.get(around, 0) + _saves_in(one)
+        elif all(_covers(one, have[n]) for n in near) and sum(
+                _saves_in(have[n]) for n in near) <= _saves_in(one):
+            replaced.update(near)
+        else:
+            raise CountsDiffer()
+    if any(n > _saves_in(have[at]) for at, n in inside.items()) or replaced & inside.keys():
+        raise CountsDiffer()
+    spans = [span for n, span in enumerate(have) if n not in replaced]
+    for one, fate in zip(given, fates):
+        if fate == "new":
+            spans = add_span(spans, one)
+    return spans, fates
+
+
+def add_to_file(row: FileRow | None, given: list[Summary]) -> tuple[FileRow, list[str]]:
+    """A file's record with exported lines worked in. Single saves have to be in it first."""
+    row = row or FileRow(0, [], None)
+    if row.spans is None or (row.saves and row.last is None):
+        raise DamagedStore(DAMAGED_DAY)
+    spans, fates = _fit(row.spans, [s.span for s in given])
+    if "new" not in fates:
+        return row, fates
+    count = row.saves + sum(map(_saves_in, spans)) - sum(map(_saves_in, row.spans))
+    lasts = [s.last for s, fate in zip(given, fates) if fate == "new"]
+    return FileRow(count, spans, latest(lasts + ([row.last] if row.last else []))), fates
+
+
+def add_to_folder(row: FolderRow | None, given: list[Summary]) -> tuple[FolderRow, list[str]]:
+    """``add_to_file`` for build output, which has one stretch a day."""
+    spans, fates = _fit([[row.first, row.last, {"": row.saves}]] if row else [],
+                        [s.span for s in given])
+    whole = _merge_folder(None, [t for s in spans for t in s[:2]])
+    return whole._replace(saves=sum(map(_saves_in, spans))), fates
+
+
+def add_summaries(files: dict[str, FileRow], folders: dict[str, FolderRow],
+                  given: list[Summary]) -> list[str]:
+    """Work every exported line of a day into its records, in place. What each one was, in
+    order. Raises ``CountsDiffer`` or ``DamagedStore``."""
+    fates = [""] * len(given)
+    by_name: dict[tuple[bool, str], list[int]] = {}
+    for i, one in enumerate(given):
+        by_name.setdefault((one.folder, one.name), []).append(i)
+    for (folder, name), at in by_name.items():
+        rows, add = (folders, add_to_folder) if folder else (files, add_to_file)
+        rows[name], got = add(rows.get(name), [given[i] for i in at])
+        for i, fate in zip(at, got):
+            fates[i] = fate
+    return fates
+
+
 def _merge_file(old: FileRow | None, saves: list[dict[str, Any]]) -> FileRow:
     count, spans, last = old or (0, [], None)
     spans = spans or []
@@ -395,6 +525,16 @@ class DayRows(NamedTuple):
     @property
     def empty(self) -> bool:
         return not (self.events or self.files or self.folders)
+
+    @property
+    def broken(self) -> set[str]:
+        """The files whose record is damaged."""
+        return {path for path, row in self.files.items()
+                if row.spans is None or row.last is None}
+
+    @property
+    def damaged(self) -> bool:
+        return bool(self.broken) or any(ev is None for _, _, ev in self.events)
 
 
 class Known(NamedTuple):
@@ -756,6 +896,7 @@ class Database:
         seen: set[bytes] = set()
         files: dict[str, list[dict[str, Any]]] = {}
         folders: dict[str, list[str]] = {}
+        summaries: dict[int, Summary] = {}
         with self._writing() as conn:
             before = self.day_rows(day)
             loose: dict[str, list[int]] = {}
@@ -767,6 +908,10 @@ class Database:
                 if conn.execute("SELECT 1 FROM forgotten WHERE id IN (?, ?)",
                                 (mark, own)).fetchone():
                     what.append("forgotten")
+                    continue
+                if (summary := summary_of(ev)) is not None:
+                    summaries[len(what)] = summary
+                    what.append("")
                     continue
                 again = (mark if is_countable_save(ev) else own) in seen
                 seen.add(mark if is_countable_save(ev) else own)
@@ -798,6 +943,16 @@ class Database:
                 self._put_file(conn, day, path, saves)
             for folder, times in folders.items():
                 self._put_folder(conn, day, folder, times)
+            if summaries:
+                rows = self.day_rows(day)
+                fates = add_summaries(rows.files, rows.folders, list(summaries.values()))
+                for (at, one), fate in zip(summaries.items(), fates):
+                    what[at] = fate
+                    if fate == "new" and one.folder:
+                        conn.execute("INSERT OR REPLACE INTO folder_counts VALUES (?, ?, ?, ?, ?)",
+                                     (day, one.name, *rows.folders[one.name]))
+                    elif fate == "new":
+                        self.set_file(day, one.name, rows.files[one.name])
             conn.execute("INSERT OR IGNORE INTO save_ids VALUES (?, ?)",
                          (_imported_mark(day), day))
             check(ImportedDay(what, before, self.day_rows(day)))
@@ -1217,28 +1372,36 @@ def folder_event(day: str, folder: str, row: FolderRow) -> dict[str, Any]:
                         "folder": True, "saves": row.saves, "until": row.last}}
 
 
+_SUMMARY = "saves-"
+
+
 def _summary_id(*parts: str) -> str:
-    return "saves-" + hashlib.blake2b("\0".join(parts).encode("utf-8", "replace"),
+    return _SUMMARY + hashlib.blake2b("\0".join(parts).encode("utf-8", "replace"),
                                       digest_size=8).hexdigest()
 
 
 def _combine(day: str, lines: list[dict[str, Any]], rows: DayRows,
-             known: Known) -> tuple[list[dict[str, Any]], int]:
-    """``(events, damaged records nothing made up for)``. The reader's rule; see
-    ``Captured``. The order is the day file's, then whatever only the database has."""
+             known: Known) -> tuple[list[dict[str, Any]], int, bool]:
+    """``(events, damaged records nothing made up for, whether counts of saves did not
+    fit)``. The reader's rule; see ``Captured``. The order is the day file's, then whatever
+    only the database has."""
     stored = {eid: ev for _, eid, ev in rows.events if eid and ev is not None}
     loose = Counter(_dump(ev) for _, eid, ev in rows.events if not eid and ev is not None)
     unreadable = {eid for _, eid, ev in rows.events if ev is None}
-    broken = {path for path, row in rows.files.items() if row.spans is None or row.last is None}
+    broken = rows.broken
     out: list[dict[str, Any]] = []
     place: dict[str, int] = {}
     seen: set[bytes] = set()
     files: dict[str, list[dict[str, Any]]] = {}
     folders: dict[str, list[str]] = {}
+    summaries: dict[tuple[bool, str], list[Summary]] = {}
     nth: Counter[str] = Counter()
     for ev in lines:
         mark = fingerprint(ev)
         if mark in known.forgotten:
+            continue
+        if (summary := summary_of(ev)) is not None:
+            summaries.setdefault((summary.folder, summary.name), []).append(summary)
             continue
         if is_countable_save(ev):
             path = _text(ev["payload"]["path"])
@@ -1255,9 +1418,9 @@ def _combine(day: str, lines: list[dict[str, Any]], rows: DayRows,
             first = line_id(day, ev, 0)
             eid = line_id(day, ev, nth[first]) if nth[first] else first
             nth[first] += 1
-            if eid in stored:               # an import gave it one, and stopped after that
+            if eid in stored or eid in unreadable:      # an import gave it one
                 place[eid] = len(out)
-                out.append(stored[eid])
+                out.append(stored.get(eid) or {**ev, "event_id": eid})
                 continue
             loose[_dump(ev)] -= 1           # the same one, not another
             out.append(ev)
@@ -1279,21 +1442,36 @@ def _combine(day: str, lines: list[dict[str, Any]], rows: DayRows,
             loose[_dump(ev)] -= 1
             out.append(ev)
     damaged = len([1 for _, eid, ev in rows.events if ev is None and eid not in place])
-    for path in sorted(files.keys() | rows.files.keys()):
-        row = rows.files.get(path)
+    unsettled = False
+    for path in sorted(files.keys() | rows.files.keys()
+                       | {name for folder, name in summaries if not folder}):
+        stored_row = row = rows.files.get(path)
         if path in broken:
-            damaged += len(files.get(path, [])) < row.saves
             row = None
         if path in files:
             row = _merge_file(row, files[path])
+        if (False, path) in summaries:
+            try:
+                row, _ = add_to_file(row, summaries[False, path])
+            except StoreError:          # what the database has is shown, and the reader told
+                unsettled = True
+        if path in broken:
+            damaged += (row.saves if row else 0) < stored_row.saves
         if row is not None:
             out.extend(file_events(day, path, row))
-    for folder in sorted(folders.keys() | rows.folders.keys()):
+    for folder in sorted(folders.keys() | rows.folders.keys()
+                         | {name for is_folder, name in summaries if is_folder}):
         row = rows.folders.get(folder)
         if folder in folders:
             row = _merge_folder(row, folders[folder])
-        out.append(folder_event(day, folder, row))
-    return out, damaged
+        if (True, folder) in summaries:
+            try:
+                row, _ = add_to_folder(row, summaries[True, folder])
+            except StoreError:
+                unsettled = True
+        if row is not None:
+            out.append(folder_event(day, folder, row))
+    return out, damaged, unsettled
 
 
 def database_beside(events_dir: Path | str) -> Path | None:
@@ -1326,12 +1504,17 @@ class Captured:
     - An event without an id is known by its whole content, and as often as it was stored.
     - A damaged database record counts as not there, so the day file's copy is used. If
       there is none it is counted as damaged, like a damaged line.
+    - An exported line that counts several saves is worked into the database's count, not
+      added to it. Where the two cannot both be right, ``problem`` says so.
     - File saves always come back as spans and counts, wherever they were read from, so a
       day looks the same before and after it is imported.
     - Of a day that was imported and checked, only what was added to its file since is
       read. Its old lines may hold titles the import left out. This needs both the import
-      record and the database's own mark; without either, the whole file is read.
+      record and the database's own mark; without either, the whole file is read. So it is
+      when the database fails, and its old lines make up for damaged records.
     - A database that cannot be used leaves the day files alone, and ``problem`` says so.
+    - A day neither place gives back whole is in ``incomplete``. What is read of it is
+      still returned, but must not replace anything written from the whole day.
 
     A day is named by the path its day file has or would have, so callers that already
     handle day files need nothing else. Days that exist only in the database are included.
@@ -1340,6 +1523,8 @@ class Captured:
     def __init__(self, events_dir: Path | str) -> None:
         self.events_dir = Path(events_dir)
         self.problem = ""
+        self.incomplete: set[str] = set()
+        self._record_lost = False
         path = database_beside(self.events_dir)
         self._db = open_reader(path) if path is not None and path.exists() else None
         self._record: dict[str, Any] | None = None
@@ -1364,21 +1549,77 @@ class Captured:
             self.problem = f"the database could not be read: {exc}"
             return None
 
-    def imported(self, day: str) -> dict[str, Any] | None:
-        """The import record's entry for a day the database answers for, else None."""
-        if self._db is None:
-            return None
+    def _entry(self, day: str) -> dict[str, Any] | None:
+        """What the import record says of a day, whatever the database says."""
         if self._record is None:
             try:
                 self._record = safejson.read_object(self.events_dir.parent / IMPORT_RECORD) or {}
             except (OSError, ValueError):
-                self._record = {}
+                self._record, self._record_lost = {}, True
         days = self._record.get("days")
         entry = days.get(day) if isinstance(days, dict) else None
         if not isinstance(entry, dict) or not all(
                 isinstance(entry.get(k), int) for k in ("read", "size", "db_size")):
             return None
-        return entry if self._ask(lambda db: db.is_imported(day)) else None
+        return entry
+
+    def imported(self, day: str) -> dict[str, Any] | None:
+        """The import record's entry for a day the database answers for, else None."""
+        entry = self._entry(day) if self._db is not None else None
+        return entry if entry and self._ask(lambda db: db.is_imported(day)) else None
+
+    def _file_is_short(self, path: Path | str, day: str) -> bool:
+        """Whether a day file, without the database, is less than what was captured: the
+        old file was deleted after its import, and what is there came later."""
+        if database_beside(self.events_dir) is None:
+            return False
+        entry = self._entry(day)
+        if entry is None:
+            return self._record_lost
+        try:
+            size = Path(path).stat().st_size
+        except OSError:
+            return True
+        return bool(entry.get("file_deleted")) or size < entry["size"]
+
+    def _made_up_for(self, path: Path | str, end: int, day: str, rows: DayRows,
+                     known: Known) -> tuple[list[dict[str, Any]], Known]:
+        """The lines of the imported part of a day file whose record in the database is
+        damaged since, and ``known`` with what the database says of them."""
+        unreadable = {eid for _, eid, ev in rows.events if ev is None}
+        broken = rows.broken
+        found: list[dict[str, Any]] = []
+        marks: list[bytes] = []
+        nth: Counter[str] = Counter()
+        try:
+            with open(path, "rb") as f:
+                part = f.read(end)
+        except OSError:
+            return [], known
+        for _, ev in iter_lines(part):
+            if ev is None:
+                continue
+            mark = fingerprint(ev)
+            if is_countable_save(ev):
+                wanted = _text(ev["payload"]["path"]) in broken
+            elif ev.get("event_id"):
+                wanted = _text(ev["event_id"]) in unreadable
+            else:
+                first = line_id(day, ev, 0)
+                eid = line_id(day, ev, nth[first]) if nth[first] else first
+                nth[first] += 1
+                wanted = eid in unreadable
+                ev = {**ev, "event_id": eid}
+            if wanted:
+                found.append(ev)
+                marks.append(mark)
+        more = self._ask(lambda db: (db.known(found), db.marks_in("forgotten", marks)))
+        if not found or more is None:
+            return [], known
+        got, gone = more
+        return ([ev for ev, mark in zip(found, marks) if mark not in gone],
+                Known({**known.stored, **got.stored}, known.counted | got.counted,
+                      known.forgotten | got.forgotten))
 
     def paths(self) -> list[Path]:
         """Every day there is, oldest first, as the path of its day file."""
@@ -1394,20 +1635,36 @@ class Captured:
         """``(events, damaged count)`` for one day. ``OSError`` when nothing holds it."""
         day = Path(path).stem
         lines: list[dict[str, Any]] = []
-        damaged, missing = 0, None
+        damaged, missing, entry = 0, None, None
         try:
             entry = self.imported(day)
             lines, damaged = _lines_after(path, entry["read"]) if entry else read_day(path)
         except OSError as exc:
             missing = exc
-        rows, known = self._ask(lambda db: db.snapshot(day, lines)) or (
-            DayRows([], {}, {}), Known({}, set(), set()))
+        held = self._ask(lambda db: db.snapshot(day, lines))
+        if held is None and entry and entry["read"] and missing is None:
+            lines, damaged = read_day(path)     # the database fails: all the file has
+        rows, known = held or (DayRows([], {}, {}), Known({}, set(), set()))
+        if (held is None or entry is None) and self._file_is_short(path, day):
+            self.incomplete.add(day)
+            self.problem = self.problem or (
+                f"{Path(path).name} is only a part of its day, and the database with the "
+                "rest is missing")
         if missing is not None:
             if rows.empty:
                 raise missing
             if not isinstance(missing, FileNotFoundError):
                 self.problem = f"the day file {Path(path).name} could not be read"
-        events, more = _combine(day, lines, rows, known)
+                self.incomplete.add(day)
+        elif entry and entry["read"] and rows.damaged:
+            old, known = self._made_up_for(path, entry["read"], day, rows, known)
+            lines = old + lines
+        events, more, unsettled = _combine(day, lines, rows, known)
+        if unsettled:
+            self.problem = f"{Path(path).name}: its counts of file saves do not fit those " \
+                           "in the database, whose counts were used"
+        if more or unsettled:
+            self.incomplete.add(day)
         return events, damaged + more
 
     def stored_size(self, path: Path | str) -> int:

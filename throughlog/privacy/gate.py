@@ -322,6 +322,12 @@ def gate(event: NormalizedEvent, allowlist: Allowlist,
     return event
 
 
+def noted(privacy: dict[str, Any]) -> set[str]:
+    """What an old event says was taken out of it. Old lines can hold anything there."""
+    had = privacy.get("redactions")
+    return {r for r in had if isinstance(r, str)} if isinstance(had, list) else set()
+
+
 def rescrub(ev: dict[str, Any], app_policy: AppPolicy = DEFAULT_APP_POLICY
             ) -> dict[str, Any] | None:
     """An old stored event under today's rules for secrets, private programs and the
@@ -335,7 +341,7 @@ def rescrub(ev: dict[str, Any], app_policy: AppPolicy = DEFAULT_APP_POLICY
         return None
     payload = ev.get("payload") or {}
     privacy = ev.get("privacy") if isinstance(ev.get("privacy"), dict) else {}
-    before = {r for r in privacy.get("redactions") or [] if isinstance(r, str)}
+    before = noted(privacy)
     found: set[str] = set()
     new = dict(payload)
     if app_policy.enabled and kind in _ANONYMIZABLE_TYPES:

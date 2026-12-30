@@ -124,9 +124,10 @@ Captured events and old sidecars are the most sensitive data held and the least 
 
 - **Scrubbed again** (`gate.rescrub`): secrets, home paths, stored content, the app denylist; clipboard events are refused. Today's allowlist is not applied, so a folder no longer tracked keeps its past.
 - **Titles outside projects** older than 7 days, or any age in privacy mode, are not imported (`titles.py`, the same rule as the daily clean-up). The time and the app are.
-- **Forgotten events do not come back.** `forget` on an imported day empties the lines in the old file without moving the others, because readers continue from a position in it.
+- **Forgotten events do not come back.** `forget` on an imported day empties the lines in the old file without moving the others, because readers continue from a position in it. An event without an id is found by the id the import gave it (`store.line_id`).
 - **Deleted days are skipped** (`purged.days`). On `Unknown` nothing is imported. Days an older version deleted without noting it are listed by `tl import --purged-days` and noted only after a yes.
-- **Old day files and old backups under `data/` stay** until the owner asks: `tl import --old-files` lists them, `--delete-old-files` asks for a typed yes, which `--yes` does not replace. Only checked days are offered. Until then the old files still hold the older titles and text.
+- **A day that could not be read in full is kept by retention**, and `forget` says that it saw only part of it (`Captured.incomplete`, `problem`).
+- **Old day files and old backups under `data/` stay** until the owner asks: `tl import --old-files` lists them, `--delete-old-files` asks for a typed yes, which `--yes` does not replace. Each file is compared with the database again right before it goes, and a file with lines nobody could read is named as such in the question. Until then the old files still hold the older titles and text.
 
 ## The data inventory (`throughlog/privacy/inventory.py`)
 
