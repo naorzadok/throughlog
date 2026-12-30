@@ -18,7 +18,8 @@ other value is the user's own and is left alone.
 **To add a default**, add one :class:`Default` to :data:`DEFAULTS` (with ``since`` one
 higher than :data:`VERSION` if that version was already released), put the same value in
 ``config.example.json`` with its ``settings_version`` equal to :data:`VERSION`, and let
-``appconfig`` write the key. ``tests/test_upgrade.py`` checks that these agree.
+``appconfig`` write the key. If a Settings form has the key, add what the code does
+without it to ``appconfig.WITHOUT_KEY``. ``tests/test_upgrade.py`` checks that these agree.
 """
 from __future__ import annotations
 
@@ -45,6 +46,7 @@ class Default:
     absent: Any = None              # what the code does without the key; None: do not offer
     shipped: tuple[Any, ...] = ()   # what earlier example files had here
     warning: str = ""               # required if it sends more out or deletes anything
+    limit: str = ""                 # the default that keeps this one within a size limit
 
     @property
     def name(self) -> str:
@@ -90,7 +92,14 @@ DEFAULTS: tuple[Default, ...] = (
                     "journal text."),
     Default("synthesis", "entry_batch", "adaptive", 1,
             "Writes several quiet days in one request, so there are fewer requests.",
-            absent="day"),
+            absent="day",
+            # Without a budget, batching skips the shortening step and nothing limits the
+            # size of a request, so one is never turned on without the other.
+            limit="synthesis.max_input_tokens",
+            warning="Sends more out: busy days are sent to your language model in full "
+                    "detail, not shortened. If synthesis.max_input_tokens is not set, "
+                    "this also sets it to \"auto\", so that each request keeps a size "
+                    "limit."),
     Default("synthesis", "max_input_tokens", "auto", 1,
             "Fits each request to your model, instead of shortening busy days first.",
             absent=0,
@@ -144,11 +153,22 @@ def _inactive(d: Default, config: dict[str, Any]) -> bool:
     return any(type(current) is type(old) and current == old for old in d.shipped)
 
 
+def _limited(d: Default, config: dict[str, Any], waiting: dict[str, Default]) -> bool:
+    """Whether ``d`` would run within a size limit: one in the file already, or one that
+    can be applied with it. A user who turned the limit off is not offered ``d``."""
+    if not d.limit or d.limit in waiting:
+        return True
+    section, key = d.limit.split(".")
+    current = (config.get(section) or {}).get(key)
+    return current == "auto" or (type(current) is int and current > 0)
+
+
 def notice(config: dict[str, Any]) -> Notice:
     """What this settings file should be told about and has not been yet."""
     seen = seen_version(config)
+    waiting = {d.name: d for d in DEFAULTS if d.since > seen and _inactive(d, config)}
     return Notice(
-        offers=tuple(d for d in DEFAULTS if d.since > seen and _inactive(d, config)),
+        offers=tuple(d for d in waiting.values() if _limited(d, config, waiting)),
         removed=cfgmod.removed_settings_notice(config) if REMOVED_SINCE > seen else "")
 
 
@@ -171,7 +191,8 @@ def current_value(d: Default, config: dict[str, Any]) -> str:
 # Writing (only from the user's own action)
 # --------------------------------------------------------------------------- #
 def apply(names: list[str], *, config_path: str | Path | None = None) -> list[Default]:
-    """Write the named defaults and nothing else; returns them.
+    """Write the named defaults, and the size limit one of them needs if that is still
+    waiting too; returns everything written.
 
     The file is read again here, so a page left open cannot overwrite a value the user
     has set since. Offers that were not named stay open until they are dismissed."""
@@ -184,7 +205,8 @@ def apply(names: list[str], *, config_path: str | Path | None = None) -> list[De
     if unknown:
         raise ValueError("Nothing was changed. Not waiting to be applied: "
                          + ", ".join(unknown) + ".")
-    chosen = [waiting[n] for n in dict.fromkeys(names)]
+    limits = [waiting[n].limit for n in names if waiting[n].limit in waiting]
+    chosen = [waiting[n] for n in dict.fromkeys([*names, *limits])]
     patches: dict[str, dict[str, Any]] = {}
     for d in chosen:
         patches.setdefault(d.section, {})[d.key] = d.value

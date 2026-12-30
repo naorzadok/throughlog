@@ -1522,9 +1522,8 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
     syn = cfg.get("synthesis") or {}
     ini = cfg.get("init") or {}
     ret = cfg.get("retention") or {}
-    # A form has to show what the code does now, or saving it would change a setting the
-    # user never touched. Without a file, the first save starts from the shipped defaults.
-    new_file = not cfg
+    # For a missing key a form has to show what the code does without it
+    # (appconfig.WITHOUT_KEY), or saving would change a setting the user never touched.
 
     def _t(v: Any) -> str:
         return html.escape("" if v is None else str(v), quote=True)
@@ -1644,9 +1643,9 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         + _checkbox("diff_digest",
                     "Record what changed in each commit: +/- line counts and the names "
                     "of the functions touched (never a line of code)",
-                    bool(priv.get("diff_digest", new_file))) +
+                    bool(priv.get("diff_digest", False))) +
         _checkbox("commit_body", "Keep the body of commit messages",
-                  bool(priv.get("commit_body", new_file))) +
+                  bool(priv.get("commit_body", False))) +
         f'<span class="fld"><label for="diff_max_lines">Max diff lines</label>'
         f'<input type="number" id="diff_max_lines" name="diff_max_lines" '
         f'value="{_t(priv.get("diff_max_lines", 400))}"></span>'
@@ -1695,7 +1694,7 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
                       ("16000", "Large — ~16k tokens (capable models)"),
                       ("200000", "Maximum — feed everything raw (big-context models)"),
                       ("0", "Legacy — condense very large days")]
-    budget_cur = str(syn.get("max_input_tokens", "auto" if new_file else 0)).strip().lower()
+    budget_cur = str(syn.get("max_input_tokens", 0)).strip().lower()
     if budget_cur not in {v for v, _ in budget_presets}:
         budget_cur = "auto"
     # Every preset above "auto" is larger than a typical local window, and picking one that
@@ -2186,7 +2185,7 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                 self._page("Settings", "".join(_error_card(m) for m in damaged),
                            active="settings", code=code)
                 return
-            cfg = self._cfg()
+            cfg = appconfig.settings_to_show()
             plist = _safe_load_projects()
             self._page("Settings",
                        settings_html(cfg, plist, token=token,

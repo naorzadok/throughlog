@@ -18,6 +18,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest import mock
 
@@ -216,7 +217,8 @@ class TheList(unittest.TestCase):
     def test_defaults_that_send_more_out_say_so(self):
         by_name = {d.name: d for d in upgrade.DEFAULTS}
         for name in ("privacy.commit_body", "privacy.diff_digest",
-                     "synthesis.summary_cadence", "synthesis.max_input_tokens"):
+                     "synthesis.summary_cadence", "synthesis.entry_batch",
+                     "synthesis.max_input_tokens"):
             self.assertIn("Sends more out", by_name[name].warning)
 
 
@@ -249,7 +251,32 @@ class Applying(SettingsFile):
         self.write({"privacy": None})
         upgrade.apply(["privacy.commit_body", "synthesis.entry_batch"])
         self.assertEqual(self.saved(), {"privacy": {"commit_body": True},
-                                        "synthesis": {"entry_batch": "adaptive"}})
+                                        "synthesis": {"entry_batch": "adaptive",
+                                                      "max_input_tokens": "auto"}})
+
+    def test_batching_alone_never_sends_days_without_a_size_limit(self):
+        # Without a budget, batching skips the shortening step and has no size limit.
+        self.write(FIRST_RELEASE)
+        chosen = upgrade.apply(["synthesis.entry_batch"])
+        options = cfgmod.synthesis_options_from(self.saved())
+        self.assertEqual(options.entry_batch, "adaptive")
+        self.assertGreater(options.max_input_tokens, 0)
+        self.assertIn("synthesis.max_input_tokens", upgrade.applied_message(chosen))
+        batch = next(d for d in upgrade.DEFAULTS if d.name == "synthesis.entry_batch")
+        self.assertIn("synthesis.max_input_tokens", batch.warning)
+
+    def test_the_users_own_budget_is_never_changed_by_batching(self):
+        for budget, offered in ((0, False), (None, False), ("junk", False),
+                                (6000, True), ("auto", True)):
+            self.write({"synthesis": {"max_input_tokens": budget}})
+            with self.subTest(budget=budget):
+                self.assertEqual("synthesis.entry_batch" in names(self.saved()), offered)
+                if offered:
+                    upgrade.apply(["synthesis.entry_batch"])
+                    self.assertEqual(self.saved()["synthesis"]["max_input_tokens"], budget)
+                else:
+                    with self.assertRaises(ValueError):
+                        upgrade.apply(["synthesis.entry_batch"])
 
     def test_after_the_last_one_going_back_is_not_answered_with_an_offer(self):
         config = {k: v for k, v in STAGE_1.items()}
@@ -346,10 +373,13 @@ class RunningDashboard(SettingsFile):
 
     def setUp(self):
         super().setUp()
-        for target, value in (("automation_state", lambda: {}),
-                              ("local_settings_card", lambda *a, **k: ""),
-                              ("untracked_work", lambda *a, **k: [])):
-            patch = mock.patch.object(server, target, value)
+        for owner, target, value in (
+                (server, "automation_state", lambda: {}),
+                (server, "local_settings_card", lambda *a, **k: ""),
+                (server, "untracked_work", lambda *a, **k: []),
+                # Asks the model server on this computer, if there is one.
+                (cfgmod, "local_input_budget", lambda *a, **k: 6000)):
+            patch = mock.patch.object(owner, target, value)
             patch.start()
             self.addCleanup(patch.stop)
         (self.tmp / "journal").mkdir()
@@ -424,19 +454,130 @@ class Dashboard(RunningDashboard):
         for tag in ("<b><i>", "<script>", "<i>", "<u>"):
             self.assertNotIn(tag, page)
 
-    def test_the_forms_show_what_the_code_does_so_saving_changes_nothing_silently(self):
+    def test_the_forms_show_what_the_code_does_when_a_key_is_missing(self):
         def ticked(page: str, name: str) -> bool:
             return "checked" in re.search(f'<input [^>]*name="{name}"[^>]*>', page)[0]
 
-        page = server.settings_html(FIRST_RELEASE, [], token="t")
-        self.assertFalse(ticked(page, "commit_body"))
-        self.assertFalse(ticked(page, "diff_digest"))
-        self.assertTrue(ticked(page, "skip_unchanged"))
-        self.assertIn('<option value="0" selected>', page)
-        # With no file yet, the first save creates one from the shipped defaults.
-        page = server.settings_html({}, [], token="t")
-        self.assertTrue(ticked(page, "commit_body"))
-        self.assertIn('<option value="auto" selected>', page)
+        for config in (FIRST_RELEASE, {}):
+            page = server.settings_html(config, [], token="t")
+            self.assertFalse(ticked(page, "commit_body"))
+            self.assertFalse(ticked(page, "diff_digest"))
+            self.assertTrue(ticked(page, "skip_unchanged"))
+            self.assertIn('<option value="0" selected>', page)
+
+
+class _Forms(HTMLParser):
+    """What a browser would send for each form on a page, if nobody touched it."""
+
+    def __init__(self, page: str):
+        super().__init__()
+        self.forms: dict[str, dict[str, str]] = {}
+        self._form: dict[str, str] | None = None
+        self._select = self._area = ""
+        self.feed(page)
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "form":
+            self._form = self.forms[a.get("action", "")] = {}
+        elif self._form is None:
+            return
+        elif tag == "input" and a.get("name") and (
+                a.get("type") != "checkbox" or "checked" in a):
+            self._form[a["name"]] = a.get("value") or ""
+        elif tag == "select":
+            self._select = a["name"]
+        elif tag == "option" and ("selected" in a or self._select not in self._form):
+            self._form[self._select] = a["value"]
+        elif tag == "textarea":
+            self._area = a["name"]
+            self._form[self._area] = ""
+
+    def handle_data(self, data):
+        if self._area:
+            self._form[self._area] += data
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self._form = None
+        elif tag == "textarea":
+            self._area = ""
+
+
+class SavingAForm(RunningDashboard):
+    """Each form sends every field, so saving one must not answer an offer by accident."""
+    FORMS = ("llm", "privacy", "retention", "synthesis", "init")
+
+    def save(self, form: str, **changed: str | None) -> None:
+        """Send the form as the page shows it; None unticks a box."""
+        fields = {**_Forms(self.get("/settings")).forms[f"/settings/{form}"], **changed}
+        code, _ = self.post(f"/settings/{form}",
+                            *((k, v) for k, v in fields.items()
+                              if v is not None and k != "_token"))
+        self.assertEqual(code, 200)
+
+    def test_an_untouched_form_writes_no_setting_and_keeps_every_offer(self):
+        files = {"first release": FIRST_RELEASE, "before stage 0": BEFORE_STAGE_0,
+                 "stage 0": STAGE_0, "empty": {}, "local": {"llm": {"provider": "local"}}}
+        for label, config in files.items():
+            for form in self.FORMS:
+                with self.subTest(file=label, form=form):
+                    self.write(config)
+                    self.save(form)
+                    self.assertEqual(names(self.saved()), names(config))
+                    self.assertEqual(self.saved(), config)
+
+    def test_with_no_file_an_untouched_form_starts_one_with_the_shipped_defaults(self):
+        example = json.loads((cfgmod.BASE_DIR / "config.example.json")
+                             .read_text(encoding="utf-8"))
+        for form in self.FORMS:
+            with self.subTest(form=form):
+                self.path.unlink(missing_ok=True)
+                self.save(form)
+                self.assertEqual(self.saved(), example)
+
+    def test_looking_at_settings_with_no_file_makes_none(self):
+        self.get("/settings")
+        self.assertFalse(self.path.exists())
+
+    def test_a_missing_setting_the_user_changes_is_saved(self):
+        self.write(FIRST_RELEASE)
+        self.save("privacy", commit_body="1", deny_sensitive_apps=None)
+        self.save("synthesis", entry_batch="week", max_input_tokens="6000")
+        self.save("llm", max_requests_per_min="5", mode="local")
+        self.save("retention", raw_days="30", auto_delete="1")
+        saved = self.saved()
+        self.assertEqual(saved["privacy"], {**FIRST_RELEASE["privacy"], "commit_body": True,
+                                            "deny_sensitive_apps": False})
+        self.assertEqual(saved["synthesis"], {**FIRST_RELEASE["synthesis"],
+                                              "entry_batch": "week",
+                                              "max_input_tokens": 6000})
+        self.assertEqual(saved["llm"], {**FIRST_RELEASE["llm"], "max_requests_per_min": 5,
+                                        "mode": "local", "provider": "local"})
+        self.assertEqual(saved["retention"]["raw_days"], 30)
+        self.assertTrue(retention.policy_from(saved).agreed)
+
+    def test_a_setting_in_the_file_can_go_back_to_what_the_code_does(self):
+        self.write(STAGE_1)
+        self.save("privacy", commit_body=None, diff_digest=None)
+        self.save("synthesis", entry_batch="day", max_input_tokens="0",
+                  summary_cadence="off")
+        self.save("llm", max_requests_per_min="0", reasoning_effort="", model_fallback="")
+        saved = self.saved()
+        self.assertIs(saved["privacy"]["commit_body"], False)
+        self.assertIs(saved["privacy"]["diff_digest"], False)
+        self.assertEqual([saved["synthesis"][k] for k in
+                          ("entry_batch", "max_input_tokens", "summary_cadence")],
+                         ["day", 0, "off"])
+        self.assertEqual([saved["llm"][k] for k in ("max_requests_per_min",
+                          "reasoning_effort", "model_fallback")], [0, "", ""])
+        self.assertNotIn("privacy.commit_body", names(saved))
+
+    def test_leaving_the_cloud_is_written_even_when_only_the_provider_said_so(self):
+        for before, mode in (({"provider": "local"}, "cloud"), ({}, "local")):
+            self.write({"llm": before})
+            self.save("llm", mode=mode)
+            self.assertEqual(self.saved()["llm"]["mode"], mode)
 
 
 class SavingAKey(RunningDashboard):
