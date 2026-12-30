@@ -118,6 +118,16 @@ Captured events and old sidecars are the most sensitive data held and the least 
 - **It removes from every copy**, like `forget`: database first, then the day file, then the day's processed agent reports.
 - **The nightly clean-up lives in `cli.cmd_synthesize`, not `nightly.py`.** Every scheduled route (in-process timer, schtasks, tray) goes through that command, seconds after the archive sections that make ageing safe were written. `retention_notice` returns `None` on a quiet day on purpose: a line printed every night is not read on the night it matters.
 
+## Importing old days
+
+`tl import` (`throughlog/importer.py`) reads files written under older rules, so today's rules apply to every line again.
+
+- **Scrubbed again** (`gate.rescrub`): secrets, home paths, stored content, the app denylist; clipboard events are refused. Today's allowlist is not applied, so a folder no longer tracked keeps its past.
+- **Titles outside projects** older than 7 days, or any age in privacy mode, are not imported (`titles.py`, the same rule as the daily clean-up). The time and the app are.
+- **Forgotten events do not come back.** `forget` on an imported day empties the lines in the old file without moving the others, because readers continue from a position in it.
+- **Deleted days are skipped** (`purged.days`). On `Unknown` nothing is imported. Days an older version deleted without noting it are listed by `tl import --purged-days` and noted only after a yes.
+- **Old day files and old backups under `data/` stay** until the owner asks: `tl import --old-files` lists them, `--delete-old-files` asks for a typed yes, which `--yes` does not replace. Only checked days are offered. Until then the old files still hold the older titles and text.
+
 ## The data inventory (`throughlog/privacy/inventory.py`)
 
 `gate.py --audit` answers "would any of this leak?"; the inventory answers "what is in there at all?". `observe`/`scan_events_dir` fold saved events into an `Inventory` (events, days, per-type counts, **which payload keys are present and how often**, redaction histogram). `render_text` (the `--audit` tail) and `rows` (`server.capture_inventory_html`, the Settings card) render it. `KEY_MEANING` explains each key in plain words, because "`anchor: 412`" answers nobody's question.

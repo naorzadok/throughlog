@@ -59,6 +59,14 @@ python -m throughlog.cli adopt --project checkout --no-resynth   # backfill only
 python -m throughlog.cli forget --last 1h                  # also --since 14:00 / --until / --date 20260807
 python -m throughlog.cli forget --app whatsapp --yes       # --title TEXT / --project ID; repeatable
 
+# Old day files into the database. Previews and asks; deletes nothing
+python -m throughlog.cli import --preview                  # writes nothing
+python -m throughlog.cli import                            # safe to stop and to repeat
+python -m throughlog.cli import --export FOLDER            # the way back: days since the switch as day files
+python -m throughlog.cli import --old-files                # old copies still on disk; --delete-old-files asks first
+python -m throughlog.cli import --purged-days              # days an older version deleted without noting it
+python -m throughlog.cli import --data D --journal J --projects P [--config C]   # a named copy, not the live store
+
 # Retention: the raw store ages out, journal/ never does
 python -m throughlog.cli retention --status                # what would go; deletes nothing
 python -m throughlog.cli retention --purge --yes           # both flags required

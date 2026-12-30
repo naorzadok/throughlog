@@ -802,6 +802,132 @@ def cmd_forget(args: argparse.Namespace) -> int:
     return 0 if not outcome.errors else 1
 
 
+def _import_setup(args: argparse.Namespace) -> Any:
+    """The folders and rules of an import. With ``--data`` only what was named is used, so
+    a rehearsal on a copy cannot read or touch the live settings, projects or journal."""
+    from throughlog import config as cfgmod
+    from throughlog import importer, safejson, titles
+
+    if args.data:
+        if not (args.journal and args.projects):
+            raise importer.Refused("With --data, name the journal and the project list too: "
+                                   "--journal FOLDER --projects FILE.")
+        if args.config and not Path(args.config).exists():
+            raise importer.Refused(f"There is no file {args.config}.")
+        cfg = (safejson.read_object(args.config) or {}) if args.config else {}
+        data, journal, listed = Path(args.data), Path(args.journal), Path(args.projects)
+    elif args.journal or args.projects or args.config:
+        raise importer.Refused("--journal, --projects and --config need --data.")
+    else:
+        cfg = safejson.read_object(cfgmod.CONFIG_PATH) or {}
+        data = cfgmod.data_dir(cfg)
+        journal = BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
+        listed = Path(cfgmod.PROJECTS_PATH)
+    return importer.Setup(data, journal, safejson.read_projects(listed)[1],
+                          app_policy=cfgmod.app_policy_from(cfg),
+                          privacy_mode=titles.mode_in(cfg))
+
+
+def _agreed(question: str, yes: bool) -> bool:
+    if yes:
+        return True
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def cmd_import(args: argparse.Namespace) -> int:
+    """Bring the old day files into the database. See ``importer.py``."""
+    from throughlog import importer
+    from throughlog.store import StoreError
+    try:
+        setup = _import_setup(args)
+        if args.export:
+            return _import_export(setup, args)
+        if args.purged_days:
+            return _import_purged_days(setup, args)
+        if args.old_files or args.delete_old_files:
+            return _import_old_files(setup, args)
+        plan = importer.preview(setup)
+        print("\n".join(importer.sentences(plan, done=False)))
+        if args.preview:
+            return 1 if plan.failed else 0
+        if all(d.skipped for d in plan.days):
+            print("[tl] Nothing to import.")
+            return 0
+        print("The old files stay where they are, and the journal is not changed. Hours from "
+              "before the import are left out of totals: the old recorder also counted the "
+              "lock screen and system programs.")
+        if not _agreed("Import now?", args.yes):
+            print("[tl] Nothing was imported.")
+            return 0
+        done = importer.run(setup, say=print)
+        print("\n".join(importer.sentences(done, done=True)))
+        return 1 if done.failed else 0
+    except (importer.Refused, StoreError) as exc:
+        print(f"[tl] {exc}", file=sys.stderr)
+        return 2
+
+
+def _import_export(setup: Any, args: argparse.Namespace) -> int:
+    from throughlog import importer
+    written = importer.export(setup, Path(args.export))
+    print(f"[tl] {len(written)} days written to {args.export}. To go back to an older version, "
+          "copy the days that data/events does not have into it. ThroughLog does not remove "
+          "old window titles from this copy or delete it: that is up to you.")
+    return 0
+
+
+def _import_purged_days(setup: Any, args: argparse.Namespace) -> int:
+    from throughlog import importer
+    days = importer.unrecorded_deleted_days(setup)
+    if not days:
+        print("[tl] Every day in the journal still has its events or a note that they were "
+              "deleted.")
+        return 0
+    print("In the journal, but with no events and no note that they were deleted:")
+    print("  " + ", ".join(days))
+    if not _agreed("Did you delete the events of these days? Then they will not be imported "
+                   "from any old copy.", args.yes):
+        print("[tl] Nothing was noted.")
+        return 0
+    importer.record_deleted_days(setup, days)
+    print(f"[tl] {len(days)} days noted as deleted.")
+    return 0
+
+
+def _import_old_files(setup: Any, args: argparse.Namespace) -> int:
+    from throughlog import importer
+    found = importer.old_files(setup)
+    mb = 1024 * 1024
+    print(f"Old day files that are in the database and checked: {len(found.days)} "
+          f"({found.size(found.days) / mb:.1f} MB)")
+    for day, n in found.damaged.items():
+        print(f"  {day}: {n} unreadable lines exist only in the old file")
+    for name, why in found.kept.items():
+        print(f"  {name}: must stay, {why}")
+    print(f"Other old copies in the data folder: {len(found.backups)} "
+          f"({found.size(found.backups) / mb:.1f} MB)")
+    for path in found.backups:
+        print(f"  {path.relative_to(setup.data)}")
+    if not args.delete_old_files:
+        return 0
+    failed = 0
+    for paths, what in ((found.days, "old day files"), (found.backups, "other old copies")):
+        if not paths:
+            continue
+        if not _agreed(f"Delete these {len(paths)} {what}? This cannot be undone.", False):
+            print(f"[tl] The {what} were kept.")
+            continue
+        gone, problems = importer.delete_old(setup, paths)
+        print(f"[tl] {len(gone)} {what} deleted.")
+        for text in problems:
+            print(f"  {text}")
+        failed += len(problems)
+    return 1 if failed else 0
+
+
 def cmd_retention(args: argparse.Namespace) -> int:
     """Report — and only on an explicit, doubly-flagged run, purge — the aged-out
     raw store. `journal/` is never touched: the deterministic archive is the
@@ -1795,6 +1921,28 @@ def build_parser() -> argparse.ArgumentParser:
                     help="take that agreement back; old days are only reported")
     rt.set_defaults(func=cmd_retention)
 
+    im = sub.add_parser("import",
+                        help="bring the old day files into the database; shows what would "
+                             "happen and asks first")
+    what = im.add_mutually_exclusive_group()
+    what.add_argument("--preview", action="store_true", help="only show it, write nothing")
+    what.add_argument("--export", metavar="FOLDER",
+                      help="go back: write the days recorded since the import as day files")
+    what.add_argument("--purged-days", action="store_true",
+                      help="list journal days whose events an older version deleted, and ask")
+    what.add_argument("--old-files", action="store_true",
+                      help="list the old files the database has replaced")
+    what.add_argument("--delete-old-files", action="store_true",
+                      help="list them, then ask before deleting")
+    im.add_argument("--yes", action="store_true",
+                    help="import or note deleted days without asking; never deletes files")
+    im.add_argument("--data", metavar="FOLDER", help="use this data folder, not the live one")
+    im.add_argument("--journal", metavar="FOLDER", help="the journal folder for --data")
+    im.add_argument("--projects", metavar="FILE", help="the project list for --data")
+    im.add_argument("--config", metavar="FILE",
+                    help="privacy settings for --data (default: the built-in ones)")
+    im.set_defaults(func=cmd_import)
+
     sv = sub.add_parser("serve", help="serve the local dashboard over the journal")
     sv.add_argument("--host", default="127.0.0.1", help="bind host (default 127.0.0.1)")
     sv.add_argument("--port", type=int, default=None, metavar="PORT",
@@ -1987,7 +2135,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         pass
     args = build_parser().parse_args(argv)
-    if args.func is not cmd_defaults:      # which says it itself
+    # `defaults` says it itself; an import of a named folder leaves the live settings alone.
+    if args.func is not cmd_defaults and not (args.func is cmd_import and args.data):
         _name_new_defaults()
     try:
         return args.func(args)

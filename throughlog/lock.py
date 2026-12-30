@@ -45,8 +45,8 @@ def _try_lock(fd: int) -> bool:
 
 
 class CaptureLock:
-    def __init__(self, folder: str | Path) -> None:
-        self.path = Path(folder) / LOCK_NAME
+    def __init__(self, folder: str | Path, name: str = LOCK_NAME) -> None:
+        self.path = Path(folder) / name
         self._fd: int | None = None
 
     @property

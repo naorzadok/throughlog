@@ -5,13 +5,14 @@ rule for reading them together (``Captured``, at the end).
 
 **The database** (``Database``, below) is one SQLite file, ``data/throughlog.db``. This is
 the only module that opens it, and only ``bus.py`` hands it captured events, after the
-privacy gate; ``tests/test_database.py`` fails if either stops being true. The day files
-are still written as before.
+privacy gate; ``tests/test_database.py`` fails if either stops being true. The one other
+way in is ``import_day``, for ``importer.py``. The day files are still written as before.
 
 **Reading a day.** Pages, runs, ``forget`` and clean-up ask ``Captured``. A day is
 everything the database holds for it, plus every line of its day file the database does
 not know, minus everything forgotten. So a day in only one of the two places, or partly in
-both, is complete and counted once. See ``Captured`` for how a line counts as known.
+both, is complete and counted once. See ``Captured`` for how a line counts as known, and for
+the one exception: a day that was imported is read from the database.
 
 **The day files.** A day file is appended to all day by a process that can be killed mid-write, on a disk
 that can lie about what it wrote. One cut-off line used to raise out of ``json.loads``
@@ -28,8 +29,8 @@ agree on what counts as a line, what counts as damaged, and what happens next:
 - **A file that cannot be opened is a different fact** and still raises ``OSError``;
   each caller already decides what an unreadable day means for it.
 
-It imports only other leaf modules (``generated``, ``ownerfile``, ``timeline``), so every
-layer may use it.
+It imports only other leaf modules (``generated``, ``ownerfile``, ``timeline``,
+``privacy/titles``), so every layer may use it.
 """
 
 from __future__ import annotations
@@ -48,8 +49,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, NamedTuple
 
-from throughlog import ownerfile
+from throughlog import ownerfile, safejson
 from throughlog.generated import is_noise_event
+from throughlog.oldtime import IMPORT_RECORD
+from throughlog.privacy import titles
 from throughlog.timeline import _prefer
 
 # NUL included: a power cut can leave a run of them where the last write should be.
@@ -289,6 +292,22 @@ def fingerprint(ev: dict[str, Any]) -> bytes:
     return hashlib.blake2b(what.encode("utf-8"), digest_size=8).digest()
 
 
+def line_id(day: str, ev: dict[str, Any], nth: int) -> str:
+    """The id an old event without one gets when it is imported: from its day, its content
+    and which of the equal lines it is, so a second import finds the first one's work.
+    Titles are left out, because the clean-up may take them out of the line in between."""
+    bare = titles.trim(str(ev.get("type") or ""), ev.get("payload") or {},
+                       titles.nothing_inside)
+    what = "\0".join((day, _dump({**ev, "payload": bare}), str(nth)))
+    return "line-" + hashlib.blake2b(what.encode("utf-8"), digest_size=16).hexdigest()
+
+
+def _imported_mark(day: str) -> bytes:
+    """Kept among the day's save marks, so that it is written with the day's events in one
+    transaction and goes when the day does."""
+    return hashlib.blake2b(f"\0imported\0{day}".encode("utf-8"), digest_size=8).digest()
+
+
 def is_countable_save(ev: dict[str, Any]) -> bool:
     """Whether a save can go into a summary. One without a usable time or path has no
     place in it, and a rejected one must not be mixed with the trusted ones: those are
@@ -383,6 +402,22 @@ class Known(NamedTuple):
     stored: dict[str, str]      # event id -> the day it is stored under
     counted: set[bytes]         # saves already in a summary
     forgotten: set[bytes]
+
+
+class OldEvent(NamedTuple):
+    """One line of an old day file, ready to be stored."""
+    mark: bytes                 # ``fingerprint`` of the line as it was
+    event: dict[str, Any]       # what is to be stored; only a countable save may lack an id
+    was: str = ""               # the line's content, when it had no id and got one
+
+
+class ImportedDay(NamedTuple):
+    """What ``import_day`` did. ``what`` says it for every line, in order: ``new``,
+    ``known`` (stored before), ``again`` (the same event earlier in the file),
+    ``forgotten`` or ``elsewhere`` (stored under another day, and left there)."""
+    what: list[str]
+    before: DayRows
+    after: DayRows
 
 
 @contextmanager
@@ -710,6 +745,64 @@ class Database:
             self._warning = _REPAIRED
             self._say(_REPAIRED)
 
+    def import_day(self, day: str, lines: list[OldEvent],
+                   check: Callable[[ImportedDay], None]) -> int:
+        """Store one old day file under its own day, for ``importer.py`` only. Returns the
+        day's new ``day_size``.
+
+        One transaction: ``check`` looks at the result before it becomes real, and when it
+        raises, nothing was changed. From here on readers use the database for this day."""
+        what: list[str] = []
+        seen: set[bytes] = set()
+        files: dict[str, list[dict[str, Any]]] = {}
+        folders: dict[str, list[str]] = {}
+        with self._writing() as conn:
+            before = self.day_rows(day)
+            loose: dict[str, list[int]] = {}
+            for row, eid, ev in before.events:
+                if not eid and ev is not None:
+                    loose.setdefault(_dump(ev), []).append(row)
+            for mark, ev, was in lines:
+                own = fingerprint(ev)
+                if conn.execute("SELECT 1 FROM forgotten WHERE id IN (?, ?)",
+                                (mark, own)).fetchone():
+                    what.append("forgotten")
+                    continue
+                again = (mark if is_countable_save(ev) else own) in seen
+                seen.add(mark if is_countable_save(ev) else own)
+                if is_countable_save(ev):
+                    new = conn.execute("INSERT OR IGNORE INTO save_ids VALUES (?, ?)",
+                                       (mark, day)).rowcount
+                    what.append("new" if new else "again" if again else "known")
+                    if new:
+                        folder = folder_of(ev)
+                        if folder is not None:
+                            folders.setdefault(folder, []).append(ev["ts_wall"])
+                        else:
+                            files.setdefault(_text(ev["payload"]["path"]), []).append(ev)
+                    continue
+                at = _instant(ev.get("ts_wall"))
+                found = conn.execute("SELECT day FROM events WHERE event_id = ?",
+                                     (_text(ev["event_id"]),)).fetchone()
+                if found is not None and found[0] != day:
+                    what.append("elsewhere")
+                elif found is None and loose.get(was):
+                    # Captured without an id into both places: the same event, now named.
+                    conn.execute("UPDATE events SET event_id = ?, body = ? WHERE id = ?",
+                                 (_text(ev["event_id"]), _dump(ev), loose[was].pop()))
+                    what.append("known")
+                else:
+                    self._put_event(conn, ev, day, at)
+                    what.append("new" if found is None else "again" if again else "known")
+            for path, saves in files.items():
+                self._put_file(conn, day, path, saves)
+            for folder, times in folders.items():
+                self._put_folder(conn, day, folder, times)
+            conn.execute("INSERT OR IGNORE INTO save_ids VALUES (?, ?)",
+                         (_imported_mark(day), day))
+            check(ImportedDay(what, before, self.day_rows(day)))
+            return self.day_size(day)
+
     @contextmanager
     def _writing(self) -> Iterator[sqlite3.Connection]:
         """One transaction on this connection, with SQLite's errors turned into ours."""
@@ -1029,6 +1122,17 @@ class Database:
                 if self._conn is not None and self._conn.in_transaction:
                     self._conn.execute("COMMIT")
 
+    def marks_in(self, table: str, marks: Iterable[bytes]) -> set[bytes]:
+        """Which of ``marks`` are in ``save_ids`` or ``forgotten``."""
+        if table not in ("save_ids", "forgotten"):
+            raise ValueError(table)
+        want = set(marks)
+        return want & {bytes(r[0]) for r in self._rows(f"SELECT id FROM {table}")}
+
+    def is_imported(self, day: str) -> bool:
+        """Whether the day's old file was imported here and checked."""
+        return bool(self._rows("SELECT 1 FROM save_ids WHERE id = ?", (_imported_mark(day),)))
+
     def diff_refs(self) -> set[str]:
         """Every hash in a record that names an old diff file."""
         return {m.decode("ascii") for (body,) in self._rows(
@@ -1131,6 +1235,7 @@ def _combine(day: str, lines: list[dict[str, Any]], rows: DayRows,
     seen: set[bytes] = set()
     files: dict[str, list[dict[str, Any]]] = {}
     folders: dict[str, list[str]] = {}
+    nth: Counter[str] = Counter()
     for ev in lines:
         mark = fingerprint(ev)
         if mark in known.forgotten:
@@ -1147,6 +1252,13 @@ def _combine(day: str, lines: list[dict[str, Any]], rows: DayRows,
                 files.setdefault(path, []).append(ev)
             continue
         if not ev.get("event_id"):
+            first = line_id(day, ev, 0)
+            eid = line_id(day, ev, nth[first]) if nth[first] else first
+            nth[first] += 1
+            if eid in stored:               # an import gave it one, and stopped after that
+                place[eid] = len(out)
+                out.append(stored[eid])
+                continue
             loose[_dump(ev)] -= 1           # the same one, not another
             out.append(ev)
             continue
@@ -1191,6 +1303,18 @@ def database_beside(events_dir: Path | str) -> Path | None:
     return folder.parent / DB_NAME if folder.name == "events" else None
 
 
+def _lines_after(path: Path | str, start: int) -> tuple[list[dict[str, Any]], int]:
+    """``read_day`` for what was added after the first ``start`` bytes. A file that is
+    smaller than that is not the file that was imported, so all of it is read."""
+    with open(path, "rb") as f:
+        if f.seek(0, os.SEEK_END) < start:
+            start = 0
+        f.seek(start)
+        found = [ev for _, ev in iter_lines(f.read())]
+    events = [ev for ev in found if ev is not None]
+    return events, len(found) - len(events)
+
+
 class Captured:
     """Everything captured, whichever of the two places holds it. For every reader.
 
@@ -1204,6 +1328,9 @@ class Captured:
       there is none it is counted as damaged, like a damaged line.
     - File saves always come back as spans and counts, wherever they were read from, so a
       day looks the same before and after it is imported.
+    - Of a day that was imported and checked, only what was added to its file since is
+      read. Its old lines may hold titles the import left out. This needs both the import
+      record and the database's own mark; without either, the whole file is read.
     - A database that cannot be used leaves the day files alone, and ``problem`` says so.
 
     A day is named by the path its day file has or would have, so callers that already
@@ -1215,6 +1342,7 @@ class Captured:
         self.problem = ""
         path = database_beside(self.events_dir)
         self._db = open_reader(path) if path is not None and path.exists() else None
+        self._record: dict[str, Any] | None = None
 
     def __enter__(self) -> "Captured":
         return self
@@ -1236,6 +1364,22 @@ class Captured:
             self.problem = f"the database could not be read: {exc}"
             return None
 
+    def imported(self, day: str) -> dict[str, Any] | None:
+        """The import record's entry for a day the database answers for, else None."""
+        if self._db is None:
+            return None
+        if self._record is None:
+            try:
+                self._record = safejson.read_object(self.events_dir.parent / IMPORT_RECORD) or {}
+            except (OSError, ValueError):
+                self._record = {}
+        days = self._record.get("days")
+        entry = days.get(day) if isinstance(days, dict) else None
+        if not isinstance(entry, dict) or not all(
+                isinstance(entry.get(k), int) for k in ("read", "size", "db_size")):
+            return None
+        return entry if self._ask(lambda db: db.is_imported(day)) else None
+
     def paths(self) -> list[Path]:
         """Every day there is, oldest first, as the path of its day file."""
         found = set(self.events_dir.glob("*.jsonl"))
@@ -1252,7 +1396,8 @@ class Captured:
         lines: list[dict[str, Any]] = []
         damaged, missing = 0, None
         try:
-            lines, damaged = read_day(path)
+            entry = self.imported(day)
+            lines, damaged = _lines_after(path, entry["read"]) if entry else read_day(path)
         except OSError as exc:
             missing = exc
         rows, known = self._ask(lambda db: db.snapshot(day, lines)) or (
@@ -1271,11 +1416,20 @@ class Captured:
 
     def size(self, path: Path | str) -> int | None:
         """How big a day is; a different number means the day changed. None when nothing
-        holds it."""
+        holds it.
+
+        An imported day whose old file was deleted keeps the size of that file, plus what
+        the database's copy grew since: otherwise every old day would look changed at once
+        and be written into the journal again."""
         try:
             return Path(path).stat().st_size
         except OSError:
-            return self._ask(lambda db: db.day_size(Path(path).stem)) or None
+            day = Path(path).stem
+            size = self._ask(lambda db: db.day_size(day))
+            entry = self.imported(day)
+            if size is not None and entry:
+                size += entry["size"] - entry["db_size"]
+            return size or None
 
 
 def captured_days(events_dir: Path | str) -> list[Path]:

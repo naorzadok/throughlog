@@ -322,6 +322,45 @@ def gate(event: NormalizedEvent, allowlist: Allowlist,
     return event
 
 
+def rescrub(ev: dict[str, Any], app_policy: AppPolicy = DEFAULT_APP_POLICY
+            ) -> dict[str, Any] | None:
+    """An old stored event under today's rules for secrets, private programs and the
+    clipboard, for ``importer.py``. The same object when nothing had to change, and None
+    for a clipboard event, which is no longer kept.
+
+    The folder allowlist is not asked: it says what may be captured now, and a folder taken
+    off it since is no reason to lose its past. Title age is the caller's."""
+    kind = ev.get("type")
+    if kind == CLIPBOARD:
+        return None
+    payload = ev.get("payload") or {}
+    privacy = ev.get("privacy") if isinstance(ev.get("privacy"), dict) else {}
+    before = {r for r in privacy.get("redactions") or [] if isinstance(r, str)}
+    found: set[str] = set()
+    new = dict(payload)
+    if app_policy.enabled and kind in _ANONYMIZABLE_TYPES:
+        if ap.is_denied(str(new.get("anchor") or new.get("cmdline", "")),
+                        str(new.get("process", "")), app_policy):
+            new = ap.anonymize_focus(new)
+            found.add(ap.APP_DENIED)
+        else:
+            kept, removed = ap.filter_satellites(new.get("satellites"), app_policy)
+            if removed:
+                new["satellites"] = kept
+                found.add(ap.SATELLITE_DENIED)
+    for k in _CONTENT_DROP_KEYS:
+        # A commit body is there because the user asked for it, and the gate noted that.
+        if k in new and not (k == "body" and dp.COMMIT_BODY_CAPTURED in before):
+            del new[k]
+            found.add("content_stripped")
+    new = _redact_walk(new, found)
+    if new == payload:
+        return ev
+    return {**ev, "payload": new,
+            "privacy": {**privacy, "gate_version": GATE_VERSION,
+                        "redactions": sorted(before | found), "passed_at": now_iso()}}
+
+
 def _audit_main(argv: list[str] | None = None) -> int:
     """Audit a persisted v2 events file: re-run the egress check over every event to
     prove nothing in the store would leak if sent to a model, and inventory what the

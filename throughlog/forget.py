@@ -59,7 +59,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
-from throughlog import store
+from throughlog import safejson, store
 from throughlog.store import Database, DayRows, FileRow, Known, StoreError, referenced_diffs
 from throughlog.timeline import effective_dt
 
@@ -607,6 +607,15 @@ def _referenced_diffs(events_dir: Path) -> set[str] | None:
     return referenced_diffs(events_dir)
 
 
+def _was_imported(path: Path) -> bool:
+    try:
+        record = safejson.read_object(path.parent.parent / store.IMPORT_RECORD) or {}
+    except (OSError, ValueError):
+        return True                     # keeping the blanks is always safe
+    days = record.get("days")
+    return isinstance(days, dict) and path.stem in days
+
+
 def _remove_lines(path: Path, lines: list[_Line], out: ForgetOutcome) -> None:
     """Overwrite ``lines`` with spaces where they stand, then close the gaps."""
     if not lines:
@@ -625,7 +634,11 @@ def _remove_lines(path: Path, lines: list[_Line], out: ForgetOutcome) -> None:
         return                      # capture may be adding to it: the blanks can stay
     keep = [raw for raw, _ in store.iter_lines(path.read_bytes())]
     try:
-        if keep:
+        if keep and _was_imported(path):
+            # The import record says how far this file was read, so its lines stay put.
+            with open(path, "ab") as f:
+                f.write(b"\n")
+        elif keep:
             tmp = path.with_suffix(path.suffix + ".tmp")
             tmp.write_bytes(b"\n".join(keep) + b"\n")
             tmp.replace(path)
