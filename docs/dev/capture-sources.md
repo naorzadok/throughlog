@@ -5,6 +5,10 @@ Read before changing `throughlog/capture.py`, `throughlog/sources/`, or `through
 
 Related: [privacy-and-deletion.md](privacy-and-deletion.md) (the gate every event passes, agent report trust), [derived-meaning.md](derived-meaning.md) (`sysproc.py` and `generated.py`, shared with capture), [commands.md](commands.md) (starting capture, `lock.py`).
 
+## Rules
+
+- Shared rules have one home (`gitlog.py`, `sysproc.py`, `generated.py`, `activity.py`). Never copy their lists, and keep the commit id `gitc-<sha>` deterministic.
+
 ## Adapter pattern: pure core, thin live driver
 
 Each adapter splits its deterministic *logic* (a clock-injected, dependency-free core: `os_focus.FocusSessionizer`, `proc_monitor.LongRunTracker`, `fs_git.FileChurnFilter`, `intent/ladder.py`) from a thin live *driver* (`*_live(emitter, stop)`) that reads real OS state and is the only part importing optional dependencies (`psutil`, `watchdog`, `keyboard`, `uiautomation`). The same core runs live and under `sim/simulator.py`. **Test the core directly; never require the live driver in a test.**

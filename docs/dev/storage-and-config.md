@@ -3,6 +3,10 @@
 Covers the day files, the database, safe file handling, where everything lives on disk, and every config block.
 Read before changing `throughlog/store.py`, `bus.py`, `safejson.py`, `ownerfile.py`, `config.py`, `appconfig.py`, `config.example.json` or `projects.example.json`, or before adding code that reads captured events.
 
+## Rules
+
+- Library defaults stay off so callers and tests are byte-identical; product defaults go in `config.example.json`. The app denylist is the exception: it is on by default.
+
 ## Reading and saving files safely
 
 - **Read captured events only through `store.py`**: `store.Captured` for a folder, `store.read_captured` for one day (rule below). `store.read_day` reads one plain file and returns `(events, damaged)`, so one bad line costs one line, never a day, a page or a run.
