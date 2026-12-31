@@ -342,10 +342,11 @@ def allowlist_delta(folder: str | Path,
         ap = p.resolve()
     except OSError:
         ap = p
+    from throughlog import onboard
     path = Path(projects_path) if projects_path else cfgmod.PROJECTS_PATH
     existing = safejson.read_projects(path)[1]
     known = _tracked_paths(existing)
-    if os.path.normcase(os.path.abspath(str(ap))) in known:
+    if onboard._norm_path(str(ap)) in known:
         return []
     return [str(ap)]
 

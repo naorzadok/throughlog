@@ -89,6 +89,7 @@ categorize/synthesize are `ask`, `summarize` and opt-in `init --llm` (see [synth
 - Finds git repos under a root and adds them to `projects.json` (paths, normalized git remotes, inferred keywords and window patterns). Merge-only; it never clobbers an existing project.
 - **A project does not require git.** A path-only entry works: path is the strongest categorization signal and drives the allowlist. The dashboard's "Add project" and `appconfig.add_project` accept any folder.
 - **`--llm` (default off)** makes one *metadata-only* call per discovered entry (`build_repo_digest`: README excerpt, names-only file tree, language markers, **never file contents**). It may propose `description`, `keywords`, `window_patterns`, `entry_extract`, `domains` and `jira_prefixes`. It **never** sets `signals.paths` or `git_remotes`, so the model cannot widen the privacy allowlist. No key, `LLMError` or bad JSON leaves the deterministic entry (`onboard.enrich_project`). The project is registered before the call (`enrich_registered`), so only tracked projects reach a cloud model; `--dry-run` asks only a local one.
+- "Already tracked" compares real folders (`onboard._norm_path` uses `realpath`, like the privacy allowlist), so a Windows short name, junction or link never registers one folder twice.
 
 ## `tl adopt` and `tl suggest` (`throughlog/adopt.py`)
 

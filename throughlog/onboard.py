@@ -255,8 +255,10 @@ def _unique_id(base: str, taken: set[str]) -> str:
 
 
 def _norm_path(p: str) -> str:
+    """One key per real folder, as in ``privacy.allowlist``: a short name, junction or
+    link must not make a tracked folder look new and get it registered twice."""
     import os
-    return os.path.normcase(os.path.abspath(str(p)))
+    return os.path.normcase(os.path.realpath(str(p)))
 
 
 def build_project(repo: Path, today: str, taken_ids: set[str]) -> dict[str, Any]:
