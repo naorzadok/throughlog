@@ -135,7 +135,7 @@ def is_data_file(path: str) -> bool:
 def make_excluder(dirs):
     """``excluded(path) -> bool`` for the subtrees in ``dirs``.
 
-    This is what stops the tool recording itself: `data/events/<day>.jsonl` is written
+    This is what stops the tool recording itself: the files in `data/` are written
     for every event, so if the watcher saw that write each event would create the next.
     Judged by location, never by file type, and each folder is matched both as written
     and with links resolved, because a watched root may reach it by either name."""

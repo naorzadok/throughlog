@@ -125,7 +125,7 @@ class NoStoredDiffText(unittest.TestCase):
             proj.mkdir()
             cfg = {"privacy": {"capture_diffs": True, "diff_digest": True}}
             policy = cfgmod.diff_policy_from(cfg, [])
-            with EventBus(root / "events", Allowlist([proj]),
+            with EventBus(Allowlist([proj]),
                           diff_policy=policy, store=Database(root / DB_NAME)) as bus:
                 self.assertTrue(bus.emit(make_event(
                     FILE_CHANGE, kind="os", adapter="fs_git",
@@ -178,7 +178,7 @@ class NoDiffOnSave(unittest.TestCase):
         (self.proj / ".git").mkdir(parents=True)
         (self.proj / "a.py").write_text("x = 1\n", encoding="utf-8")
         self.policy = DiffPolicy(diff_digest=True)
-        self.bus = EventBus(self.root / "events", Allowlist([str(self.proj)]),
+        self.bus = EventBus(Allowlist([str(self.proj)]),
                             diff_policy=self.policy,
                             store=Database(self.root / DB_NAME))
         self.addCleanup(self.bus.close)

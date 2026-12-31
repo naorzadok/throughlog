@@ -224,7 +224,7 @@ class Forgotten(Case):
 
     def test_the_bus_does_not_write_it_to_the_day_file_again(self) -> None:
         db = self.db()
-        bus = EventBus(self.dir / "events", Allowlist([REPO]), store=db)
+        bus = EventBus(Allowlist([REPO]), store=db)
         self.addCleanup(bus.close)
         with db.editing():
             db.remember_forgotten([store.fingerprint(focus(1))])
@@ -234,7 +234,7 @@ class Forgotten(Case):
 
     def test_a_check_that_fails_records_the_event(self) -> None:
         db = self.db()
-        bus = EventBus(self.dir / "events", Allowlist([REPO]), store=db)
+        bus = EventBus(Allowlist([REPO]), store=db)
         self.addCleanup(bus.close)
         self.path.write_bytes(b"garbage " * 100)
         self.assertTrue(bus.emit(NormalizedEvent.from_dict(focus(1))))

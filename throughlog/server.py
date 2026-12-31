@@ -928,8 +928,7 @@ def backfill_project(entry: dict[str, Any], cfg: dict[str, Any],
         if not repos:
             return 0
         ddir = Path(data_dir_path)
-        bus = EventBus(ddir / "events",
-                       Allowlist([str(r) for r in allowlist_roots(cfg, projects)]),
+        bus = EventBus(Allowlist([str(r) for r in allowlist_roots(cfg, projects)]),
                        diff_policy=diff_policy_from(cfg, projects),
                        store=store.Database(ddir / store.DB_NAME))
         try:

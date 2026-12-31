@@ -261,7 +261,7 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
             procs, titles = resolve_denylist(ap_spec.get("denylist", []))
             app_policy = AppPolicy(enabled=bool(ap_spec.get("enabled", True)),
                                    processes=procs, titles=titles)
-        bus = EventBus(out / "events", allow, diff_policy=diff_policy,
+        bus = EventBus(allow, diff_policy=diff_policy,
                        app_policy=app_policy, store=Database(out / DB_NAME))
         if scn.get("privacy_mode"):
             inside = title_rule(scn.get("projects", []))
@@ -304,8 +304,6 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
                 text += "".join(record + "\n" for record, _ in captured.texts(day))
             if captured.problem:
                 return False, [captured.problem]
-        for f in sorted((out / "events").glob("*.jsonl")):
-            text += f.read_text(encoding="utf-8")
         text += "".join(json.dumps(ev, ensure_ascii=False) + "\n"
                         for ev in persisted)
 

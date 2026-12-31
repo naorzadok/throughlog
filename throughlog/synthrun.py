@@ -100,9 +100,9 @@ def select_window(paths: Sequence[Path], days: int) -> list[Path]:
     """The most recent ``days`` captured days out of ``paths`` (all of them when ``days``
     is 0 or larger than the corpus).
 
-    Windowing is by the ``YYYYMMDD`` *filename*, not by mtime: a day file is
-    appended to whenever an event lands, so mtime says when the process last wrote,
-    while the name says which day the events belong to — and that is the thing a
+    Windowing is by the ``YYYYMMDD`` *filename*, not by mtime: an old
+    day file's mtime says when something last wrote to it, and a day in the database
+    has none, while the name says which day the events belong to — and that is the thing a
     "last 3 days" window means. A file not named for a day is never windowed out,
     since we cannot place it in time and dropping it would silently lose a corpus
     someone pointed us at.

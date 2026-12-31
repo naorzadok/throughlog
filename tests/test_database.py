@@ -527,14 +527,15 @@ with store.Database(sys.argv[2], busy_sec=60) as db:
 
 class Bus(Case):
     def bus(self, db: store.Database) -> EventBus:
-        bus = EventBus(self.dir / "events", Allowlist([REPO]), store=db)
+        bus = EventBus(Allowlist([REPO]), store=db)
         self.addCleanup(bus.close)
         return bus
 
-    def lines(self) -> list[dict]:
-        return store.read_day(self.dir / "events" / f"{DAY}.jsonl")[0]
+    def aside(self) -> list[dict]:
+        """What waits in the overflow file."""
+        return [json.loads(line) for line in store.waiting_beside(self.path).lines()]
 
-    def test_an_event_goes_through_the_gate_to_both_places(self) -> None:
+    def test_an_event_goes_through_the_gate_to_the_database_only(self) -> None:
         bus = self.bus(self.db())
         key = "sk-or-v1-" + "abcdefgh1234567890" * 3
         self.assertTrue(bus.emit(make_event(
@@ -545,8 +546,8 @@ class Bus(Case):
                                       "action": "modified"}, ts_wall=at(0))
         self.assertFalse(bus.emit(outside))
         got = list(self.reader().events())
-        self.assertEqual(got, self.lines())
         self.assertEqual(len(got), 1)
+        self.assertEqual({p.name.split("-")[0] for p in self.dir.iterdir()}, {store.DB_NAME})
         self.assertNotIn(key, json.dumps(got))
         self.assertEqual(self.reader().file_days(DAY), [])
 
@@ -555,7 +556,7 @@ class Bus(Case):
         bus = self.bus(self.db())
         for n in range(5):
             self.assertTrue(bus.emit(store_event(n)))
-        self.assertEqual(len(self.lines()), 5)
+        self.assertEqual(len(self.aside()), 5)
         self.assertEqual(len(self.log), 1)
         sup = Supervisor(bus, [], status_path=self.dir / "daemon_status.json")
         sup.write_status()
@@ -580,14 +581,37 @@ class Bus(Case):
         bus = self.bus(db)
         with mock.patch.object(db, "add_event", side_effect=RuntimeError("boom")):
             self.assertTrue(bus.emit(store_event(1)))
-        self.assertEqual(len(self.lines()), 1)
+        self.assertEqual(len(self.aside()), 1)
         self.assertIn("RuntimeError", Supervisor(bus, []).status()["errors"]["database"])
+        self.assertEqual(db.health()["lost"], 0)
+        bus.emit(store_event(2))
+        self.assertEqual((len(list(self.reader().events())), self.aside()), (2, []))
 
-    def test_without_a_database_nothing_changes(self) -> None:
-        with EventBus(self.dir / "events", Allowlist([REPO])) as bus:
-            bus.emit(store_event(1))
-            self.assertNotIn("database", bus.stats())
-        self.assertFalse(self.path.exists())
+    def test_a_failure_after_the_event_was_queued_does_not_double_it(self) -> None:
+        db = self.db()
+        bus = self.bus(db)
+        saved = make_event(FILE_CHANGE, kind="fs", adapter="fs_git", ts_wall=at(0),
+                           payload={"path": f"{REPO}/app.py", "action": "modified"})
+        with mock.patch.object(db, "_start_timer", side_effect=RuntimeError("no thread")):
+            self.assertTrue(bus.emit(store_event(1)))
+            self.assertTrue(bus.emit(saved))
+        self.assertTrue(db.flush())
+        self.assertEqual(db.day_counts(), {DAY: {FOCUS_SESSION: 1, FILE_CHANGE: 1}})
+
+    def test_an_event_that_can_be_kept_nowhere_is_counted_and_stops_nothing(self) -> None:
+        db = self.db()
+        bus = self.bus(db)
+        odd = store_event(1)
+        odd.payload["odd"] = object()
+        self.assertTrue(bus.emit(odd))
+        self.assertEqual(db.health()["lost"], 1)
+        self.assertIn("database", Supervisor(bus, []).status()["errors"])
+        self.assertTrue(bus.emit(store_event(2)))
+        self.assertEqual(len(list(self.reader().events())), 1)
+
+    def test_a_bus_needs_a_database(self) -> None:
+        with self.assertRaises(TypeError):
+            EventBus(Allowlist([REPO]))
 
     def test_the_supervisor_records_source_health(self) -> None:
         db = self.db()
@@ -604,7 +628,9 @@ class Bus(Case):
         rt = capture.build_runtime(cfg={"paths": {"data_dir": str(self.dir)}}, projects=[])
         self.addCleanup(rt.bus.close)
         rt.bus.emit(store_event(1))
+        rt.sup.beat()
         self.assertEqual(len(list(self.reader().events())), 1)
+        self.assertFalse((self.dir / "events").exists())
 
 
 def store_event(n: int):

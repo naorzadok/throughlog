@@ -85,7 +85,7 @@ class RegressionGuards(unittest.TestCase):
         self.assertEqual(ev.trust, "validated")  # documents the validation gap
 
         d = tempfile.mkdtemp()
-        bus = EventBus(os.path.join(d, "events"), Allowlist([os.path.join(os.sep, "repo")]),
+        bus = EventBus(Allowlist([os.path.join(os.sep, "repo")]),
                        store=Database(os.path.join(d, DB_NAME)))
         self.assertTrue(bus.emit(ev))            # persists through gate+bus
         bus.close()

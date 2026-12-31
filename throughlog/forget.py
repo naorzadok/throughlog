@@ -21,7 +21,7 @@ Three properties this module is built around:
   is *not* matched by a time window: the tool refuses to guess when something
   happened before deleting it.
 
-**Two places, one answer.** Everything captured is in a day file, in the database, or in
+**Two places, one answer.** Everything captured is in the database, in an old day file, or in
 both, so both are searched and a match in either copy removes both. The database keeps
 file saves as stretches of work ("saved 12 times, 10:02 to 10:40"), so a stretch goes as a
 whole when any part of it is matched, and the day file loses the same saves. Build output
@@ -32,10 +32,10 @@ when that takes more than what was asked for.
 never its text, so a second delivery or an import of old files cannot bring it back.
 
 **It works while capture runs.** The database change is one transaction. In the day file
-the lines are overwritten with spaces where they stand, which cannot disturb a program
-that is adding to the end; past days are then rewritten without the gaps. Each day is then
-read again, and again until nothing matches, because an event captured in between is in
-the database and in the day file at different moments.
+the lines are overwritten with spaces where they stand, which cannot disturb an older
+version that is adding to the end; past days are then rewritten without the gaps. Each day
+is then read again, and again until nothing matches, because an event can be captured in
+between.
 
 **It can always be finished.** Stopped half way, the same command finds what is left: lines
 and agent reports whose events are already marked forgotten count as matches, and the

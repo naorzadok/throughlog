@@ -20,8 +20,10 @@ the database that replaced them. What it promises:
 ``import_record.json``, in ``data/`` and copied to ``journal/``, says which days are in the
 database, how far each file was read, and since when the hours can be trusted.
 
-It may run while the app records: capture keeps its events in memory for the moment a day
-takes, and what it adds to today's file is read from the file after the imported part.
+It may run while the app records: capture writes to the database only, and what it
+cannot store for the moment a day takes waits and is stored right after. If an older
+version ran again and added to a file, that part is read from the file after the imported
+part.
 
 This module has its own reader of day files, because it outlives the others.
 """

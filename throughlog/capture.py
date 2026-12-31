@@ -349,7 +349,6 @@ class Supervisor:
         """One heartbeat. Every way of running capture calls it, so none of them misses a
         changed setting."""
         self.write_status()
-        self._sync_bus()
         if self.on_tick is not None:
             try:
                 self.on_tick()
@@ -371,16 +370,6 @@ class Supervisor:
             self.stop()
             self.join()
             self.write_status(alive=False)
-
-    def _sync_bus(self) -> None:
-        """Force recent events to disk even if nothing new arrives to trigger it."""
-        sync = getattr(self.bus, "sync", None)
-        if sync is None:
-            return
-        try:
-            sync()
-        except Exception as exc:       # a sync failure must never stop capture
-            self.errors["sync"] = f"{type(exc).__name__}: {exc}"
 
     def _install_signal_handlers(self) -> None:
         def _handler(signum: int, frame: Any) -> None:
@@ -536,7 +525,7 @@ def build_runtime(*, enable_agents: bool = True,
     ddir = cfgmod.data_dir(cfg)
     journal_dir = cfgmod.BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
     diff_policy = cfgmod.diff_policy_from(cfg, projects)
-    bus = EventBus(ddir / "events", allow, diff_policy=diff_policy,
+    bus = EventBus(allow, diff_policy=diff_policy,
                    app_policy=cfgmod.app_policy_from(cfg),
                    store=Database(ddir / DB_NAME))
 

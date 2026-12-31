@@ -765,7 +765,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     # scrubbed and stamped exactly like a live one.
     if repos:
         roots = cfgmod.allowlist_roots(cfg, projects)
-        bus = EventBus(events_dir, Allowlist([str(r) for r in roots]),
+        bus = EventBus(Allowlist([str(r) for r in roots]),
                        diff_policy=cfgmod.diff_policy_from(cfg, projects),
                        store=store.Database(ddir / store.DB_NAME))
         try:

@@ -137,7 +137,7 @@ class SendersCannotPromoteThemselves(unittest.TestCase):
 
     def test_an_injected_transient_never_reaches_disk(self):
         d = tempfile.mkdtemp()
-        bus = EventBus(os.path.join(d, "events"), Allowlist([REPO]),
+        bus = EventBus(Allowlist([REPO]),
                        store=Database(os.path.join(d, DB_NAME)))
         bus.emit(ingest_report(_report(_diff_clean="AKIA1234567890ABCDEF"), now=NOW))
         bus.close()

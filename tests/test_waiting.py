@@ -447,7 +447,7 @@ class Titles(Waits):
 class Seen(Waits):
     def test_only_gated_text_is_set_aside_and_the_failure_is_shown(self) -> None:
         self.path.write_bytes(BAD)
-        with EventBus(self.events, Allowlist([REPO]), store=self.db(**self.opts)) as bus:
+        with EventBus(Allowlist([REPO]), store=self.db(**self.opts)) as bus:
             key = "sk-or-v1-" + "abcdefgh1234567890" * 3
             self.assertTrue(bus.emit(make_event(
                 FOCUS_SESSION, kind="os", adapter="os_focus",
@@ -468,7 +468,7 @@ class Seen(Waits):
 
     def test_a_database_that_works_again_is_no_problem(self) -> None:
         self.path.write_bytes(BAD)
-        with EventBus(self.events, Allowlist([REPO]), store=self.db(**self.opts)) as bus:
+        with EventBus(Allowlist([REPO]), store=self.db(**self.opts)) as bus:
             bus.emit(store_event(1))
             self.path.unlink()
             bus.emit(store_event(2))

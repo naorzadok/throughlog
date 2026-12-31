@@ -72,7 +72,7 @@ class OwnFolder(unittest.TestCase):
             root = Path(tmp).resolve()
             own = root / "tl_data"
             (own / "events").mkdir(parents=True)
-            bus = EventBus(own / "events", Allowlist([str(root)]),
+            bus = EventBus(Allowlist([str(root)]),
                            store=Database(own / DB_NAME))
             stop = threading.Event()
             t = threading.Thread(target=watch_live, args=(bus, [str(root)]),

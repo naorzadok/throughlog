@@ -366,12 +366,15 @@ class Interrupted(Importing):
 
     def test_the_recorder_may_run_during_the_import(self) -> None:
         self.day_file([focus(1)])
-        bus = EventBus(self.events_dir, Allowlist([REPO]), store=self.db())
+        bus = EventBus(Allowlist([REPO]), store=self.db())
         self.addCleanup(bus.close)
 
         def emit(n: int) -> None:
             bus.emit(NormalizedEvent.from_dict(captured([focus(n, n)])[0]))
+        before = self.file.read_bytes()
         emit(2)
+        self.assertEqual(self.file.read_bytes(), before)        # nothing is added to it
+        self.assertEqual(sorted(e["event_id"] for e in self.read()[0]), ["focus-1", "focus-2"])
         real = importer._prepare
 
         def meanwhile(*a):

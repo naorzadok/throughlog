@@ -1,6 +1,6 @@
 # Storage, files on disk and configuration
 
-Covers the day files, the database and its overflow file, safe file handling, where everything lives on disk, and every config block.
+Covers the database and its overflow file, the old day files, safe file handling, where everything lives on disk, and every config block.
 Read before changing `throughlog/store.py`, `waiting.py`, `bus.py`, `safejson.py`, `ownerfile.py`, `config.py`, `appconfig.py`, `config.example.json` or `projects.example.json`, or before adding code that reads captured events.
 
 ## Rules
@@ -10,19 +10,19 @@ Read before changing `throughlog/store.py`, `waiting.py`, `bus.py`, `safejson.py
 ## Reading and saving files safely
 
 - **Read captured events only through `store.py`**: `store.Captured` for a folder, `store.read_captured` for one day (rule below). `store.read_day` reads one plain file and returns `(events, damaged)`, so one bad line costs one line, never a day, a page or a run.
-- **`bus.py` flushes per event** and fsyncs every few seconds. A reopened file with an incomplete last line starts a new line first.
+- **An event is on disk when `EventBus.emit` returns** (`synchronous = FULL`). File saves are the exception: they are written in groups, so a hard stop without `close()` can lose up to 2 seconds of them (`GROUP_SEC`).
 - **`safejson` refuses to save over a file it could not read** (`config.json`, `projects.json`, and the host tool's settings in `hooks.py`). Missing is not the same as unreadable: never treat a parse failure as `{}` before a write. A `projects.json` without a `projects` list is unreadable too. Capture still starts then, with no project folders, and the dashboard and tray show why.
 - **`.jsonl` files are recorded as file changes, `.log` files are not.** ThroughLog's own data folder is excluded, or it would record itself recording.
 
 ## The database (`throughlog/store.py`, `data/throughlog.db`)
 
-Written beside the day files, which are still written too. Only `store.py` opens it, and only `bus.py` hands it captured events (`importer.py` hands it old day files); `tests/test_database.py::OneWayIn` fails otherwise.
+The only place captured events are saved. Older versions wrote one day file a day (`data/events/YYYYMMDD.jsonl`); nothing writes those any more, and they are read until the owner has imported and deleted them. A day is still named by that path, whether or not there is a file or even a folder. Only `store.py` opens it, and only `bus.py` hands it captured events (`importer.py` hands it old day files); `tests/test_database.py::OneWayIn` fails otherwise.
 
 - **One reader rule** (`store.Captured`, used by synthesis, the pages, `adopt`, `forget`, retention and the audit): a day is what the database holds for it, plus every line of its day file the database does not know, minus everything forgotten. A day in only one place, or half in the database, is read whole and never counted twice. If the database is there but gives no answer, the day files are still read, `Captured.problem` says so, and every day is in `Captured.incomplete`: what is recorded now is in the database only, so a whole file proves nothing. The same goes for the days since the first import when the database was lost.
 - **Readers get spans and counts, not one event per save.** A `FILE_CHANGE` they receive stands for one file on one day (`saves`, spans, actions). Count with `timeline.save_count`, never with `len(events)`.
 - **`forgotten` holds fingerprints of what was forgotten**, never its text. The database, the bus and the reader all check it, so a repeated delivery or a later import cannot bring it back.
 - **Deleting really deletes**: `secure_delete` is on, and `Database.clean_up` empties the `-wal` file afterwards or says what is in the way.
-- **A database problem never stops capture and never costs an event.** A locked, full or damaged database does not make `Database.add_event` raise, and the bus catches anything else. What could not be written goes to the overflow file (below); only when that fails too does it wait in memory, bounded by `MAX_PENDING`, and what falls out is counted as lost. The problem shows in `daemon_status.json` under `errors.database`, on the dashboard and in the tray.
+- **A database problem never stops capture and never costs an event.** A locked, full or damaged database does not make `Database.add_event` raise, and the bus hands an event over (`Database.set_aside`) when anything else goes wrong. What could not be written goes to the overflow file (below); only when that fails too does it wait in memory, bounded by `MAX_PENDING`, and what falls out is counted as lost. The problem shows in `daemon_status.json` under `errors.database`, on the dashboard and in the tray.
 - **File saves are not events here.** Each file has one row per day with a count and the spans it was being changed; a span ends after 15 quiet minutes (`SPAN_GAP_SEC`, the same number as `blocks.GAP_SEC`). Build output is a count per folder. Saves are written in groups at most 2 seconds apart; everything else at once.
 - **The same event twice is one event** (`timeline._prefer` picks the copy). A repeated save is counted once, because its id is remembered in `save_ids`.
 - **A file it cannot understand is refused, never replaced**: damaged (`DamagedStore`), a newer format (`NewerFormat`), or another program's database.
@@ -44,7 +44,7 @@ Events the database could not take, one per line, exactly as they came out of th
 Copies `data/events/*.jsonl` into the database. It never deletes a day file, never changes a journal page and never uses a model.
 
 - **One transaction per day.** The day is stored, read back and compared (`verify`) before it becomes real. A failed check undoes the day, names it, and leaves its day file in use. Stop it at any point and run it again: finished days are skipped and nothing is doubled.
-- **It may run while the app records.** Capture waits in memory for the moment a day takes. A second import is refused (`import.lock`), and so is an import during a synthesis run.
+- **It may run while the app records.** What capture cannot store for the moment a day takes waits in the overflow file. A second import is refused (`import.lock`), and so is an import during a synthesis run.
 - **An imported day is read from the database.** `Captured` reads only what was added to its file after the import (`read` in the record). That needs both the import record and the database's own mark for the day; without either, the whole file is read again.
 - **A damaged import record only touches days it could be about.** The copy in the other folder stands in (`oldtime.read_record`; found when `journal/` lies beside or inside `data/`). With both damaged, a day with a whole file works as if never imported, unless the database holds its mark or does not answer. Importing itself refuses, because it would write the record again. If both copies and the database are gone, nothing can tell that an old file was deleted.
 - **A database that cannot be read is said, never hidden.** `Captured` then reads the whole old file, makes up for single damaged records from it, and reports the problem. A day that neither can give in full is in `Captured.incomplete`: nothing already written about it is replaced (see [synthesis.md](synthesis.md)) and clean-up keeps it.
@@ -66,8 +66,8 @@ Copies `data/events/*.jsonl` into the database. It never deletes a day file, nev
 
 | Path | What it is |
 |---|---|
-| `data/events/YYYYMMDD.jsonl` | the live day file |
-| `data/throughlog.db` | the database above |
+| `data/throughlog.db` | the database above: everything captured |
+| `data/events/YYYYMMDD.jsonl` | day files older versions wrote; a new install has none |
 | `data/throughlog.db.waiting` | events the database could not take yet |
 | `data/import_record.json`, `journal/import_record.json` | when old day files were first imported and what became of each day, no captured text |
 | `data/diffs/<sha256>.patch` | exists only in stores written by older versions; still purgeable |
@@ -81,7 +81,7 @@ Copies `data/events/*.jsonl` into the database. It never deletes a day file, nev
 | `journal/project_<id>/overview.md` | tier 3: model-written living document, rewritten each run |
 | `journal/daily.md`, `journal/executive_summary.md` | cross-project |
 | `journal/summaries/<period>.md` | cross-project weekly/monthly summary (`2026-W26.md`, `2026-06.md`), overwritten idempotently |
-| `journal/shapes/<YYYY-MM-DD>.json` | one `blocks.DayShape` per day: numbers and enums only, no title, path or anchor (a 2,686-event day is about 5KB). Written on every synthesis, so the timeline and board still draw a day after `data/events/` has aged out |
+| `journal/shapes/<YYYY-MM-DD>.json` | one `blocks.DayShape` per day: numbers and enums only, no title, path or anchor (a 2,686-event day is about 5KB). Written on every synthesis, so the timeline and board still draw a day after its events have aged out |
 | `journal/unassigned.md` | counts of work in no project, written before a day is purged |
 | `journal/purged_days.json`, `journal/purged_days.copy.json` | the days clean-up has deleted, in two copies, no captured text; read only through `purged.days()`, see [privacy-and-deletion.md](privacy-and-deletion.md) |
 | `journal/day_status.json`, `journal/.synth_state.json`, `journal/.catch_up.json` | run state, see [synthesis.md](synthesis.md) |
@@ -127,5 +127,5 @@ A default added to `config.example.json` never reaches an existing `config.json`
 - **`init`**: `llm_enrich` (default **off**), the opt-in metadata-only enrichment for newly added projects. Editable in Settings (`appconfig.update_init`). The server builds a client only when this is on **and** a key resolves.
 - **`privacy`** (editable in Settings, `appconfig.update_privacy`): `diff_max_lines` (400), `diff_max_bytes` (65536), `ignore_globs`, `allowlist_extra`, `deny_sensitive_apps` (**on**), `app_denylist` (additive; `-term` removes a shipped default), `privacy_mode` (**off**; only a real `true` counts; switched in the tray or on the Overview, not in the Settings form, and never offered after an upgrade because it deletes), and `diff_digest`/`commit_body`/`diffstat` (**on in `config.example.json`, `False` in the dataclass**).
 - **`capture`**: `enable_git` (**true**) / `git_poll_sec` (30); `enable_shell` (**true**) / `shell_poll_sec` (2) / `shell_coalesce_sec` (120); sessionizer knobs `idle_threshold_sec` / `heartbeat_sec`. Each CLI `--no-*` flag ANDs with its config key, so either can turn a source off. This block is *not* in Settings: it switches the capture surface, so it stays a deliberate file edit.
-- **`retention`**: `enabled` (true), `raw_days` (90), `sidecar_days` (90), `auto_delete_agreed` (empty; the time consent was given). Governs `data/events/` and `data/diffs/`; `journal/` is never covered. Editable in Settings (`appconfig.update_retention`, which *rejects* a junk or negative window, unlike `retention.policy_from`).
+- **`retention`**: `enabled` (true), `raw_days` (90), `sidecar_days` (90), `auto_delete_agreed` (empty; the time consent was given). Governs the captured events (database, overflow file, old day files) and `data/diffs/`; `journal/` is never covered. Editable in Settings (`appconfig.update_retention`, which *rejects* a junk or negative window, unlike `retention.policy_from`).
 - **`schedule`**: `synthesize_at`, the in-process nightly time.

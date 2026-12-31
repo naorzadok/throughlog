@@ -1,4 +1,4 @@
-"""Where captured data lives: the day files, and the database written beside them.
+"""Where captured data lives: the database, and the day files older versions wrote.
 
 The two halves share this module so that there is one place that opens either, and one
 rule for reading them together (``Captured``, at the end).
@@ -6,7 +6,7 @@ rule for reading them together (``Captured``, at the end).
 **The database** (``Database``, below) is one SQLite file, ``data/throughlog.db``. This is
 the only module that opens it, and only ``bus.py`` hands it captured events, after the
 privacy gate; ``tests/test_database.py`` fails if either stops being true. The one other
-way in is ``import_day``, for ``importer.py``. The day files are still written as before.
+way in is ``import_day``, for ``importer.py``.
 
 **Reading a day.** Pages, runs, ``forget`` and clean-up ask ``Captured``. A day is
 everything the database holds for it, plus every line of its day file the database does
@@ -14,7 +14,8 @@ not know, minus everything forgotten. So a day in only one of the two places, or
 both, is complete and counted once. See ``Captured`` for how a line counts as known, and for
 the one exception: a day that was imported is read from the database.
 
-**The day files.** A day file is appended to all day by a process that can be killed mid-write, on a disk
+**The day files.** Nothing writes them any more; they stay until the owner has imported
+them. They were appended to all day by a process that can be killed mid-write, on a disk
 that can lie about what it wrote. One cut-off line used to raise out of ``json.loads``
 and take the whole run, or the whole dashboard page, down with it — thousands of good
 events made unreadable by one bad one. Every reader now shares this module, so they
@@ -188,7 +189,7 @@ _FOREIGN = "the database file belongs to another program"
 _NEWER = ("the database was written by a newer version of ThroughLog. "
           "Update ThroughLog to use it.")
 _REPAIRED = ("a damaged record in the database was replaced by new data. "
-             "The day file still has what was in it.")
+             "If its day has an old day file, that still has what was in it.")
 
 _SCHEMA = (
     # One row per event that is not a file save. `body` is the whole gated event.
@@ -804,6 +805,16 @@ class Database:
         self._start_timer()
         if ev.get("type") != "FILE_CHANGE" or waiting >= GROUP_MAX:
             self._flush_unless_resting()
+
+    def set_aside(self, ev: dict[str, Any], problem: str) -> None:
+        """For the bus, when ``add_event`` failed in a way nobody foresaw: the event waits
+        in the file. If it got as far as the queue too, its id makes the two one."""
+        try:
+            with self._lock:
+                kept = self._keep([ev])
+        except Exception:               # an event that cannot be written down at all
+            kept = False
+        self.report(problem, lost=0 if kept else 1)
 
     def write_events(self, events: Iterable[dict[str, Any]]) -> None:
         """Store many gated events in one transaction, or raise ``StoreError``."""
@@ -1433,7 +1444,7 @@ class Database:
             {"d": day})[0][0])
 
     def is_forgotten(self, ev: dict[str, Any]) -> bool:
-        """For the bus, before it writes the day file. Any doubt means no: recording
+        """For the bus, before it stores an event. Any doubt means no: recording
         something twice is a smaller fault than not recording it."""
         if time.monotonic() < self._next_try or not self._lock.acquire(timeout=0.25):
             return False

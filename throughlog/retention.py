@@ -1,6 +1,6 @@
 """Retention — let the raw capture store age out while the journal stays forever.
 
-The captured events (the day files and the database beside them) and the diff sidecars
+The captured events (the database, and the day files older versions wrote) and the diff sidecars
 older versions stored (``data/diffs/*.patch``) are the most sensitive things the product
 holds and the least valuable to keep, because everything durable has already been
 distilled into ``journal/``.

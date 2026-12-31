@@ -128,7 +128,7 @@ class Folder(unittest.TestCase):
         self.config.write_text(json.dumps({"privacy": {"privacy_mode": on}}), encoding="utf-8")
 
     def bus(self, rule=None):
-        bus = EventBus(self.events, Allowlist(["C:/work/bracket"]),
+        bus = EventBus(Allowlist(["C:/work/bracket"]),
                        store=Database(self.data / DB_NAME))
         self.addCleanup(bus.close)
         if rule is not None:
@@ -140,6 +140,9 @@ class Folder(unittest.TestCase):
         bus = self.bus()
         bus.emit(window(SECRET, at=at, satellites=[{"title": SECRET, "process": "chat.exe"}]))
         bus.emit(window(f"{OURS} \u05e9\u05dc\u05d5\u05dd", at=at))
+        with open(self.events / "20260624.jsonl", "ab") as f:    # as the older version wrote it
+            for ev in bus.store.events():
+                f.write(json.dumps(ev, ensure_ascii=False).encode() + b"\n")
         kept = self.data / "agent_drop" / "_processed"
         kept.mkdir(parents=True, exist_ok=True)
         (kept / "r.json").write_text(json.dumps([
@@ -183,7 +186,7 @@ class SevenDays(Folder):
         self.assertEqual([e["payload"].get("process") for e in events],
                          ["browser.exe", "C:/Apps/browser.exe"])
 
-    def test_capture_can_go_on_writing_the_same_file(self):
+    def test_capture_goes_on_beside_a_clean_up(self):
         bus = self.plant()
         self.clean(everything=True)
         self.assertTrue(bus.emit(window(OURS)))

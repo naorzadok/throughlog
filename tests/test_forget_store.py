@@ -95,7 +95,7 @@ class TwoPlaces(Forgetting):
         self.both(events)
         self.forget(between(0, 3000))
         after = plain(self.read()[0])
-        with self.db() as db, EventBus(self.events_dir, Allowlist([REPO]), store=db) as bus:
+        with self.db() as db, EventBus(Allowlist([REPO]), store=db) as bus:
             for ev in events:
                 bus.emit(NormalizedEvent.from_dict(ev))
         self.assertEqual(plain(self.read()[0]), after)
@@ -183,7 +183,7 @@ class NothingLeftBehind(Forgetting):
 
     def test_nor_while_capture_has_both_open(self) -> None:
         db = self.db()
-        bus = EventBus(self.events_dir, Allowlist([REPO]), store=db)
+        bus = EventBus(Allowlist([REPO]), store=db)
         self.addCleanup(bus.close)
         for ev in self.planted():
             bus.emit(NormalizedEvent.from_dict(ev))
@@ -316,7 +316,7 @@ class WhileCapturing(Forgetting):
     def capture_during(self, times: int) -> forget.ForgetOutcome:
         """Capture files one more matching event each time a day has just been cleaned."""
         db = self.db()
-        bus = EventBus(self.events_dir, Allowlist([REPO]), store=db)
+        bus = EventBus(Allowlist([REPO]), store=db)
         self.addCleanup(bus.close)
         bus.emit(NormalizedEvent.from_dict(titled(1, PHRASE)))
         bus.emit(NormalizedEvent.from_dict(focus(2)))

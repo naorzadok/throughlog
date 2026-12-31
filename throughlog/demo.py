@@ -40,7 +40,7 @@ from throughlog.schema import (
 )
 
 # The demo "day". Fixed so the output is byte-stable across runs and machines.
-DEMO_DAY = "20260624"            # named data/demo/events/<DEMO_DAY>.jsonl
+DEMO_DAY = "20260624"            # addressed as data/demo/events/<DEMO_DAY>.jsonl
 DEMO_TODAY = "2026-06-24"        # journal date label
 
 GATE_VERSION = "2"
@@ -359,7 +359,7 @@ def write_demo_day(out: str | Path) -> Path:
     out = Path(out)
     # The events carry the gate's stamp already, with fixed times. The real gate would
     # put today's time on them, and two demo days would no longer be the same.
-    with EventBus(out / "events", Allowlist([]), lambda event, *_: event,
+    with EventBus(Allowlist([]), lambda event, *_: event,
                   store=Database(out / DB_NAME)) as bus:
         for ev in build_demo_events():
             bus.emit(ev)
