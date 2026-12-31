@@ -12,7 +12,7 @@ record, and what a run says about itself is worked out from the days it touched.
 * ``failed``     — an entry was attempted and the model did not deliver, or only a part
                    of the day could be read
 * ``outdated``   — more was captured after the record was made. Never stored: it is a
-                   comparison with the day file, so it is worked out on reading
+                   comparison with the size the day has, so it is worked out on reading
 
 A leaf module: `synthesize` records, the command line and the dashboard read. Reasons
 are error text and fixed phrases, never captured content.
@@ -82,7 +82,7 @@ def save(journal_dir: str | Path, records: dict[str, dict[str, Any]]) -> None:
 
 def mark_uncovered(journal_dir: str | Path, day: str) -> None:
     """The day's captured events were deleted, so whatever is captured for it next is new
-    to the journal, even if the file grows back to exactly the size it had."""
+    to the journal, even if the day grows back to exactly the size it had."""
     records = load(journal_dir)
     if day in records:
         records[day] = {**records[day], "size": 0}
@@ -125,7 +125,7 @@ def updated(prior: dict[str, Any] | None, outcomes: dict[str, tuple[str, str]], 
 
 
 def current_status(record: dict[str, Any] | None, size: int | None = None) -> str:
-    """What the day is *now*, given how big its event file is today."""
+    """What the day is *now*, given how big it is today."""
     status = (record or {}).get("status")
     if status not in _WORST_FIRST:
         return PENDING

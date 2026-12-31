@@ -36,7 +36,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from throughlog import ownerfile, purged, retention, safejson, store, synthrun, titles
+from throughlog import daystatus, ownerfile, purged, retention, safejson, store, synthrun, titles
 from throughlog.lock import AlreadyRecording, CaptureLock
 from throughlog.privacy import gate
 from throughlog.privacy.app_policy import AppPolicy, DEFAULT_APP_POLICY
@@ -465,7 +465,7 @@ def verify(ready: _Prepared, done: ImportedDay) -> None:
     (``_is_held``), and every record of a file or folder with what its saves add up to.
     Raises :class:`CheckFailed` in words that hold no captured text."""
     lines = ready.lines
-    what, before, after = done
+    what, before, after, _ = done
     if len(what) != len(lines):
         raise CheckFailed("not every line was dealt with")
     held = {eid: ev for _, eid, ev in after.events if eid}
@@ -633,7 +633,7 @@ def _finished(setup: Setup, path: Path) -> set[str]:
     An entry is up to date when the day still has the fingerprint it was written from. When
     a model had to place some of its events, that cannot be worked out here; then the day's
     size at that time decides."""
-    from throughlog import cli, daystatus, synthesize
+    from throughlog import cli, synthesize
     day = path.stem
     state = safejson.read_object(setup.journal / _SYNTH_STATE) or {}
     owned = {pid: project["entered_days"][day] for pid, project in state.items()
@@ -674,6 +674,26 @@ def _settle_entries(journal: Path, day: str, finished: dict[str, str] | set[str]
     if was:
         safejson.write_atomic(path, state)
     return was
+
+
+def _settle_size(setup: Setup, day: str, entry: dict[str, Any]) -> None:
+    """The journal remembers how big a day was when it was written, to see that it changed.
+    Give a day that did not change since the size it has now. One that did keeps its old
+    size, so it is still looked at.
+
+    Done after the day is on record, and again by the next import if that was cut off. A
+    failure costs one more look at the day: its entry is known by its content."""
+    path = setup.journal / daystatus.STATUS_FILE
+    try:
+        records = safejson.read_object(path) or {}
+        record = records.get(day)
+        size = entry["db_size"] + store.not_imported(entry["size"], entry)
+        if isinstance(record, dict) and "was" in entry and \
+                record.get("size") == entry["was"] != size:
+            record["size"] = size
+            safejson.write_atomic(path, records)
+    except (OSError, ValueError):
+        pass
 
 
 # --------------------------------------------------------------------------- #
@@ -911,8 +931,11 @@ def _one_day(setup: Setup, db: Database, path: Path, record: dict[str, Any],
             return DayResult(day, skipped="deleted")
         before = entries.get(day)
         if _done(path, before, db, day):
+            _settle_size(setup, day, before)
             return DayResult(day, skipped="done")
         ready = _prepare(path, setup)
+        with store.Captured(setup.events) as captured:
+            unread = store.not_imported(ready.size, captured.imported(day))
         # The journal reads stretches of saves either way, so only these change a day.
         changed = any(ready.result.differences[k]
                       for k in ("titles", "scrubbed", "named", "clipboard"))
@@ -932,7 +955,7 @@ def _one_day(setup: Setup, db: Database, path: Path, record: dict[str, Any],
         db_size = db.import_day(day, ready.lines, check)
         stored = True
         _fate_counts(ready, kept[0].what)
-        entry = _entry(ready, db_size)
+        entry = {**_entry(ready, db_size), "was": kept[0].size_before + unread}
         if isinstance(before, dict) and (before.get("file_deleted")
                                          or before.get("size", 0) > ready.size):
             entry["file_deleted"] = True        # the database has more than this file
@@ -945,6 +968,7 @@ def _one_day(setup: Setup, db: Database, path: Path, record: dict[str, Any],
             if before is not None:
                 entries[day] = before
             raise
+        _settle_size(setup, day, entry)
         return ready.result
     except Exception as exc:            # one day must not stop the others
         if settled and not stored:
@@ -1470,8 +1494,8 @@ def delete_old(setup: Setup, paths: Iterable[Path]) -> tuple[list[Path], list[st
                         problems.append(f"{path.name}: kept, {why}")
                         continue
                     before = dict(entry)
-                    # Saved first: the day must keep its size, and all of a new file of
-                    # this name would be new.
+                    # Saved first: all of a new file of this name would be new.
+                    entry.pop("was", None)
                     entry.update(read=0, size=size, db_size=db.day_size(path.stem),
                                  file_deleted=True)
                     _save_record(setup, record)

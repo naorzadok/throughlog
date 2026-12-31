@@ -419,9 +419,9 @@ class Reading_(Importing):
 
     def test_a_day_keeps_its_size_when_its_old_file_goes(self) -> None:
         self.day_file(self.sample())
+        self.run_import()
         with store.Captured(self.events_dir) as captured:
             before = captured.size(self.file)
-        self.run_import()
         found = importer.old_files(self.setup())
         self.assertEqual(found.days, [self.file])
         importer.delete_old(self.setup(), found.days)

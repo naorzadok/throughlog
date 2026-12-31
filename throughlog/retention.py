@@ -277,7 +277,8 @@ def _examine(path: Path, captured: store.Captured, sections: dict[str, set[str]]
     covered = bool(record) or bool(cand.journaled)
     recorded = record.get("size")
     before = (deleted or {}).get(day)
-    late = before is not None and not purged.same_attempt(before, cand.sizes)
+    unfinished = purged.same_attempt(before, cand.sizes)    # smaller, but nothing is new
+    late = before is not None and not unfinished
     if projects is None:
         cand.reason = "the project list could not be read"
     elif damaged:
@@ -290,7 +291,7 @@ def _examine(path: Path, captured: store.Captured, sections: dict[str, set[str]]
         cand.reason = f"no journal section yet for: {', '.join(sorted(missing))}"
     elif not covered:
         cand.reason = "no journal section yet"
-    elif isinstance(recorded, int) and recorded != captured.size(path):
+    elif isinstance(recorded, int) and not unfinished and recorded != captured.size(path):
         cand.reason = "it changed after its journal section was written"
     elif late and not isinstance(recorded, int):
         cand.reason = "events arrived after it was deleted, and no run has covered them yet"

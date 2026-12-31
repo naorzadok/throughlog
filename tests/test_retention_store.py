@@ -120,7 +120,7 @@ class WhatIsSafe(Aged):
     def test_a_day_that_grew_after_the_run(self) -> None:
         self.both()
         self.journaled("app", "gear")
-        size = self.file.stat().st_size
+        size = daystatus.day_sizes([self.file])[DAY]
         for recorded, safe in ((size, 1), (size - 1, 0)):
             daystatus.save(self.journal, {DAY: {"size": recorded}})
             self.assertEqual(len(self.plan().days), safe)
@@ -313,7 +313,7 @@ class ADeletedDay(Aged):
     def again(self) -> None:
         """The same day captured once more after it was deleted."""
         self.day_file(self.events)
-        daystatus.save(self.journal, {DAY: {"size": self.file.stat().st_size}})
+        daystatus.save(self.journal, {DAY: {"size": daystatus.day_sizes([self.file])[DAY]}})
 
     def test_it_is_written_down_twice_without_captured_text(self) -> None:
         self.purge()

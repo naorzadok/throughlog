@@ -567,6 +567,7 @@ class ImportedDay(NamedTuple):
     what: list[str]
     before: DayRows
     after: DayRows
+    size_before: int
 
 
 @contextmanager
@@ -997,7 +998,7 @@ class Database:
         folders: dict[str, list[str]] = {}
         summaries: dict[int, Summary] = {}
         with self._writing() as conn:
-            before = self.day_rows(day)
+            before, size_before = self.day_rows(day), self.day_size(day)
             loose: dict[str, list[int]] = {}
             for row, eid, ev in before.events:
                 if not eid and ev is not None:
@@ -1054,7 +1055,7 @@ class Database:
                         self.set_file(day, one.name, rows.files[one.name])
             conn.execute("INSERT OR IGNORE INTO save_ids VALUES (?, ?)",
                          (_imported_mark(day), day))
-            check(ImportedDay(what, before, self.day_rows(day)))
+            check(ImportedDay(what, before, self.day_rows(day), size_before))
             return self.day_size(day)
 
     @contextmanager
@@ -1629,6 +1630,12 @@ class WaitingDays:
         return self._days
 
 
+def not_imported(size: int, entry: dict[str, Any] | None) -> int:
+    """How much of a day file this big is not in the database, by its import record. The
+    same rule as ``_lines_after``."""
+    return size - entry["read"] if entry and size >= entry["read"] else size
+
+
 def _lines_after(path: Path | str, start: int) -> tuple[list[dict[str, Any]], int]:
     """``read_day`` for what was added after the first ``start`` bytes. A file that is
     smaller than that is not the file that was imported, so all of it is read."""
@@ -1863,22 +1870,23 @@ class Captured:
 
     def size(self, path: Path | str) -> int | None:
         """How big a day is; a different number means the day changed. None when nothing
-        holds it.
+        holds it, and when that cannot be told.
 
-        An imported day whose old file was deleted keeps the size of that file, plus what
-        the database's copy grew since: otherwise every old day would look changed at once
-        and be written into the journal again."""
+        It is the size of the day in the database, plus what is not in there yet: events
+        that wait, and an old file or the part of it that was not imported. So a day nobody
+        imported keeps the size it was recorded with, and ``importer`` converts that size
+        when it moves the day."""
+        day = Path(path).stem
+        size = self._ask(lambda db: db.day_size(day)) if self._db is not None else 0
+        if size is None:
+            return None
         try:
-            return Path(path).stat().st_size
+            size += not_imported(Path(path).stat().st_size, self.imported(day))
+        except FileNotFoundError:
+            pass
         except OSError:
-            day = Path(path).stem
-            waits = self.waiting_size(day)
-            size = self._ask(lambda db: db.day_size(day)) if self._db is not None else 0
-            if size is None:
-                return None
-            if entry := self.imported(day):
-                size += entry["size"] - entry["db_size"]
-            return size + waits or None
+            return None
+        return size + self.waiting_size(day) or None
 
 
 def captured_days(events_dir: Path | str) -> list[Path]:
