@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from throughlog import appconfig, ask, cli, config as cfgmod, onboard, synthesize
 from throughlog.categorize import categorize_events
 from throughlog.llm.client import LLMClient, LLMConfig, leaves_computer
+from throughlog.privacy.titles import for_cloud
 from throughlog.schema import FOCUS_SESSION, NARRATION, make_event
 from throughlog.synthesize import SynthesisOptions
 
@@ -251,6 +252,27 @@ class RawSessions(unittest.TestCase):
         synthesize.summarize_period(self.dir, "2026-W26", "week", client=model,
                                     projects=PROJECTS)
         self.assertNotIn(SECRET, model.sent)
+
+    def test_a_title_with_a_line_break_stays_one_line_of_the_list(self):
+        titles_ = ["holiday\n# plans", "holiday\r\n--- photos", "app work\n## 2026-01-01"]
+        section = synthesize.build_archive_section("2026-06-24", [
+            make_event(FOCUS_SESSION, kind="os", adapter="os_focus",
+                       ts_wall=f"2026-06-24T10:0{n}:00+03:00",
+                       payload={"anchor": t, "duration_sec": 60,
+                                "satellites": [{"title": t}],
+                                "intent": {"label": t}}) for n, t in enumerate(titles_)])
+        rows = [ln for ln in section.splitlines() if ln.startswith("- 10:")]
+        self.assertEqual([r.count("holiday") for r in rows], [3, 3, 0])
+        self.assertNotIn("\n# plans", section)
+        self.assertNotIn("\n## 2026-01-01", section)
+
+    def test_an_older_archive_with_such_a_title_sends_none_after_it(self):
+        text = ("### Sessions\n- 10:00 — first\n# half (60s)\n- 10:01 — holiday photos (60s)\n\n"
+                "### Commits\n- 10:02 — kept\n")
+        got = for_cloud(text, lambda _type, _payload: False)
+        self.assertNotIn("holiday", got)
+        self.assertNotIn("half", got)
+        self.assertIn("### Commits\n- 10:02 — kept", got)
 
     def test_a_title_a_local_model_assigned_stays_here_after_a_switch_to_the_cloud(self):
         local = Recorder(json.dumps({"assignments": [

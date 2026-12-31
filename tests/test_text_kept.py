@@ -91,6 +91,21 @@ class PeriodSummary(_Home):
         self.assertIn(f"parser work {LAST} 1", self.text)
         self.assertEqual(self.owed(), {})
 
+    def test_a_week_of_untracked_projects_only_is_not_owed(self):
+        self.synthesize(_Model())
+        written = self.text
+
+        class Cloud(Fixed):
+            leaves_computer = True
+        got = synthesize.refresh_period_summary(self.journal, WEEK, "week",
+                                                client=Cloud("Never asked."), projects=[])
+        self.assertEqual((got.kept, got.owed, got.error), (True, False, None))
+        self.assertEqual(self.text, written)
+        # The project list could not be read: that may be over tomorrow.
+        got = synthesize.refresh_period_summary(self.journal, WEEK, "week",
+                                                client=Cloud("Never asked."), projects=None)
+        self.assertTrue(got.owed)
+
     def _summarize(self, client) -> str:
         out = io.StringIO()
         with mock.patch.object(cli, "build_client", return_value=client), \
@@ -135,6 +150,15 @@ class OneRun(unittest.TestCase):
             self.assertIn("What it is.", self._overview())
             self.assertIn("no overview", " ".join(res.problems))
         self.assertIn("Day two.", (self.dir / "daily.md").read_text(encoding="utf-8"))
+
+    def test_a_run_over_an_older_day_leaves_todays_paragraph(self):
+        old = focus("parser old", pid="logger", ts="2026-06-10T09:00:00")
+        new = focus("parser new", pid="logger", ts="2026-06-21T09:00:00")
+        self._run(f"# L\n{DAILY_SEP}\nToday.", new)
+        self._run(f"# L\n{DAILY_SEP}\nLong ago.", old)
+        text = (self.dir / "daily.md").read_text(encoding="utf-8")
+        self.assertIn("Today.", text)
+        self.assertNotIn("Long ago.", text)
 
     def test_the_daily_feed_has_a_day_once(self):
         (self.dir / "daily.md").write_text(

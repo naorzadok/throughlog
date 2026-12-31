@@ -52,7 +52,7 @@ A window that belongs to no tracked project keeps its title for 7 days (`KEEP_DA
 |---|---|
 | Categorization | only events that tie between tracked projects, with outside titles trimmed; the rest is `needs_review` |
 | Entry, overview, daily | events attributed to a project, after `cli._drop_outside_titles` |
-| Period summary, `tl ask` | sections of projects in `projects.json`; a shared file (daily, summaries) only when every `project_*` folder is tracked. `titles.for_cloud` first removes the "also: ..." lists and, from a raw window list, each title that `categorize.title_rule` does not know: a local model may have given that window to a project. The files keep them |
+| Period summary, `tl ask` | sections of projects in `projects.json`; a shared file (daily, summaries) only when every `project_*` folder is tracked. `titles.for_cloud` first removes the "also: ..." lists and, from a raw window list, each title that `categorize.title_rule` does not know: a local model may have given that window to a project. The archive writes a title on one line, so a line break in it cannot look like a heading; in older archives a list ends only at a heading after an empty line. The files keep them |
 | Init enrichment | only a project already registered; a dry run sends nothing |
 
 When the project list cannot be read, summaries and `tl ask` send nothing and say so. A model on this computer has none of these limits. `tests/test_cloud_limits.py` looks for a planted title in every prompt.

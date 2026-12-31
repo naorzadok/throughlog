@@ -7,7 +7,7 @@ import json
 import re
 import sys
 import unittest
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from unittest import mock
 
@@ -18,7 +18,8 @@ from tests.test_import import PROJECTS, window
 from tests.test_import_faults import LABEL
 from tests.test_partly_read import PartlyRead
 
-from throughlog import catchup, daystatus, purged, store, synthesize, titles
+from throughlog import (catchup, cli, daystatus, purged, retention, store, synthesize,
+                        titles)
 from throughlog.llm.client import LLMError
 from throughlog.llm.prompts import CATEGORIZE_SYSTEM, ENTRY_SYSTEM, DAILY_SEP
 
@@ -166,6 +167,125 @@ class SomethingElseChanged(Removed):
         self.assertNotIn("girder plan", self.archive())
 
 
+class Forgotten(Removed):
+    """The rest of the project's day is gone: ``forget`` took some, and the titles aged out."""
+
+    def said(self, result) -> str:
+        return "".join(p for p in result.problems if p.startswith(LABEL))
+
+    def sections(self) -> dict[str, str]:
+        return {k: v for k, v in self.journal_text().items() if k.endswith(".md")}
+
+    def forget(self, title: str) -> None:
+        code, said = self.command("forget", "--title", title, "--yes")
+        self.assertEqual(code, 0, said)
+
+    def assert_replaced(self, said: str, *names: str) -> None:
+        text = "".join(self.journal_text().values())
+        for name in names:
+            self.assertNotIn(name, text)
+        self.assertIn(daystatus.FORGOTTEN, said)
+        self.assertNotIn("written again", said)
+        self.assertIn(f"## {LABEL}", self.archive())
+
+    def test_nothing_of_it_stays_in_the_section_or_the_entry(self) -> None:
+        self.write(OWN, SKETCH, OUTSIDE)
+        self.forget("throughlog parser")
+        self.assert_replaced(self.said(self.go(client=Local(), **ENTRIES)),
+                             "throughlog parser", "girder sketch", "with the girder")
+        self.assertEqual(self.said(self.go(client=Local(), **ENTRIES)), "")      # once
+        plan = retention.plan_retention(
+            self.dir, self.journal, retention.RetentionPolicy(raw_days=30),
+            today=date(2026, 12, 1), projects=PROJECTS, automatic=True, writes_entries=True,
+            has_model=True)
+        self.assertEqual(([d.date for d in plan.days], plan.held), ([DAY], []))
+
+    def test_titles_that_only_aged_out_take_nothing_away(self) -> None:
+        self.write(OWN, SKETCH, OUTSIDE)
+        before = self.sections()
+        # The project's own window belongs to nobody now, and nothing was deleted.
+        with mock.patch.dict(PROJECTS[0]["signals"], {"keywords": ["other"]}):
+            said = self.said(self.go(client=Local(), **ENTRIES))
+        self.assertEqual(self.sections(), before)
+        self.assertIn("kept as it is", said)
+        self.assertNotIn("written again", said)
+
+    def test_the_command_says_it_without_a_model(self) -> None:
+        self.write(OWN, SKETCH)
+        self.forget("throughlog parser")
+        code, said = self.command("synthesize", "--date", DAY)
+        self.assertEqual(code, 0, said)
+        self.assert_replaced(said, "throughlog parser", "girder sketch")
+
+    def test_the_window_a_model_placed_was_forgotten(self) -> None:
+        self.stored([SKETCH, OUTSIDE])
+        self.go(client=Local(), **ENTRIES)
+        self.forget("girder sketch")
+        self.assert_replaced(self.said(self.go(client=Local(), **ENTRIES)), "girder sketch")
+
+    def test_a_window_no_model_placed_this_time_is_still_owed(self) -> None:
+        self.stored([OWN, SKETCH])
+        self.go(client=Local(), **ENTRIES)
+        self.forget("throughlog parser")
+        self.assert_replaced(self.said(self.go(**ENTRIES)), "throughlog parser")
+        self.assertEqual(catchup.owed(daystatus.load(self.journal), daystatus.day_sizes(
+            [self.file]), has_model=True, writes_entries=True), [DAY])
+        self.go(client=Local(), **ENTRIES)
+        self.assertIn("girder sketch", self.archive())
+
+    def test_an_older_record_cannot_tell_so_the_section_stays_and_that_is_said(self) -> None:
+        self.write(OWN, SKETCH, OUTSIDE)
+        before = self.sections()
+        path = self.journal / synthesize.SYNTH_STATE_FILE
+        state = json.loads(path.read_text("utf-8"))
+        state["throughlog"]["placed"][DAY]["others"] = "0" * 64
+        path.write_text(json.dumps(state), "utf-8")
+        self.forget("throughlog parser")
+        said = self.said(self.go(client=Local(), **ENTRIES))
+        self.assertEqual(self.sections(), before)
+        self.assertIn(daystatus.STANDS, said)
+        self.assertIn("by hand", said)
+        self.assertNotIn("written again", said)
+
+    def test_so_does_a_day_no_model_placed_anything_in(self) -> None:
+        self.stored([OWN, OUTSIDE])
+        self.go(client=Local(), **ENTRIES)
+        before = self.sections()
+        self.forget("throughlog parser")
+        said = self.said(self.go(client=Local(), **ENTRIES))
+        self.assertEqual(self.sections(), before)
+        self.assertIn(daystatus.STANDS, said)
+        self.assertEqual(self.said(self.go(client=Local(), **ENTRIES)), "")      # once
+
+    def test_a_batch_with_a_part_of_the_day_replaces_nothing(self) -> None:
+        self.write(OWN, SKETCH)
+        before = self.sections()
+        [bare] = [e for e in cli.gather_events([self.file], set()) if e.event_id == "focus-2"]
+        cli.run_pipeline([bare], PROJECTS, journal_dir=self.journal, client=Local(),
+                         today="2026-06-25", options=synthesize.SynthesisOptions(**ENTRIES))
+        self.assertEqual(self.sections(), before)
+
+    def test_an_entry_that_was_not_written_again_is_not_said_to_be(self) -> None:
+        self.write(OWN, SKETCH, LATE)
+        self.forget("throughlog parser")
+        said = self.said(self.go(client=None, **ENTRIES))
+        self.assertNotIn("girder sketch", self.archive())
+        self.assertIn("with the girder", self.journal_text()["2026-06.md"])
+        self.assertIn("its entry is still the earlier one", said)
+
+
+class NoAnswer(Local):
+    """It replies, and never with what was asked for."""
+
+    asked = 0
+
+    def chat(self, system, user, **kw):
+        if system == CATEGORIZE_SYSTEM:
+            self.asked += 1
+            return "I would rather not."
+        return super().chat(system, user, **kw)
+
+
 class NotSorted(Removed):
     def owed(self) -> list[str]:
         return catchup.owed(daystatus.load(self.journal), daystatus.day_sizes([self.file]),
@@ -182,6 +302,58 @@ class NotSorted(Removed):
         self.go(client=Local(), **ENTRIES)
         self.assertIn("girder sketch", self.archive())
         self.assertEqual((self.owed(), self.record()["status"]), ([], daystatus.WRITTEN))
+
+    def night(self, n: int, model, **how) -> str:
+        return "".join(self.go(client=model, today=f"2026-06-{24 + n}", **ENTRIES,
+                               **how).problems)
+
+    def test_a_model_that_never_answers_is_left_alone_after_three_nights(self) -> None:
+        self.stored([OWN, SKETCH])
+        self.night(1, NoAnswer())
+        self.night(1, NoAnswer())                       # the same night counts once
+        self.night(2, Local(sorts=False))               # an outage says nothing about the day
+        self.night(3, NoAnswer())
+        self.assertEqual(self.owed(), [DAY])
+        said = self.night(4, NoAnswer())
+        self.assertIn(daystatus.NEEDS_REVIEW, said)
+        self.assertEqual(self.owed(), [])
+        plan = retention.plan_retention(
+            self.dir, self.journal, retention.RetentionPolicy(raw_days=30),
+            today=date(2026, 12, 1), projects=PROJECTS, automatic=True, writes_entries=True,
+            has_model=True)
+        self.assertEqual(([d.date for d in plan.days], plan.held), ([DAY], []))
+        for how in ({}, {"catch_up": True}):
+            model = NoAnswer()
+            self.assertNotIn(daystatus.NEEDS_REVIEW, self.night(5, model, **how))
+            self.assertEqual((model.asked, self.owed()), (0, []))
+        self.go(client=None, **ENTRIES)
+        self.assertEqual(self.owed(), [])
+        self.night(6, Local(), redo=True)
+        self.assertIn("girder sketch", self.archive())
+        self.assertNotIn(daystatus.NEEDS_REVIEW, json.dumps(self.record()))
+
+    def test_what_arrives_after_that_is_asked_about(self) -> None:
+        self.stored([OWN, SKETCH])
+        for n in (1, 2, 3):
+            self.night(n, NoAnswer())
+        self.assertEqual(self.owed(), [])
+        self.stored([OTHER_SKETCH])
+        self.assertEqual(self.owed(), [DAY])
+        self.night(4, Local())
+        self.assertIn("girder plan", self.archive())
+        self.assertEqual(self.owed(), [])
+
+    def test_an_empty_or_cut_off_reply_counts_as_one(self) -> None:
+        self.stored([OWN, SKETCH])
+
+        class Cut(Local):
+            def chat(self, system, user, **kw):
+                if system == CATEGORIZE_SYSTEM:
+                    raise LLMError("exhausted 3 retries: empty completion")
+                return super().chat(system, user, **kw)
+        for n in (1, 2, 3):
+            self.night(n, Cut())
+        self.assertEqual(self.owed(), [])
 
     def test_an_answer_that_names_no_project_is_an_answer(self) -> None:
         self.stored([OWN, OUTSIDE])

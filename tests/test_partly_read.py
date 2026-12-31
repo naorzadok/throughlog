@@ -20,14 +20,14 @@ from throughlog import cli, daystatus, importer, oldtime, purged, retention, sto
 
 class PartlyRead(Faults):
     def go(self, *, catch_up: bool = False, client=None, rebuild: set[str] | None = None,
-           **options) -> synthesize.SynthesisRun:
+           today: str = "2026-06-25", **options) -> synthesize.SynthesisRun:
         """One run over the day, as the command does it."""
         partial: set[str] = set()
         sizes = daystatus.day_sizes([self.file])
         events = cli.gather_events([self.file], partial)
         return cli.run_pipeline(events, PROJECTS, journal_dir=self.journal, client=client,
                                 sources=[self.file], rebuild=rebuild,
-                                today="2026-06-25", incomplete=partial, day_sizes=sizes,
+                                today=today, incomplete=partial, day_sizes=sizes,
                                 catch_up=catch_up, options=synthesize.SynthesisOptions(**options))
 
     def record(self) -> dict:

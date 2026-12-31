@@ -53,20 +53,25 @@ def for_cloud(text: str, inside: Inside) -> str:
     """Journal text as a cloud model may see it: no "also: ..." lists, and in a raw list of
     windows no title that ``inside`` does not know. A local model may have given such a
     window to a project, and older archives hold them too. The line no longer names the app,
-    so a window that counts only by its app is left out as well. Never write this back."""
-    out, listed = [], False
+    so a window that counts only by its app is left out as well. Never write this back.
+
+    A list ends at a heading after an empty line. Without one it is the rest of a title that
+    held a line break, which older archives have as it was."""
+    out, listed, before = [], False, ""
     for line in without_background(text).splitlines():
         if _LIST.fullmatch(line):
             listed = True
-        elif line.startswith(("#", "---")):
+        elif line.startswith(("#", "---")) and not before.strip():
             listed = False
         elif listed and line.strip():
             session = _SESSION.fullmatch(line)
             title = session[2] if session else line
             if not (_APP.fullmatch(title) or inside(FOCUS_SESSION, {"anchor": title})):
                 if not session:
+                    before = line
                     continue
                 line = f"- {session[1]} — a window ({session[3]})"
+        before = line
         out.append(line)
     return "\n".join(out)
 

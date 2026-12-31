@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import replace
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping
 
 from throughlog.schema import (
     NormalizedEvent, Attribution, Source,
@@ -37,7 +37,7 @@ from throughlog.schema import (
 from throughlog import activity
 from throughlog.privacy.redactors import normalize_home_paths
 from throughlog.privacy.titles import Inside, trim
-from throughlog.llm.client import LLMError, leaves_computer, strip_reasoning
+from throughlog.llm.client import LLMError, bad_reply, leaves_computer, strip_reasoning
 from throughlog.llm.prompts import build_categorize_prompt
 
 THRESHOLD = 0.51
@@ -361,10 +361,12 @@ def _parse_assignments(raw: str, valid_ids: set[str]) -> dict[int, dict[str, Any
 def _llm_categorize(batch: list[tuple[int, NormalizedEvent]],
                     projects: list[dict[str, Any]], client: Any,
                     *, parse_retries: int = 1,
-                    failed: set[str] | None = None) -> dict[int, dict[str, Any]]:
+                    failed: set[str] | None = None,
+                    unparsed: set[str] | None = None) -> dict[int, dict[str, Any]]:
     """One batched call (plus a stricter re-ask on unparseable output). Returns
     {} on any terminal failure so the caller routes the residue to needs_review, and adds
-    the ids of the events to ``failed``: an answer that names no project is no failure."""
+    the ids of the events to ``failed``: an answer that names no project is no failure. They
+    go to ``unparsed`` as well when the model did reply, so that asking again may not help."""
     valid_ids = {p["id"] for p in projects}
     summaries = [event_summary(ev, idx) for idx, ev in batch]
     system, user = build_categorize_prompt(summaries, projects)
@@ -375,17 +377,21 @@ def _llm_categorize(batch: list[tuple[int, NormalizedEvent]],
     # byte-identical), grows for big ones, capped so it never runs away.
     max_tokens = min(8000, max(1500, 80 * len(batch)))
 
+    replied = True
     for attempt in range(parse_retries + 1):
         try:
             raw = client.chat(system, user, max_tokens=max_tokens, label="categorize")
-        except LLMError:
-            break                                  # C5: transport gave up
+        except LLMError as exc:                    # C5: transport gave up
+            replied = bad_reply(exc)
+            break
         parsed = _parse_assignments(raw, valid_ids)
         if parsed is not None:
             return parsed
         user += "\n\nREMINDER: output ONLY the JSON object, no other text."
     if failed is not None:                         # C5: no answer, or never valid JSON
         failed.update(ev.event_id for _, ev in batch)
+    if unparsed is not None and replied:
+        unparsed.update(ev.event_id for _, ev in batch)
     return {}
 
 
@@ -402,9 +408,12 @@ def _mark_needs_review(ev: NormalizedEvent, hint: dict[str, Any] | None = None) 
 def categorize_events(events: list[NormalizedEvent],
                       projects: list[dict[str, Any]],
                       *, client: Any | None = None,
-                      failed: set[str] | None = None) -> list[NormalizedEvent]:
+                      failed: set[str] | None = None,
+                      unparsed: set[str] | None = None,
+                      not_asked: Collection[str] = ()) -> list[NormalizedEvent]:
     """Fill `attribution` on every event in place; return the same list. ``failed``
-    collects the ids of events the model was asked about and gave no usable answer for.
+    collects the ids of events the model was asked about and gave no usable answer for, and
+    ``unparsed`` those of them it did reply about. Events in ``not_asked`` never go to it.
 
     Deterministic first; ambiguous text-bearing residue batched to `client` (when
     given). With no client, or on any LLM failure, the residue is needs_review.
@@ -435,7 +444,7 @@ def categorize_events(events: list[NormalizedEvent],
     cloud = client is not None and leaves_computer(client)
     llm_batch: list[tuple[int, NormalizedEvent]] = []
     for i, ev in ambiguous:
-        if _has_text(ev) and (i in ties or not cloud):
+        if _has_text(ev) and (i in ties or not cloud) and ev.event_id not in not_asked:
             llm_batch.append((i, ev))
         else:
             _mark_needs_review(ev)
@@ -452,7 +461,8 @@ def categorize_events(events: list[NormalizedEvent],
         inside = title_rule(active)
         sent = [(i, replace(ev, payload=trim(ev.type, ev.payload, inside)))
                 for i, ev in llm_batch]
-    assignments = _llm_categorize(sent, active, client, failed=failed)
+    assignments = _llm_categorize(sent, active, client, failed=failed,
+                                  unparsed=unparsed)
     valid_ids = {p["id"] for p in active}
     for idx, ev in llm_batch:
         a = assignments.get(idx)
