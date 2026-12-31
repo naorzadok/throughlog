@@ -242,7 +242,8 @@ class BadEvent(Case):
                 db.add_event(focus(n))
         self.assertEqual([e["event_id"] for e in db.events()], ["focus-1", "focus-3"])
         health = db.health()
-        self.assertEqual((health["pending"], health["lost"]), (0, 1))
+        self.assertEqual((health["pending"], health["lost"]), (0, 0))
+        self.assertGreater(health["waiting"], 0)
 
 
 class OtherRecords(Case):
@@ -411,7 +412,7 @@ class FullDisk(Case):
         health = db.health()
         self.assertFalse(health["ok"])
         self.assertIn("full", health["error"])
-        self.assertGreater(health["pending"], 0)
+        self.assertGreater(health["waiting"], 0)
         self.assertEqual(len(self.log), 1, self.log)
         kept = sum(1 for _ in self.reader().events())     # still readable meanwhile
         self.assertGreater(kept, 0)
@@ -423,6 +424,7 @@ class FullDisk(Case):
 
     def test_waiting_events_are_bounded_and_the_loss_is_counted(self) -> None:
         self.path.write_bytes(b"not a database" * 100)
+        Path(f"{self.path}.waiting").mkdir()        # nor can they be set aside
         db = self.db()
         with mock.patch.object(store, "MAX_PENDING", 10):
             for n in range(25):
@@ -509,7 +511,7 @@ with store.Database(sys.argv[2], busy_sec=60) as db:
         t0 = time.monotonic()
         db.add_event(focus(2))
         self.assertLess(time.monotonic() - t0, 5)
-        self.assertEqual(db.health()["pending"], 1)
+        self.assertGreater(db.health()["waiting"], 0)
         other.execute("ROLLBACK")
         self.assertTrue(db.flush())
         self.assertEqual(db.day_counts(), {DAY: {FOCUS_SESSION: 2}})
@@ -540,7 +542,7 @@ class Bus(Case):
         self.assertNotIn(key, json.dumps(got))
         self.assertEqual(self.reader().file_days(DAY), [])
 
-    def test_a_broken_database_costs_the_day_file_nothing_and_is_visible(self) -> None:
+    def test_a_broken_database_costs_no_event_and_is_visible(self) -> None:
         self.path.write_bytes(b"not a database" * 100)
         bus = self.bus(self.db())
         for n in range(5):
@@ -551,7 +553,8 @@ class Bus(Case):
         sup.write_status()
         status = json.loads((self.dir / "daemon_status.json").read_text("utf-8"))
         self.assertIn("database", status["errors"])
-        self.assertEqual(status["stats"]["database"]["pending"], 5)
+        self.assertEqual(status["stats"]["database"]["pending"], 0)
+        self.assertGreater(status["stats"]["database"]["waiting"], 0)
         page = server.render_page("Home", "<p>body</p>", projects=[], status=status)
         self.assertIn("Database problem: ", page)
         self.assertIn("Database problem: ", tray.problem_line(status))

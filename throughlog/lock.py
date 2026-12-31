@@ -30,11 +30,12 @@ class AlreadyRecording(RuntimeError):
         super().__init__(f"ThroughLog is already recording into {path.parent}{who}")
 
 
-def _try_lock(fd: int) -> bool:
+def try_lock(fd: int, at: int = _LOCK_AT) -> bool:
+    """Lock the byte at ``at`` (elsewhere: the whole file) for as long as ``fd`` is open."""
     try:
         if os.name == "nt":
             import msvcrt
-            os.lseek(fd, _LOCK_AT, os.SEEK_SET)
+            os.lseek(fd, at, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
@@ -61,7 +62,7 @@ class CaptureLock:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
         deadline = time.monotonic() + wait_sec
-        while not _try_lock(fd):
+        while not try_lock(fd):
             if time.monotonic() >= deadline:
                 os.lseek(fd, 0, os.SEEK_SET)
                 raw = os.read(fd, 20).strip()

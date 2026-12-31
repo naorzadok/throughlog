@@ -43,6 +43,7 @@ import sqlite3
 import sys
 import threading
 import time
+import uuid
 from collections import Counter, deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -54,6 +55,7 @@ from throughlog.generated import is_noise_event
 from throughlog.oldtime import IMPORT_RECORD
 from throughlog.privacy import titles
 from throughlog.timeline import _prefer
+from throughlog.waiting import Waiting
 
 # NUL included: a power cut can leave a run of them where the last write should be.
 BLANK = b" \t\r\n\x00"
@@ -123,7 +125,8 @@ def read_day(path: Path | str) -> tuple[list[dict[str, Any]], int]:
 
 
 def referenced_diffs(events_dir: Path | str) -> set[str] | None:
-    """Every ``diff_ref`` still named by an event, in the day files or the database.
+    """Every ``diff_ref`` still named by an event, in the day files, the database or the
+    file of events waiting for it.
 
     ``None`` means "unknown": one of them could not be read, so the set is incomplete.
     That is deliberately *not* an empty set, which would read as "nothing is
@@ -145,6 +148,12 @@ def referenced_diffs(events_dir: Path | str) -> set[str] | None:
             if isinstance(ref, str) and ref:
                 refs.add(ref)
     database = database_beside(events_dir)
+    if database is not None:                # first, or an event moved meanwhile is missed
+        try:
+            for raw in waiting_beside(database).lines():
+                refs.update(m.decode("ascii") for m in _SHA256.findall(raw))
+        except OSError:
+            return None
     if database is not None and database.exists():
         try:
             with open_reader(database) as db:
@@ -583,10 +592,15 @@ class Database:
     Opened on first use, so building one costs nothing and creates nothing.
 
     ``add_event`` is for capture. It never raises for a database problem: what cannot be
-    written waits in memory and is retried, and ``health`` says so. An event is on disk
-    when it returns, except a file save, which may wait ``GROUP_SEC`` so that a build
-    writing thousands of files costs a few writes. ``write_events`` is for bulk work: one
-    transaction, all or nothing, and it raises.
+    written is put in the file of waiting events (``waiting.py``), moved over as soon as
+    the database works, and ``health`` says so. Only when that file cannot be written
+    either does it wait in memory. An event is on disk when ``add_event`` returns, except
+    a file save, which may wait ``GROUP_SEC`` so that a build writing thousands of files
+    costs a few writes. ``write_events`` is for bulk work: one transaction, all or nothing,
+    and it raises.
+
+    Events are moved over in one transaction and only then taken out of the file. A crash
+    in between leaves them in both, which costs nothing: they are known by their ids.
 
     **Delivery.** The same event id any number of times is one event (the copy
     ``timeline._prefer`` picks) or one counted save (the first copy). Events without an id
@@ -608,8 +622,12 @@ class Database:
         self._queue_lock = threading.Lock()     # what is waiting to be written
         self._pending: deque[dict[str, Any]] = deque()
         self._health_rows: dict[str, tuple[str, str, str]] = {}
-        self._next_try = 0.0
+        self.waiting = waiting_beside(self.path)
+        self._claimed = False                   # the file of waiting events is restricted
+        self._next_try = 0.0                    # the database
+        self._next_file = 0.0                   # the file of waiting events
         self._error = ""
+        self._file_error = ""                   # set while events are only in memory
         self._warning = ""
         self._lost = 0
         self._stop = threading.Event()
@@ -775,11 +793,11 @@ class Database:
         self._write(list(events), {})
 
     def flush(self) -> bool:
-        """Write everything waiting, now. True when nothing is left."""
+        """Write everything waiting, now. True when nothing is left, here or in the file."""
         with self._lock:
             with self._queue_lock:
                 events, health = list(self._pending), dict(self._health_rows)
-            if not events and not health:
+            if not events and not health and not self.waiting.size():
                 return True
             try:
                 try:
@@ -790,15 +808,99 @@ class Database:
                     self._write_singly(events, health)      # everything queued behind it
                 else:
                     self._written(len(events), health)
+                self._next_try, self._file_error = 0.0, ""
+                if not self._move_over():
+                    return False
             except StoreError as exc:
                 self._next_try = time.monotonic() + self.retry_sec
-                self.report(str(exc))
+                self._set_aside(str(exc))
                 return False
-            self._next_try, self._error = 0.0, ""
+            self._error = ""
             self._logged.clear()            # the same problem later is news again
             if self._warning:
                 self._logged.add(self._warning)
             return True
+
+    def drain(self) -> str:
+        """``flush`` for whoever is about to remove or copy captured data and must not miss
+        what is still waiting. "" when nothing is, else why."""
+        with self._lock:
+            self._next_file = 0.0
+            return "" if self.flush() else self.health()["error"]
+
+    def _move_over(self) -> bool:
+        """Store what waits in the file. Raises ``StoreError``; the file is then as it was.
+        A problem with the file itself says nothing about the database, so new events go on
+        being stored and only this is left alone for a while."""
+        if not self.waiting.size():
+            return True
+        if time.monotonic() < self._next_file:
+            return False
+        try:
+            with self.waiting.taken() as batch:
+                events, problems = [(raw, parse_line(raw)) for raw in batch.lines], []
+                try:
+                    self._write([ev for _, ev in events if ev is not None], {})
+                except StoreError:
+                    raise
+                except Exception:
+                    for raw, ev in events:
+                        if ev is not None and (problem := self._refused(ev)):
+                            batch.keep.append(raw)
+                            problems.append(problem)
+            if damaged := sum(ev is None for _, ev in events):
+                self._lost += damaged
+                self._say(f"{damaged} damaged lines in {self.waiting.path.name} could not "
+                          "be read")
+            if not batch.keep:
+                return True
+            self._error = f"{len(batch.keep)} events could not be stored: {problems[0]}"
+        except OSError as exc:
+            self._error = (f"the events in {self.waiting.path.name} cannot be moved into the "
+                           f"database ({exc.strerror or exc})")
+        self._next_file = time.monotonic() + self.retry_sec
+        self._say(self._error)
+        return False
+
+    def _refused(self, ev: dict[str, Any]) -> str:
+        """Store one event. "" or why that failed in a way nobody foresaw."""
+        try:
+            self._write([ev], {})
+        except StoreError:
+            raise
+        except Exception as exc:
+            return f"unexpected {type(exc).__name__}"
+        return ""
+
+    def _set_aside(self, problem: str) -> None:
+        """Put what is queued in the file, because the database fails with ``problem``."""
+        with self._queue_lock:
+            events = list(self._pending)
+        if events and self._keep(events):
+            self._written(len(events), {})
+        self.report(problem)
+
+    def _keep(self, events: list[dict[str, Any]]) -> bool:
+        """Add events to the file. False when it cannot be written either."""
+        if self._file_error and time.monotonic() < self._next_file:
+            return False
+        try:
+            path = self.waiting.path
+            if not self._claimed or not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self._claim(path)
+                self._claimed = True
+            # Without an id an event could not be told from its copy after a crash.
+            self.waiting.append([_dump(
+                ev if ev.get("event_id") or is_countable_save(ev)
+                else {**ev, "event_id": f"waiting-{uuid.uuid4().hex}"}).encode("utf-8")
+                for ev in events])
+        except OSError as exc:
+            self._file_error = exc.strerror or str(exc)
+            self._next_file = time.monotonic() + self.retry_sec
+            return False
+        self._file_error = ""
+        return True
 
     def _written(self, events: int, health: dict[str, tuple[str, str, str]]) -> None:
         """Take off the queue what is on disk now, or never will be."""
@@ -814,24 +916,21 @@ class Database:
         """Each leaves the queue as it is written: if the database fails half way, the
         rest is retried and nothing already stored is stored again."""
         for ev in events:
-            try:
-                self._write([ev], {})
-            except StoreError:
-                raise
-            except Exception as exc:
-                self.report(f"unexpected {type(exc).__name__}", lost=1)
+            problem = self._refused(ev)
+            if problem and not self._keep([ev]):
+                self.report(problem, lost=1)
             self._written(1, {})
         self._write([], health)
         self._written(0, health)
 
     def _flush_unless_resting(self) -> None:
-        if time.monotonic() < self._next_try:
-            return
         with self._lock:
-            # Asked again: whoever held the lock may have just found the database busy, and
-            # each thread waiting its turn to find out the same would hold up capture.
+            # Asked with the lock held: whoever had it may have just found the database
+            # busy, and each thread finding out the same would hold up capture.
             if time.monotonic() >= self._next_try:
                 self.flush()
+            elif self._pending:
+                self._set_aside(self._error)
 
     def _start_timer(self) -> None:
         with self._queue_lock:
@@ -1135,8 +1234,9 @@ class Database:
         """Remember a failure and say it once, not once per event."""
         self._error = problem
         self._lost += lost
-        self._say(f"not recording to the database: {problem.rstrip('.')}. "
-                  "The day files are still being written.")
+        self._say(f"not recording to the database: {problem.rstrip('.')}. " + (
+            f"Events are held in memory only ({self._file_error})." if self._file_error else
+            f"Events are kept in {self.waiting.path.name} until it works."))
 
     def _say(self, text: str) -> None:
         if text in self._logged:
@@ -1148,9 +1248,14 @@ class Database:
             pass                            # no console (pythonw): `health` still says it
 
     def health(self) -> dict[str, Any]:
-        """``lost`` counts events this database will never hold; the day files have them."""
-        return {"ok": not self._error, "error": self._error, "warning": self._warning,
-                "pending": len(self._pending), "lost": self._lost}
+        """``pending`` events are in memory only, ``waiting`` is the size of the file with
+        those the database could not take, and ``lost`` counts events nothing holds."""
+        error = self._error
+        if error and self._file_error:
+            error = f"{error.rstrip('.')}. Events are held in memory only"
+        return {"ok": not error, "error": error, "warning": self._warning,
+                "pending": len(self._pending), "waiting": self.waiting.size(),
+                "lost": self._lost}
 
     def close(self) -> None:
         """Write what is waiting and let go of the file. Using it again reopens it."""
@@ -1487,6 +1592,43 @@ def database_beside(events_dir: Path | str) -> Path | None:
     return folder.parent / DB_NAME if folder.name == "events" else None
 
 
+def waiting_beside(database: Path | str) -> Waiting:
+    """The events a database could not take yet."""
+    path = Path(database)
+    return Waiting(path.with_name(path.name + ".waiting"))
+
+
+def size_of(waiting: list[tuple[bytes, dict[str, Any]]]) -> int:
+    """In characters, like ``Database.day_size``."""
+    return sum(len(raw.decode("utf-8")) for raw, _ in waiting)
+
+
+class WaitingDays:
+    """The waiting events beside a folder of day files, read again only when they changed."""
+
+    def __init__(self, events_dir: Path | str) -> None:
+        database = database_beside(events_dir)
+        self.file = waiting_beside(database) if database is not None else None
+        self.damaged = 0                        # lines nobody can read
+        self._lines: list[bytes] = []
+        self._days: dict[str, list[tuple[bytes, dict[str, Any]]]] = {}
+
+    def read(self) -> dict[str, list[tuple[bytes, dict[str, Any]]]]:
+        """``(line, event)`` by day. Raises ``OSError``. Read this before the database: an
+        event moved over in between is then seen twice, and counted once, rather than not
+        at all."""
+        lines = self.file.lines() if self.file is not None else []
+        if lines != self._lines:
+            self._lines, self._days, self.damaged = lines, {}, 0
+            for raw in lines:
+                ev = parse_line(raw)
+                if ev is None:
+                    self.damaged += 1
+                else:
+                    self._days.setdefault(day_of(ev.get("ts_wall")), []).append((raw, ev))
+        return self._days
+
+
 def _lines_after(path: Path | str, start: int) -> tuple[list[dict[str, Any]], int]:
     """``read_day`` for what was added after the first ``start`` bytes. A file that is
     smaller than that is not the file that was imported, so all of it is read."""
@@ -1533,6 +1675,7 @@ class Captured:
         self._record_lost = False
         path = database_beside(self.events_dir)
         self._db = open_reader(path) if path is not None and path.exists() else None
+        self._aside = WaitingDays(self.events_dir)
         self._record: dict[str, Any] | None = None
 
     def __enter__(self) -> "Captured":
@@ -1554,6 +1697,17 @@ class Captured:
         except StoreError as exc:
             self.problem = f"the database could not be read: {exc}"
             return None
+
+    def _waiting(self) -> dict[str, list[tuple[bytes, dict[str, Any]]]] | None:
+        """The events the database could not take yet. None when they cannot be read."""
+        try:
+            days = self._aside.read()
+        except OSError:
+            self.problem = f"{self._aside.file.path.name} could not be read"
+            return None
+        if self._aside.damaged:
+            self.problem = f"{self._aside.file.path.name} holds a damaged line"
+        return days
 
     def _entry(self, day: str) -> dict[str, Any] | None:
         """What the import record says of a day, whatever the database says. The copy in
@@ -1641,6 +1795,7 @@ class Captured:
     def paths(self) -> list[Path]:
         """Every day there is, oldest first, as the path of its day file."""
         found = set(self.events_dir.glob("*.jsonl"))
+        found |= {self.events_dir / f"{day}.jsonl" for day in self._waiting() or {}}
         days = self._ask(Database.days)
         if days is None and database_beside(self.events_dir) is not None:
             # No answer: a day whose old file is gone must not vanish without a word.
@@ -1651,8 +1806,10 @@ class Captured:
         return sorted(found)
 
     def texts(self, path: Path | str) -> list[tuple[str, dict[str, Any] | None]]:
-        """``Database.texts`` for the day a path names."""
-        return self._ask(lambda db: list(db.texts(Path(path).stem))) or []
+        """``Database.texts`` for the day a path names, and what still waits for it."""
+        day = Path(path).stem
+        return [*((raw.decode("utf-8"), ev) for raw, ev in (self._waiting() or {}).get(day, [])),
+                *(self._ask(lambda db: list(db.texts(day))) or [])]
 
     def read(self, path: Path | str) -> tuple[list[dict[str, Any]], int]:
         """``(events, damaged count)`` for one day. ``OSError`` when nothing holds it, or
@@ -1660,12 +1817,16 @@ class Captured:
         day = Path(path).stem
         lines: list[dict[str, Any]] = []
         damaged, missing, entry = 0, None, None
+        aside = self._waiting()
+        if aside is None:
+            self.incomplete.add(day)
+        waits = [ev for _, ev in (aside or {}).get(day, [])]
         try:
             entry = self.imported(day)
             lines, damaged = _lines_after(path, entry["read"]) if entry else read_day(path)
         except OSError as exc:
             missing = exc
-        held = self._ask(lambda db: db.snapshot(day, lines))
+        held = self._ask(lambda db: db.snapshot(day, lines + waits))
         if held is None and entry and entry["read"] and missing is None:
             lines, damaged = read_day(path)     # the database fails: all the file has
         rows, known = held or (DayRows([], {}, {}), Known({}, set(), set()))
@@ -1676,7 +1837,7 @@ class Captured:
         if missing is not None:
             if held is None and self._db is not None:
                 self.incomplete.add(day)        # it may well be in there
-            if rows.empty:
+            if rows.empty and not waits:
                 raise missing
             if not isinstance(missing, FileNotFoundError):
                 self.problem = f"the day file {Path(path).name} could not be read"
@@ -1684,7 +1845,7 @@ class Captured:
         elif entry and entry["read"] and rows.damaged:
             old, known = self._made_up_for(path, entry["read"], day, rows, known)
             lines = old + lines
-        events, more, unsettled = _combine(day, lines, rows, known)
+        events, more, unsettled = _combine(day, lines + waits, rows, known)
         if unsettled:
             self.problem = f"{Path(path).name}: its counts of file saves do not fit those " \
                            "in the database, whose counts were used"
@@ -1693,8 +1854,12 @@ class Captured:
         return events, damaged + more
 
     def stored_size(self, path: Path | str) -> int:
-        """How much of a day the database itself holds."""
-        return self._ask(lambda db: db.day_size(Path(path).stem)) or 0
+        """How much of a day the database itself holds, or is to hold."""
+        day = Path(path).stem
+        return self.waiting_size(day) + (self._ask(lambda db: db.day_size(day)) or 0)
+
+    def waiting_size(self, day: str) -> int:
+        return size_of((self._waiting() or {}).get(day, []))
 
     def size(self, path: Path | str) -> int | None:
         """How big a day is; a different number means the day changed. None when nothing
@@ -1707,11 +1872,13 @@ class Captured:
             return Path(path).stat().st_size
         except OSError:
             day = Path(path).stem
-            size = self._ask(lambda db: db.day_size(day))
-            entry = self.imported(day)
-            if size is not None and entry:
+            waits = self.waiting_size(day)
+            size = self._ask(lambda db: db.day_size(day)) if self._db is not None else 0
+            if size is None:
+                return None
+            if entry := self.imported(day):
                 size += entry["size"] - entry["db_size"]
-            return size or None
+            return size + waits or None
 
 
 def captured_days(events_dir: Path | str) -> list[Path]:

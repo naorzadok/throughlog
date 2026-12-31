@@ -1168,7 +1168,8 @@ def export(setup: Setup, folder: Path) -> Exported:
     Lines from an old file pass the rules of an import. File saves are one line per stretch:
     single saves are no longer known. Never writes over a file. A day the owner deleted is
     left out, and named when its old file is still there; one with something missing or
-    unsettled is named too. Never writes to the database or to ``data/events``."""
+    unsettled is named too. Never changes ``data/events``, nor the database, except that
+    events still waiting for it are stored first."""
     folder = Path(folder)
     if _inside(folder, setup.events):
         raise Refused("Choose a folder outside data/events: the old files stay as they are.")
@@ -1185,6 +1186,13 @@ def export(setup: Setup, folder: Path) -> Exported:
     switched = str(record.get("switched") or "9999")[:10].replace("-", "")
     files = {p.stem: p for p in day_files(setup.events)[0]}
     out = Exported()
+    waiting = store.waiting_beside(setup.database)
+    if waiting.size():
+        with Database(setup.database) as db:
+            db.drain()
+        if waiting.size():
+            out.problems.append("Some events could not be stored in the database yet. They are "
+                                f"only in {waiting.path.name}, not in any file written here.")
     with _reader(setup) as db:
         db._rows("BEGIN")       # one moment for all of it, while the app may be recording
         held = set(db.days())

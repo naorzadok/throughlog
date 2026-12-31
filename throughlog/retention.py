@@ -37,10 +37,11 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 from throughlog import purged, safejson, store
 from throughlog.store import referenced_diffs
@@ -530,9 +531,29 @@ class PurgeOutcome:
     errors: list[str] = field(default_factory=list)
 
 
-def _delete_day(cand: DayCandidate, plan: RetentionPlan, db: store.Database | None) -> None:
+@contextmanager
+def _waiting_out(plan: RetentionPlan, day: str) -> Iterator[int]:
+    """Holds the events that still wait for the database, and lets go of those of ``day``
+    once its deletion ended well. Gives their size."""
+    aside = store.WaitingDays(plan.events_dir)
+    if aside.file is None or not aside.file.size():
+        yield 0
+        return
+    with aside.file.taken() as batch:
+        own = []
+        for raw in batch.lines:
+            ev = store.parse_line(raw)
+            if ev is not None and store.day_of(ev.get("ts_wall")) == day:
+                own.append((raw, ev))
+            else:
+                batch.keep.append(raw)
+        yield store.size_of(own)
+
+
+def _delete_day(cand: DayCandidate, plan: RetentionPlan, db: store.Database | None,
+                waiting: int) -> None:
     """Everything before the day file goes. Raises, and then nothing was deleted."""
-    if _sizes(cand.path, db.day_size(cand.date) if db else 0) != cand.sizes:
+    if _sizes(cand.path, waiting + (db.day_size(cand.date) if db else 0)) != cand.sizes:
         raise ValueError("it changed after the list was made, so it was kept")
     before, record = purged.mark(plan.journal_dir, cand.date, projects=cand.journaled,
                                  unassigned=cand.unassigned, sizes=cand.sizes)
@@ -580,11 +601,12 @@ def apply_retention(plan: RetentionPlan) -> PurgeOutcome:
     try:
         for cand in plan.days:
             try:
-                if db is None:
-                    _delete_day(cand, plan, None)
-                else:
-                    with db.editing():
-                        _delete_day(cand, plan, db)
+                with _waiting_out(plan, cand.date) as waiting:
+                    if db is None:
+                        _delete_day(cand, plan, None, waiting)
+                    else:
+                        with db.editing():
+                            _delete_day(cand, plan, db, waiting)
                 # After the database: a day file that cannot be removed is still whole,
                 # and the next plan lists it again.
                 cand.path.unlink(missing_ok=True)

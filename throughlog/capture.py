@@ -299,7 +299,7 @@ class Supervisor:
         database = stats.get("database") or {}
         if database.get("error") or database.get("lost"):
             errors["database"] = (database["error"] or "working again") + (
-                f" ({database['lost']} events are only in the day files)"
+                f" ({database['lost']} events were lost)"
                 if database["lost"] else "")
         return {
             "alive": alive,

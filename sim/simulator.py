@@ -22,7 +22,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from throughlog.schema import NormalizedEvent          # noqa: E402
 from throughlog.privacy.allowlist import Allowlist      # noqa: E402
 from throughlog.bus import EventBus                      # noqa: E402
-from throughlog.store import DB_NAME, Captured, Database  # noqa: E402
+from throughlog.store import (                      # noqa: E402
+    DB_NAME, Captured, Database, waiting_beside,
+)
 from throughlog.sources.os_focus import (                # noqa: E402
     FocusSessionizer, FocusSample, Window,
 )
@@ -246,6 +248,8 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
     allow = Allowlist(scn.get("allowlist", []), scn.get("remotes", []))
     out = Path(tempfile.mkdtemp(prefix="sal_sim_"))
     try:
+        if scn.get("database") == "damaged":        # until capture has stopped
+            (out / DB_NAME).write_bytes(b"not a database" * 100)
         diff_policy = DiffPolicy(**scn.get("diff_policy", {}))
         # Resolved the same way `config.app_policy_from` does, so a scenario that only
         # says `{"enabled": true}` exercises the *shipped* denylist rather than a
@@ -286,6 +290,12 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
 
         persisted: list[dict] = []
         text = ""
+        if scn.get("database") == "damaged":
+            text = waiting_beside(out / DB_NAME).path.read_text(encoding="utf-8")
+            (out / DB_NAME).unlink()
+            with Database(out / DB_NAME) as db:
+                if problem := db.drain():
+                    return False, [problem]
         with Captured(out / "events") as captured:
             for day in captured.paths():
                 persisted.extend(captured.read(day)[0])

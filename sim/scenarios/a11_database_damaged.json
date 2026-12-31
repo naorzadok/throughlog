@@ -1,0 +1,20 @@
+{
+  "name": "a11_database_damaged",
+  "description": "A11 - the database is damaged all day. Capture goes on, what passed the gate waits in the overflow file without secrets or untracked folders, and once the database works each event is in it once, a repeated delivery included.",
+  "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
+  "database": "damaged",
+  "events": [
+    {"type": "NARRATION", "event_id": "n1", "source": {"kind": "intent", "adapter": "intent_bridge"}, "ts_wall": "2026-06-21T11:00:00+03:00", "payload": {"note": "zebrafish with pwd=cat"}},
+    {"type": "NARRATION", "event_id": "n1", "source": {"kind": "intent", "adapter": "intent_bridge"}, "ts_wall": "2026-06-21T11:00:00+03:00", "payload": {"note": "zebrafish with pwd=cat"}},
+    {"type": "FILE_CHANGE", "event_id": "f1", "source": {"kind": "fs", "adapter": "fs_git"}, "ts_wall": "2026-06-21T11:01:00+03:00", "payload": {"path": "C:/Users/dev/Desktop/projects/throughlog/app.py", "action": "modified"}},
+    {"type": "FILE_CHANGE", "event_id": "f1", "source": {"kind": "fs", "adapter": "fs_git"}, "ts_wall": "2026-06-21T11:01:00+03:00", "payload": {"path": "C:/Users/dev/Desktop/projects/throughlog/app.py", "action": "modified"}},
+    {"type": "FILE_CHANGE", "event_id": "f2", "source": {"kind": "fs", "adapter": "fs_git"}, "ts_wall": "2026-06-21T11:02:00+03:00", "payload": {"path": "C:/Users/dev/private/quokka.txt", "action": "modified"}}
+  ],
+  "expect": {
+    "written": 4,
+    "event_types": {"NARRATION": 1, "FILE_CHANGE": 1},
+    "action_counts": {"modified": 1},
+    "persisted_present": ["zebrafish", "[REDACTED:kv_secret]"],
+    "persisted_absent": ["pwd=cat", "quokka"]
+  }
+}

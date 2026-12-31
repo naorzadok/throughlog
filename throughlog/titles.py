@@ -34,6 +34,7 @@ from throughlog import safejson, store
 from throughlog.categorize import title_rule
 from throughlog.privacy import titles
 from throughlog.store import Database, StoreError
+from throughlog.waiting import Waiting
 
 KEEP_DAYS = 7
 EVERY = timedelta(days=1)
@@ -275,6 +276,22 @@ class _Cleaner:
             self.out.unreadable += damaged
         return settled
 
+    # -- events waiting for the database -------------------------------------- #
+    def waiting(self, file: Waiting) -> None:
+        def new(raw: bytes) -> bytes | None:
+            ev = store.parse_line(raw)
+            bare = self.cleaned(ev, _day_end(store.day_of(ev.get("ts_wall")))) if ev else None
+            if bare is None:
+                return None
+            self._count(bare)
+            return json.dumps(bare, ensure_ascii=False,
+                              separators=(",", ":")).encode("utf-8", "replace")
+        try:
+            file.change(new)
+        except OSError as exc:
+            self.out.problems.append(
+                f"{file.path.name}: {exc.strerror or str(exc) or type(exc).__name__}")
+
     # -- database ----------------------------------------------------------- #
     def database_day(self, db: Database, day: str) -> bool:
         """True when something was changed. Judged outside the transaction, which would
@@ -390,6 +407,8 @@ def _clean(data_dir: Path, journal_dir: Path, now: datetime, everything: bool) -
 
     unfinished = False
     beside = store.database_beside(events_dir)
+    if beside is not None:              # before the database, which these move into
+        worker.waiting(store.waiting_beside(beside))
     if beside is not None and beside.exists():
         db = Database(beside)
         try:

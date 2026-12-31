@@ -148,10 +148,12 @@ class Repairs(Case):
         db._pending.extend(events)
         with mock.patch.object(store.Database, "_put_event", staticmethod(put)):
             self.assertFalse(db.flush())
-            self.assertTrue(db.flush())
+            self.assertFalse(db.flush())        # one goes on waiting in the file
         self.assertEqual([e["payload"]["anchor"] for e in db.events()], ["window 1", "window 3"])
         self.assertIn("git", db.source_health())
-        self.assertEqual(db.health()["lost"], 1)
+        health = db.health()
+        self.assertEqual((health["pending"], health["lost"]), (0, 0))
+        self.assertGreater(health["waiting"], 0)
 
     def test_a_damaged_record_does_not_block_what_comes_after(self) -> None:
         with self.db() as db:
