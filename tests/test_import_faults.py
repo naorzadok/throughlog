@@ -655,6 +655,79 @@ class GoingBack(Faults):
                                 for e in self.lines(done)), [("app.py", 1), ("other.py", 1)])
         self.assertIn("different event", "".join(done.problems))
 
+    TWO = [save(1, 0), save(2, 5), save(3, 9000), save(4, 9005)]
+    BUILT = [save(n, 20 + n, f"{REPO}/build/{n}.o", generated=True) for n in (6, 7)]
+
+    def copy_after_forgetting(self, events: list[dict], *texts: str) -> None:
+        """Import, export, forget, and put the exported copy where the old file was."""
+        for name in ("copy", "back"):
+            shutil.rmtree(self.dir / name, ignore_errors=True)
+        self.day_file(events)
+        self.run_import()
+        self.file.unlink()
+        done = importer.export(self.setup(), self.dir / "copy")
+        self.assertEqual(forget.apply_forget(self.events_dir, forget.Criteria(texts=texts)).errors,
+                         [])
+        shutil.copy(done.written[0], self.file)
+
+    def test_what_was_forgotten_stays_out_of_an_earlier_export(self) -> None:
+        for name, events, text in (("two stretches", self.TWO, "app.py"),
+                                   ("one stretch", self.TWO[:2], "app.py"),
+                                   ("folder", self.BUILT, "build")):
+            for how in ("export", "import"):
+                with self.subTest(name, how=how):
+                    self.copy_after_forgetting([focus(1, 9100), *events], text)
+                    self.assertEqual([e["event_id"] for e in self.read()[0]], ["focus-1"])
+                    if how == "export":
+                        done = self.back([focus(1, 9100)], written=[DAY])
+                        self.assertEqual(done.problems, [])
+                    else:
+                        (self.dir / store.IMPORT_RECORD).unlink()
+                        day = self.one(self.run_import())
+                        self.assertEqual((day.problem, day.clash_lines), ("", []))
+                        self.assertEqual(day.differences["forgotten"], len(self.lines_of(events)))
+                    with self.db() as db:
+                        rows = db.day_rows(DAY)
+                    self.assertEqual((len(rows.events), rows.files, rows.folders), (1, {}, {}))
+                    self.start_over()
+
+    def lines_of(self, events: list[dict]) -> list[int]:
+        return [1, 2] if events is self.TWO else [1]
+
+    def test_a_folder_forgotten_and_built_again_is_exported_right(self) -> None:
+        again = [save(n, 100 + n, f"{REPO}/build/{n}.o", generated=True) for n in (8, 9, 10)]
+        self.copy_after_forgetting([focus(1), *self.BUILT], "build")
+        self.stored(again)
+        self.assertEqual(self.back([focus(1), *again], written=[DAY]).problems, [])
+        # The newer copy, over the same database: read, exported and imported once more.
+        shutil.copy(self.dir / "back" / self.file.name, self.file)
+        self.assertEqual([save_count(e["payload"]) for e in self.read()[0]], [1, 3])
+        self.assertEqual(self.back([focus(1), *again], written=[DAY], name="b2").problems, [])
+        (self.dir / store.IMPORT_RECORD).unlink()
+        self.assertEqual(self.one(self.run_import()).problem, "")
+        with self.db() as db:
+            self.assertEqual([r.saves for r in db.day_rows(DAY).folders.values()], [3])
+
+    def test_an_import_does_not_call_forgotten_saves_a_clash(self) -> None:
+        self.day_file([focus(1), *self.BUSY])
+        self.run_import()
+        self.forget_without_the_file(forget.Criteria(texts=("app.py", "build")))
+        (self.dir / store.IMPORT_RECORD).unlink()
+        seen = self.one(importer.preview(self.setup()))
+        result = self.run_import()
+        day = self.one(result)
+        self.assertEqual(seen, day)
+        self.assertEqual((day.problem, day.clash_lines, day.differences["clashes"],
+                          day.differences["gone"] + day.differences["forgotten"], day.known),
+                         ("", [], 0, 5, 3))
+        said = "\n".join(importer.sentences(result, done=True))
+        self.assertIn("forgotten or lost", said)
+        self.assertNotIn("different event", said)
+        entry = importer.read_record(self.dir)["days"][DAY]
+        self.assertNotIn("clashes", entry["differences"])
+        # The marks of their stretches show they were forgotten, so the file may go.
+        self.assertEqual(importer.old_files(self.setup()).days, [self.file])
+
     def test_a_deleted_day_whose_old_file_is_still_there_is_named(self) -> None:
         for n, held in enumerate((False, True)):
             with self.subTest(held):
@@ -1076,7 +1149,7 @@ class WholeEvent(OnlyGoodCopy):
         other = self.events_dir / "20260625.jsonl"
         for ev, clashes in ((save(1, 0), 0), (save(1, 86400), 1)):
             with self.subTest(clashes):
-                self.day_file([save(1, 0), save(2, 5)])
+                self.day_file([save(1, 0), save(2, 5, f"{REPO}/other.py")])
                 other.write_text(json.dumps(captured([ev])[0]) + "\n", "utf-8")
                 result = self.run_import()
                 self.assertEqual(self.one(result).clash_lines, [])

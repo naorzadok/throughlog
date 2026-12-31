@@ -56,6 +56,7 @@ DIFFERENCES = {
     "clipboard": "were clipboard events, which are no longer kept",
     "forgotten": "were deleted with 'tl forget' and stay deleted",
     "repeats": "were the same event twice",
+    "gone": "were file saves counted before, but forgotten or lost since, and stay out",
     "clashes": "have the id of a different event and are only in the old file",
     "elsewhere": "are already stored under another day",
     "saves": "were file saves, now stored as a count and times per file",
@@ -384,7 +385,8 @@ class _Counted:
 
 def _compare_saves(db: Database, ready: _Prepared, what: list[str],
                    before: store.DayRows) -> None:
-    """A save whose id was already counted must be one the database counts, or it clashes."""
+    """A save whose id was already counted must be one the database counts, or it clashes.
+    One that no record accounts for was forgotten or lost, and its fate is ``gone``."""
     at = [i for i, fate in enumerate(what)
           if fate == "known" and store.is_countable_save(ready.lines[i].event)
           and store.summary_of(ready.lines[i].event) is None]
@@ -397,8 +399,32 @@ def _compare_saves(db: Database, ready: _Prepared, what: list[str],
             if counted.days.get(ready.lines[i].mark, ready.result.day) != ready.result.day:
                 raise CheckFailed(store.DAMAGED_DAY)
             continue                    # its times are lost; ``_file_is_held`` keeps the file
-        if found != "held":
+        if found == "gone":
+            what[i] = "gone"
+        elif found != "held":
             ready.clashes.add(i)
+
+
+def _forgotten_saves(db: Database, ready: _Prepared, gone: list[int]) -> set[int]:
+    """Which of these ``gone`` saves were forgotten for certain: ``forget`` keeps a mark of
+    each stretch of saves, and of each build folder, it removes."""
+    day = ready.result.day
+    marks: dict[bytes, list[int]] = {}
+    files: dict[str, list[int]] = {}
+    for i in gone:
+        ev = ready.lines[i].event
+        if (folder := store.folder_of(ev)) is None:
+            files.setdefault(store._text(ev["payload"]["path"]), []).append(i)
+        else:
+            one = store.folder_event(day, folder, store.FolderRow(1, "", ""))
+            marks.setdefault(store.fingerprint(one), []).append(i)
+    for path, at in files.items():
+        row = store._merge_file(None, [ready.lines[i].event for i in at])
+        for span, one in zip(row.spans, store.file_events(day, path, row)):
+            marks[store.fingerprint(one)] = [
+                i for i in at if store._covers(span, store.save_span(ready.lines[i].event))]
+    found = _present(db, "forgotten", list(marks))
+    return {i for mark, at in marks.items() if mark in found for i in at}
 
 
 def _settle_saves(db: Database, ready: _Prepared, what: list[str], rows: store.DayRows,
@@ -1334,10 +1360,14 @@ def _not_held(db: Database, path: Path, entry: dict[str, Any], setup: Setup) -> 
             got = held.get(eid)
             if got is None or not _is_held(ready, i, got):
                 return "an event in the database is not what the file says"
+        gone = [i for i, fate in enumerate(what) if fate == "gone"]
+        if set(gone) - _forgotten_saves(db, ready, gone):
+            return ("the database no longer holds some file saves in it: forgotten or lost. If "
+                    "you forgot them, delete this file yourself")
         files: dict[str, dict[bytes, int]] = {}
         folders: dict[str, dict[bytes, str]] = {}
         for i, ((mark, ev, _), fate) in enumerate(zip(ready.lines, what)):
-            if fate == "forgotten" or not store.is_countable_save(ev):
+            if fate in ("forgotten", "gone") or not store.is_countable_save(ev):
                 continue
             if (one := store.summary_of(ev)) is not None:
                 row = (rows.folders if one.folder else rows.files).get(one.name)

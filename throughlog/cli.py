@@ -1015,6 +1015,8 @@ def _import_export(setup: Any, args: argparse.Namespace) -> int:
           "What is recorded from now on is not in this copy, so quit ThroughLog before the "
           "export you use. ThroughLog does not remove old window titles from the copy or delete "
           "it: that is up to you.")
+    print("[tl] A copy you make before a 'tl forget' still holds what you forget. Make a new "
+          "one afterwards, and delete the earlier one.")
     if done.left_out:
         print(f"[tl] Left out, because you deleted them: "
               f"{', '.join(_label(d) for d in done.left_out)}.")
