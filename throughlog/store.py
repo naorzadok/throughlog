@@ -1683,7 +1683,9 @@ class Captured:
       read. Its old lines may hold titles the import left out. This needs both the import
       record and the database's own mark; without either, the whole file is read. So it is
       when the database fails, and its old lines make up for damaged records.
-    - A database that cannot be used leaves the day files alone, and ``problem`` says so.
+    - A database that is there but gives no answer leaves the day files alone, and
+      ``problem`` says so. No day is whole then, however whole its file: what is recorded
+      now goes to the database only.
     - A day neither place gives back whole is in ``incomplete``. What is read of it is
       still returned, but must not replace anything written from the whole day.
 
@@ -1755,7 +1757,7 @@ class Captured:
     def _what_is_short(self, path: Path | str, day: str, answered: bool) -> str:
         """Why a day file that is read without the imported part may be less than what was
         captured, or "": its old file was deleted after the import, and what is there came
-        later. Without any import record only a database that does not answer
+        later, or the day went on in a database that is lost now. Without any import record only a database that does not answer
         (``answered``) leaves that open; one that does has shown what it holds."""
         if database_beside(self.events_dir) is None:
             return ""
@@ -1765,8 +1767,9 @@ class Captured:
             return "" if answered or not self._record_lost else (
                 f"{IMPORT_RECORD} cannot be read either, so {name} may be only a part of "
                 "its day")
+        went_on = day >= str(self._record.get("switched") or "9999")[:10].replace("-", "")
         try:
-            whole = not entry.get("file_deleted") and \
+            whole = not entry.get("file_deleted") and not went_on and \
                 Path(path).stat().st_size >= entry["size"]
         except OSError:
             whole = False
@@ -1857,9 +1860,9 @@ class Captured:
             if short := self._what_is_short(path, day, held is not None):
                 self.incomplete.add(day)
                 self.problem = f"{self.problem}. {short}" if self.problem else short
+        if held is None and self._db is not None:
+            self.incomplete.add(day)            # there may well be more in there
         if missing is not None:
-            if held is None and self._db is not None:
-                self.incomplete.add(day)        # it may well be in there
             if rows.empty and not waits:
                 raise missing
             if not isinstance(missing, FileNotFoundError):

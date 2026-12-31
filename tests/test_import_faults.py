@@ -531,17 +531,21 @@ class GoingBack(Faults):
             self.assertIn("2026-06-24 is not complete", done.problems[0])
             self.run_import()
 
-    def test_a_file_deleted_before_any_import_is_named(self) -> None:
+    def test_days_without_an_old_file_are_named_as_just_that(self) -> None:
+        """Nothing tells a day recorded in the database alone from one whose old file
+        somebody deleted, so neither may be claimed."""
         self.stored([focus(3, 9)])
-        self.assertIn("2026-06-24 is not complete",
-                      "".join(self.back([focus(3, 9)], written=[DAY]).problems))
+        done = self.back([focus(3, 9)], written=[DAY])
+        self.assertEqual(done.problems, [])
+        self.assertEqual(done.no_old_file, [DAY])
 
     def test_a_day_that_never_had_an_old_file_is_not_suspicious(self) -> None:
         early = [focus(11, -4 * 86400)]
         self.day_of(OTHER, early)
         self.run_import(now=datetime.fromisoformat(at(-4 * 86400)))
         self.stored([focus(3, 9)])
-        self.assertEqual(self.back([*early, focus(3, 9)], written=[DAY]).problems, [])
+        done = self.back([*early, focus(3, 9)], written=[DAY])
+        self.assertEqual((done.problems, done.no_old_file), ([], [DAY]))
 
     def test_counted_saves_whose_record_is_missing_are_left_out_and_named(self) -> None:
         other = save(2, 20, f"{REPO}/other.py")

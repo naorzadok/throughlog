@@ -1020,6 +1020,12 @@ def _import_export(setup: Any, args: argparse.Namespace) -> int:
     if done.left_out:
         print(f"[tl] Left out, because you deleted them: "
               f"{', '.join(_label(d) for d in done.left_out)}.")
+    if days := done.no_old_file:
+        which = _label(days[0]) if len(days) == 1 else \
+            f"{len(days)} days between {_label(days[0])} and {_label(days[-1])}"
+        print(f"[tl] There is no old file for {which}. ThroughLog now records in the database "
+              "only, so that is usual, and what the database has is in the copy. If you deleted "
+              "an old file before it was imported, what only that file had is missing.")
     for problem in done.problems:
         print(f"[tl] {problem}")
     return 1 if done.problems else 0

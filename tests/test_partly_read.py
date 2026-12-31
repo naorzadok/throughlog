@@ -6,7 +6,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
-from datetime import date
+from datetime import date, datetime
 from unittest import mock
 
 from tests.test_database import DAY, focus
@@ -167,6 +167,51 @@ class TheDayDecides(PartlyRead):
         self.go(redo=True)
         for name in ("daily.md", "executive_summary.md"):
             self.assertEqual((self.journal / name).read_text("utf-8"), "before")
+
+
+class DatabaseAlone(PartlyRead):
+    """What is recorded now is in the database only, so an old file that is whole says
+    nothing about the rest of its day."""
+
+    def reading(self) -> tuple[list[str], set[str], str]:
+        with store.Captured(self.events_dir) as captured:
+            events, _ = captured.read(self.file)
+            return sorted(e["event_id"] for e in events), captured.incomplete, captured.problem
+
+    def test_a_day_nobody_imported_is_not_whole_without_an_answer(self) -> None:
+        self.day_file([window(1, 0, "throughlog one")])
+        self.stored([window(2, 5, "throughlog two")])
+        self.assertEqual(self.reading()[1:], (set(), ""))
+        self.go()
+        before = self.written()
+        self.append(window(3, 9, "throughlog three"))
+        with self.unreadable():
+            ids, incomplete, problem = self.reading()
+            self.assertEqual((ids, incomplete), (["focus-1", "focus-3"], {DAY}))
+            self.assertIn("database", problem)
+            self.go()
+        self.assertEqual(self.written(), before)
+
+    def test_neither_is_an_imported_one(self) -> None:
+        self.day_file([window(1, 0, "throughlog one")])
+        self.run_import()
+        self.stored([window(2, 5, "throughlog two")])
+        with self.unreadable():
+            self.assertEqual(self.reading()[1], {DAY})
+
+    def test_the_day_of_the_import_keeps_its_entry_when_the_database_is_lost(self) -> None:
+        self.day_file([window(1, 0, "throughlog one")])
+        self.run_import(now=datetime.fromisoformat(f"{LABEL}T12:00:00+03:00"))
+        self.stored([window(2, 5, "throughlog two")])
+        self.go()
+        before = self.written()
+        for p in self.dir.glob("throughlog.db*"):
+            p.unlink()
+        self.assertEqual(self.reading()[1], {DAY})
+        self.db().close()                       # capture starts a new one
+        self.assertEqual(self.reading()[1], {DAY})
+        self.go()
+        self.assertEqual(self.written(), before)
 
 
 class RecordDamaged(PartlyRead):

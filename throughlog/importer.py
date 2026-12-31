@@ -987,6 +987,8 @@ class Exported:
     written: list[Path] = field(default_factory=list)
     left_out: list[str] = field(default_factory=list)   # deleted days with something left
     problems: list[str] = field(default_factory=list)   # days to look at, in words
+    # Days with no old file and no import: usual now, but a deleted file looks the same.
+    no_old_file: list[str] = field(default_factory=list)
 
 
 def _written_together(db: Database, setup: Setup, day: str, path: Path | None,
@@ -1192,7 +1194,9 @@ def export(setup: Setup, folder: Path) -> Exported:
     Lines from an old file pass the rules of an import. File saves are one line per stretch:
     single saves are no longer known. Never writes over a file. A day the owner deleted is
     left out, and named when its old file is still there; one with something missing or
-    unsettled is named too. Never changes ``data/events``, nor the database, except that
+    unsettled is named too. Days that only the database ever had cannot be told from days
+    whose old file was deleted before an import, so ``no_old_file`` lists them without
+    calling them incomplete. Never changes ``data/events``, nor the database, except that
     events still waiting for it are stored first."""
     folder = Path(folder)
     if _inside(folder, setup.events):
@@ -1206,8 +1210,6 @@ def export(setup: Setup, folder: Path) -> Exported:
                       "choose an empty folder.")
     record = _best_record(setup)
     entries, unverified = _days(record), record.get("unverified") or {}
-    # Later days need not have had an old file, so one that is not there says nothing.
-    switched = str(record.get("switched") or "9999")[:10].replace("-", "")
     files = {p.stem: p for p in day_files(setup.events)[0]}
     out = Exported()
     waiting = store.waiting_beside(setup.database)
@@ -1234,12 +1236,13 @@ def export(setup: Setup, folder: Path) -> Exported:
                 out.problems.append(f"{_label(day)} could not be written ({_words(exc)}). Keep "
                                     "the database and its old file.")
                 continue
-            if path is None and (day in unverified or
-                                 (day <= switched and not db.is_imported(day))):
+            if path is None and day in unverified:
                 why.append("its old file is gone and was not imported, so what only that file "
                            "had is missing")
             elif db.is_imported(day):
                 why += _only_in_old_file(entries.get(day), path)
+            elif path is None:
+                out.no_old_file.append(day)
             if why:
                 out.problems.append(f"{_label(day)} is not complete: {'; '.join(why)}.")
             if gone:

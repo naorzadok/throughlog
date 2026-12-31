@@ -685,6 +685,13 @@ class Command(Importing):
         code, text = self.tl("--export", str(self.dir / "again"))
         self.assertEqual((code, "2026-06-24" in text), (1, True), text)
 
+    def test_going_back_does_not_call_a_day_of_the_database_alone_incomplete(self) -> None:
+        self.stored([focus(3, 9)])
+        code, text = self.tl("--export", str(self.dir / "back"))
+        self.assertEqual((code, "1 days written" in text), (0, True), text)
+        self.assertIn("There is no old file for 2026-06-24.", text)
+        self.assertNotIn("not complete", text)
+
     def test_going_back_names_what_was_forgotten_or_deleted_and_exits_1(self) -> None:
         self.day_file([save(1), save(2, 5)])
         self.tl("--yes")
