@@ -156,7 +156,7 @@ class Complete(Importing):
     def test_an_event_held_under_another_day_stays_there(self) -> None:
         self.stored([focus(1)])
         other = self.events_dir / "20260620.jsonl"
-        other.write_text(json.dumps(focus(1)) + "\n", "utf-8")
+        other.write_text(json.dumps(captured([focus(1)])[0]) + "\n", "utf-8")
         day = self.one(self.run_import(), "20260620")
         self.assertEqual((day.differences["elsewhere"], day.problem), (1, ""))
         with self.db() as db:

@@ -7,16 +7,19 @@ import contextlib
 import json
 import shutil
 import sqlite3
+import time
 import unittest
 from datetime import date, datetime
 from unittest import mock
 
 from tests.test_database import DAY, REPO, at, focus, save
-from tests.test_import import PROJECTS, Importing, no_id, window
+from tests.test_import import KEY, PROJECTS, Importing, captured, no_id, window
 from tests.test_store_reading import plain
 
-from throughlog import cli, daystatus, forget, importer, purged, retention, store, synthesize
+from throughlog import (cli, daystatus, forget, importer, purged, retention, store, synthesize,
+                        titles)
 from throughlog.privacy import gate
+from throughlog.privacy.app_policy import AppPolicy
 from throughlog.timeline import save_count
 
 LABEL = "2026-06-24"
@@ -464,6 +467,166 @@ class RecordNotSaved(Faults):
             result = self.run_import()
         self.assertEqual([d.day for d in result.failed], [DAY])
         self.assertIn("import record", "\n".join(importer.sentences(result, done=True)))
+
+
+class WholeEvent(OnlyGoodCopy):
+    """Not only the ids: everything an old line says must be in the database."""
+
+    def change(self, eid: str, **fields: object) -> None:
+        with self.db() as db, db.editing():
+            row, _, ev = next(r for r in db.day_rows(DAY).events if r[1] == eid)
+            db.replace_events([(row, ev, {**ev, **fields})])
+
+    def assertGone(self, **kw) -> None:
+        found = importer.old_files(self.setup(**kw))
+        self.assertEqual((found.days, found.kept), ([self.file], {}))
+        self.assertEqual(importer.delete_old(self.setup(**kw), found.days), ([self.file], []))
+
+    def test_a_record_that_says_something_else_blocks_deletion(self) -> None:
+        for what in ({"payload": {}},
+                     {"payload": {"anchor": "throughlog 1", "process": "editor.exe",
+                                  "duration_sec": 5}},
+                     {"payload": {"anchor": "throughlog one", "process": "editor.exe",
+                                  "duration_sec": 4}},
+                     {"payload": {"process": "editor.exe"}},
+                     {"ts_wall": at(1)}, {"trust": "low"}, {"recv_ts": "2099-01-01T00:00:00+00:00"},
+                     {"source": {}}, {"privacy": {"redactions": ["secret"]}}):
+            with self.subTest(what):
+                self.imported()
+                self.change("focus-1", **what)
+                self.assertKept()
+                for p in [*self.dir.glob("throughlog.db*"),
+                          *self.dir.rglob("import_record.json")]:
+                    p.unlink()
+
+    def test_a_file_record_with_other_actions_or_another_last_save_blocks_it(self) -> None:
+        for text in ("UPDATE file_days SET spans = replace(spans, 'modified', 'deleted')",
+                     "UPDATE file_days SET last_event = replace(last_event, 'modified', 'x')"):
+            with self.subTest(text):
+                self.imported()
+                self.sql(text)
+                self.assertKept()
+                for p in [*self.dir.glob("throughlog.db*"),
+                          *self.dir.rglob("import_record.json")]:
+                    p.unlink()
+
+    def test_what_was_left_out_on_purpose_does_not_block_it(self) -> None:
+        denied = window(6, 25, "throughlog vault", process="vault.exe")
+        behind = window(7, 26, "throughlog front", satellites=[
+            {"title": "Holiday plans", "process": "browser.exe"},
+            {"title": "throughlog docs", "process": "browser.exe"}])
+        self.day_file([window(1, 0, "Holiday plans"), no_id(window(2, 5, "Holiday plans")),
+                       window(3, 9, f"throughlog {KEY}"), save(4, 12), save(5, 14), denied,
+                       behind, no_id(focus(8, 30))])
+        policy = AppPolicy(enabled=True, processes=frozenset({"vault"}))
+        self.assertEqual(self.one(self.run_import(app_policy=policy)).problem, "")
+        time.sleep(0.01)                                # another moment of removing secrets
+        self.assertGone(app_policy=policy)
+
+    def test_rules_that_became_stricter_since_do_not_block_it(self) -> None:
+        self.day_file([window(1, 0, "Holiday plans"),
+                       window(2, 5, "throughlog vault", process="vault.exe")])
+        self.run_import(now=datetime.fromisoformat(at(60)))     # recent: the title came along
+        self.assertIn("Holiday", self.raw_text())
+        self.assertGone(app_policy=AppPolicy(enabled=True, processes=frozenset({"vault"})))
+
+    def test_titles_cleaned_later_do_not_block_it(self) -> None:
+        self.day_file([window(1, 0, "Holiday plans")])
+        self.run_import(now=datetime.fromisoformat(at(60)))
+        with self.db() as db, db.editing():
+            row, _, ev = db.day_rows(DAY).events[0]
+            new = titles._Cleaner(PROJECTS, None).cleaned(ev, None)
+            db.replace_events([(row, ev, new)])
+        self.assertNotIn("Holiday", json.dumps(self.held()))
+        self.assertGone()
+
+    def test_copies_of_one_event_do_not_block_it(self) -> None:
+        shell = focus(1, 0, type="SHELL_COMMAND", payload={"cmdline": "make", "duration_sec": 60})
+        done = {**shell, "recv_ts": at(200),
+                "payload": {"cmdline": "make", "duration_sec": 180, "ended": True}}
+        again = {**focus(2, 5), "recv_ts": at(400), "clock_offset_sec": 1.5}
+        self.day_file([shell, done, focus(2, 5), again])
+        day = self.one(self.run_import())
+        self.assertEqual((day.problem, day.differences["repeats"], day.differences["clashes"]),
+                         ("", 2, 0))
+        self.assertGone()
+
+    def test_an_earlier_delivery_in_the_database_does_not_block_it(self) -> None:
+        late = {**window(1, 0, "throughlog one"), "recv_ts": at(900)}
+        self.day_file([late, focus(2, 5)])
+        self.stored([{**late, "recv_ts": at(1), "clock_offset_sec": 2.0}])
+        self.assertEqual(self.one(self.run_import()).problem, "")
+        self.assertGone()
+
+    def test_a_title_of_a_project_missing_from_the_database_blocks_deletion(self) -> None:
+        plans = window(1, 0, "Holiday plans", satellites=[
+            {"title": "Holiday map", "process": "browser.exe"}])
+        self.day_file([plans])
+        self.run_import()
+        listed = [*PROJECTS, {"id": "trip", "name": "trip", "status": "active",
+                              "signals": {"keywords": ["holiday"]}}]
+        found = importer.old_files(self.setup(projects=listed))
+        self.assertIn("database", found.kept[self.file.name])   # only the file has it now
+        self.assertGone()
+
+    def test_exported_lines_are_compared_by_action_too(self) -> None:
+        self.day_file([save(2, 5), save(3, 8)])
+        self.run_import(now=datetime.fromisoformat(at(0)))
+        out = self.dir / "back"
+        importer.export(self.setup(), out)
+        shutil.copyfile(out / self.file.name, self.file)
+        self.run_import()
+        self.assertEqual(importer.old_files(self.setup()).days, [self.file])
+        self.sql("UPDATE file_days SET spans = replace(spans, 'modified', 'deleted')")
+        self.assertKept()
+
+    def test_two_events_under_one_id_are_named_and_their_file_stays(self) -> None:
+        for first, second in ((window(1, 0, "throughlog one"), window(1, 5, "throughlog two")),
+                              (save(1, 0), save(1, 9, "~/work/throughlog/other.py"))):
+            with self.subTest(first["type"]):
+                self.day_file([first, second, focus(3, 20)])
+                seen = self.one(importer.preview(self.setup()))
+                result = self.run_import()
+                day = self.one(result)
+                self.assertEqual(seen, day)
+                self.assertEqual((day.problem, day.differences["clashes"],
+                                  day.differences["repeats"], day.clash_lines), ("", 1, 0, [2]))
+                text = "\n".join(importer.sentences(result, done=True))
+                self.assertIn(f"{DAY}: line 2 ", text)
+                self.assertNotIn("throughlog two", text)
+                found = importer.old_files(self.setup())
+                self.assertEqual(found.days, [])
+                self.assertIn("one id", found.kept[self.file.name])
+                self.assertEqual(importer.delete_old(self.setup(), [self.file])[0], [])
+                for p in [*self.dir.glob("throughlog.db*"),
+                          *self.dir.rglob("import_record.json")]:
+                    p.unlink()
+
+    def test_the_same_goes_for_two_day_files(self) -> None:
+        self.day_file([focus(1)])
+        other = self.events_dir / "20260625.jsonl"
+        for ev, clashes in ((focus(1), 0), (window(1, 0, "throughlog two"), 1)):
+            other.write_text(json.dumps(captured([ev])[0]) + "\n", "utf-8")
+            result = self.run_import()
+            self.assertEqual(self.one(result, "20260625").differences["clashes"], clashes)
+            self.assertEqual(other in importer.old_files(self.setup()).days, not clashes)
+
+    def test_a_wrong_record_fails_the_day_at_the_import(self) -> None:
+        self.day_file([window(1, 0, "throughlog one"), focus(2, 5)])
+        self.stored([{**window(1, 0, "throughlog one"), "payload": {}}])
+        self.assertIn("different", self.one(self.run_import()).problem)
+        with store.Captured(self.events_dir) as captured_days:
+            self.assertIsNone(captured_days.imported(DAY))
+
+    def test_a_wrong_file_record_does_too(self) -> None:
+        self.day_file([save(1, 0), save(2, 5)])
+        real = store._merge_file
+        with mock.patch.object(store.Database, "_put_file", staticmethod(
+                lambda conn, day, path, saves: conn.execute(
+                    "INSERT OR REPLACE INTO file_days VALUES (?, ?, ?, ?, ?)",
+                    (day, path, (row := real(None, saves)).saves, store._dump(row.spans),
+                     store._dump({**row.last, "payload": {}}))))):
+            self.assertIn("file", self.one(self.run_import()).problem)
 
 
 if __name__ == "__main__":
