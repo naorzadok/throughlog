@@ -19,13 +19,14 @@ from throughlog import cli, daystatus, importer, oldtime, purged, retention, sto
 
 
 class PartlyRead(Faults):
-    def go(self, *, catch_up: bool = False, **options) -> synthesize.SynthesisRun:
+    def go(self, *, catch_up: bool = False, client=None, rebuild: set[str] | None = None,
+           **options) -> synthesize.SynthesisRun:
         """One run over the day, as the command does it."""
         partial: set[str] = set()
         sizes = daystatus.day_sizes([self.file])
         events = cli.gather_events([self.file], partial)
-        return cli.run_pipeline(events, PROJECTS, journal_dir=self.journal, client=None,
-                                sources=[self.file],
+        return cli.run_pipeline(events, PROJECTS, journal_dir=self.journal, client=client,
+                                sources=[self.file], rebuild=rebuild,
                                 today="2026-06-25", incomplete=partial, day_sizes=sizes,
                                 catch_up=catch_up, options=synthesize.SynthesisOptions(**options))
 
@@ -227,8 +228,19 @@ class LostDatabase(PartlyRead):
         for p in self.dir.glob("throughlog.db*"):
             p.unlink()
 
+    def start_again(self) -> None:
+        self.lose()
+        for path in [*self.journal.rglob("*.*")]:
+            if path.is_file():
+                path.unlink()
+
     def text(self) -> str:
         return "".join(self.written().values())
+
+    def owed(self) -> list[str]:
+        from throughlog import catchup
+        return catchup.owed(daystatus.load(self.journal), daystatus.day_sizes([self.file]),
+                            has_model=False, writes_entries=True)
 
     def assertKept(self, **how) -> None:
         """An ordinary run leaves the day as it was, twice, and names it."""
@@ -479,12 +491,6 @@ class CutOff(LostDatabase):
     def archive(self) -> str:
         return "".join(p.read_text("utf-8") for p in self.journal.rglob("archive.md"))
 
-    def start_again(self) -> None:
-        self.lose()
-        for path in [*self.journal.rglob("*.*")]:
-            if path.is_file():
-                path.unlink()
-
     def test_a_day_that_grew_then_an_older_copy_is_put_back(self) -> None:
         self.stored([self.MORNING])
         self.go()
@@ -515,11 +521,6 @@ class CutOff(LostDatabase):
                     self.assertEqual(self.record()["reason"], daystatus.NO_MODEL)
                     self.assertEqual(self.owed(), [])
                     self.start_again()
-
-    def owed(self) -> list[str]:
-        from throughlog import catchup
-        return catchup.owed(daystatus.load(self.journal), daystatus.day_sizes([self.file]),
-                            has_model=False, writes_entries=True)
 
     def test_what_is_said_of_a_day_that_waits(self) -> None:
         self.stored([self.MORNING])
@@ -563,7 +564,10 @@ class CutOff(LostDatabase):
                 self.assertRaises(Killed):
             self.command("synthesize", "--date", DAY, "--rebuild-partial", answer="y")
         self.assertNotIn("throughlog morning", self.text())
-        self.assertWritten("throughlog noon")
+        self.assertKept()                       # only the owner may finish it
+        self.command("synthesize", "--date", DAY, "--rebuild-partial", answer="y")
+        self.assertEqual(self.go().partial, [])
+        self.assertIn("throughlog noon", self.text())
         self.cut(redo=True)
         self.lose()
         self.stored([self.EVENING])
@@ -598,6 +602,152 @@ class CutOff(LostDatabase):
             self.go()
         self.assertEqual(daystatus.load(self.journal)[OTHER]["size"], 2)
         self.assertEqual(self.record()["status"], daystatus.FACTS_ONLY)
+
+
+class RebuildCutOff(LostDatabase):
+    """The owner had a day written again from a part and the run was killed. What it did not
+    reach is still the only copy, so no later run may finish it without being asked."""
+    BEFORE = [LostDatabase.MORNING, window(4, 1, "bracket morning")]
+    LATER = [LostDatabase.NOON, window(5, 6, "bracket noon")]
+    WHOLE = {"bracket": "bracket morning", "throughlog": "throughlog morning"}
+    POINTS = ("before the first archive", "between the projects", "after both")
+
+    def archives(self) -> dict[str, str]:
+        return {pid: (self.journal / f"project_{pid}" / "archive.md").read_text("utf-8")
+                for pid in self.WHOLE}
+
+    def killed(self, point: str, run) -> None:
+        real = synthesize._project_archive
+        done = []
+
+        def second(*args, **kw):
+            if done:
+                raise Killed
+            done.append(1)
+            return real(*args, **kw)
+        where, how = {
+            "before the first archive": ("_empty_sections", Killed),
+            "between the projects": ("_project_archive", second),
+            "after both": ("_record_day_statuses", Killed)}[point]
+        with mock.patch.object(synthesize, where, side_effect=how), \
+                self.assertRaises(Killed):
+            run()
+
+    def rebuild(self) -> tuple[int, str]:
+        return self.command("synthesize", "--date", DAY, "--rebuild-partial", answer="y")
+
+    def lost_and_cut(self, point: str) -> bytes:
+        """The original database, after a rebuild without it was killed at ``point``."""
+        self.stored(self.BEFORE)
+        self.go()
+        original = self.path.read_bytes()
+        self.lose()
+        self.stored(self.LATER)
+        self.killed(point, self.rebuild)
+        noon = [pid for pid, text in self.archives().items() if "noon" in text]
+        self.assertEqual(noon, list(self.WHOLE)[:self.POINTS.index(point)])
+        return original
+
+    def assertWhole(self) -> None:
+        for pid, text in self.archives().items():
+            self.assertIn(self.WHOLE[pid], text)
+            self.assertNotIn("noon", text)
+
+    def test_the_day_stays_held(self) -> None:
+        for point in self.POINTS:
+            with self.subTest(point):
+                self.lost_and_cut(point)
+                for how in ({}, {"catch_up": True}, {"redo": True}):
+                    self.assertKept(**how)
+                self.lose()
+                self.assertKept()
+                self.stored([self.EVENING])
+                self.assertKept()
+                self.assertNotIn("throughlog evening", self.text())
+                self.start_again()
+
+    def test_the_original_database_makes_it_whole_again(self) -> None:
+        for point in self.POINTS:
+            for held in (False, True):
+                with self.subTest(point, held=held):
+                    original = self.lost_and_cut(point)
+                    if held:
+                        self.assertKept()
+                    self.lose()
+                    self.path.write_bytes(original)
+                    self.assertEqual(self.owed(), [DAY])        # its size is as it was
+                    self.assertEqual([d.date for d in self.plan().days], [])
+                    result = self.go()
+                    self.assertEqual((result.partial, result.problems), ([], []))
+                    self.assertWhole()
+                    self.assertEqual(self.owed(), [])
+                    self.start_again()
+
+    def test_a_second_rebuild_finishes_it(self) -> None:
+        for point in self.POINTS:
+            with self.subTest(point):
+                self.lost_and_cut(point)
+                self.stored([self.EVENING])
+                self.assertEqual(self.rebuild()[0], 0)
+                self.assertTrue(self.asked)
+                self.assertNotIn("morning", "".join(self.archives().values()))
+                self.assertWritten("throughlog evening")
+                self.start_again()
+
+    def test_a_day_with_damaged_records(self) -> None:
+        for point in self.POINTS:
+            with self.subTest(point):
+                self.stored([*self.BEFORE, *self.LATER])
+                self.go()
+                with contextlib.closing(sqlite3.connect(self.path)) as db:
+                    (good,), = db.execute("SELECT body FROM events WHERE event_id = 'focus-1'")
+                self.damage_event("focus-1")
+                self.killed(point, self.rebuild)
+                files = self.written()
+                for how in ({}, {"catch_up": True}, {"redo": True}):
+                    result = self.go(**how)
+                    self.assertEqual(result.partial, [DAY])
+                    self.assertIn(f"{LABEL}: {daystatus.PARTLY_READ}",
+                                  "\n".join(result.problems))
+                    self.assertEqual(self.written(), files)
+                self.sql("UPDATE events SET body = ? WHERE event_id = 'focus-1'", good)
+                self.assertEqual(self.owed(), [DAY])
+                self.assertEqual(self.go().partial, [])
+                for pid, text in self.archives().items():
+                    self.assertIn(self.WHOLE[pid], text)
+                self.start_again()
+
+    def test_a_known_mark_is_still_replaced_before_the_archive(self) -> None:
+        self.stored([*self.BEFORE, *self.LATER])
+        self.go()
+        self.stored([self.EVENING])
+        older = self.path.read_bytes()
+        self.damage_event("focus-1")
+        was = self.record()["database"]
+        self.killed("before the first archive", self.rebuild)
+        self.assertNotEqual(self.record()["database"], was)
+        self.lose()
+        self.path.write_bytes(older)
+        self.assertKept()
+
+    def test_an_entry_written_from_a_part_is_written_again(self) -> None:
+        from tests.test_synthesize import TieredFake
+        self.stored(self.BEFORE)
+        self.go(client=TieredFake("All of the morning."), write_entries=True)
+        original = self.path.read_bytes()
+        self.lose()
+        self.stored(self.LATER)
+        self.killed("between the projects", lambda: self.go(
+            client=TieredFake("Only noon."), write_entries=True, rebuild={DAY},
+            catch_up=True))
+        self.lose()
+        self.path.write_bytes(original)
+        again = TieredFake("All of the morning.")
+        self.assertEqual(self.go(client=again, write_entries=True).partial, [])
+        self.assertEqual(again.entry_calls, 1)          # the other one was never replaced
+        entries = "".join(p.read_text("utf-8") for p in self.journal.rglob("entries/*.md"))
+        self.assertEqual(entries.count("All of the morning."), 2)
+        self.assertNotIn("Only noon.", entries)
 
 
 class StatusDamaged(LostDatabase):

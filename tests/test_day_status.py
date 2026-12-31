@@ -150,7 +150,8 @@ class TwoWriters(unittest.TestCase):
                               {"was": 5, "db_size": 9, "size": 5, "imported": 5})
 
     def a_run_marks(self):
-        self.assertTrue(daystatus.save_marks(self.tmp, {"20260620": "a1"}))
+        self.assertTrue(daystatus.change(
+            self.tmp, lambda there: daystatus.begin(there, {"20260620": "a1"})))
 
     def test_whichever_comes_first_the_other_waits(self):
         for first, second in ((self.a_run_marks, self.import_settles),

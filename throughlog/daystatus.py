@@ -119,16 +119,21 @@ def save(journal_dir: str | Path, records: dict[str, dict[str, Any]]) -> bool:
     return change(journal_dir, lambda there: there.update(records))
 
 
-def save_marks(journal_dir: str | Path, marks: dict[str, str]) -> bool:
-    """Save which database these days are being written from, before the journal has any of
-    it: a run that is killed halfway must not leave a section nobody can trace. Nothing else
-    is said of the day. One without a record gets one without a status, which reads as not
-    written yet."""
-    def edit(there: dict[str, Any]) -> None:
-        for day, mark in marks.items():
-            old = there.get(day)
-            there[day] = {**(old if isinstance(old, dict) else {}), "database": mark}
-    return change(journal_dir, edit)
+def begin(records: dict[str, Any], marks: dict[str, str], rebuild: Iterable[str] = ()) -> None:
+    """Note in ``records`` which database these days are being written from. It is saved
+    before the journal has any of it: a run that is killed halfway must not leave a section
+    nobody can trace. Nothing else is said of the day. One without a record gets one without
+    a status, which reads as not written yet.
+
+    A day in ``rebuild`` is about to lose what the journal has of it, so until the run has
+    finished it is not what its record says: it is owed, whatever its size is by then."""
+    for day in {*marks, *rebuild}:
+        old = records.get(day)
+        records[day] = dict(old) if isinstance(old, dict) else {}
+        if day in marks:
+            records[day]["database"] = marks[day]
+        if day in rebuild:
+            records[day].update(status=FAILED, reason=PARTLY_READ, size=0)
 
 
 def recorded(journal_dir: str | Path, database: Path | None
@@ -160,9 +165,10 @@ def recorded(journal_dir: str | Path, database: Path | None
 
 def lost_days(records: dict[str, Any], days: Iterable[str], database: Path | None) -> set[str]:
     """Those of ``days`` whose journal was not written from ``database``, as far as can be
-    told, and may hold more than it has: it does not know the mark the day was written with. A size could not tell, because a day can
-    grow back to the size it had. A day without a mark was written from its old file, or
-    before there were marks, when that file had everything."""
+    told, and may hold more than it has: it does not know the mark the day was written with.
+    A size could not tell, because a day can grow back to the size it had. A day without a
+    mark was written from its old file, or before there were marks, when that file had
+    everything."""
     marks = {day: str(rec["database"]) for day in days
              if isinstance(rec := records.get(day), dict) and rec.get("database")}
     if database is None or not marks:

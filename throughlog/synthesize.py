@@ -1974,6 +1974,12 @@ def _days_to_enter(current: dict[str, str], prior: dict[str, Any]) -> set[str]:
     return {d for d in current if d not in legacy}
 
 
+def _entered(prior: dict[str, Any]) -> dict[str, str]:
+    """The watermark, with the days of its older shape as done, hash unknown."""
+    return {**dict.fromkeys(prior.get("synth_days") or [], ""),
+            **(prior.get("entered_days") or {})}
+
+
 def _load_synth_state(journal_dir: Path) -> dict[str, dict[str, Any]]:
     p = journal_dir / SYNTH_STATE_FILE
     try:
@@ -2089,7 +2095,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         day_sizes: dict[str, int] | None = None,
         catch_up: bool = False, incomplete: set[str] | None = None,
         rebuild: set[str] | None = None,
-        marks: dict[str, str] | None = None) -> SynthesisRun:
+        marks: dict[str, str] | None = None, lost: set[str] | None = None) -> SynthesisRun:
     """Synthesize a batch of CATEGORIZED events into overview/archive/entries/daily/exec
     files.
 
@@ -2107,7 +2113,8 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     ``rebuild`` names incomplete days whose sections are replaced all the same, which loses
     what only the unreadable records held. Only the owner's own command may ask for it.
 
-    ``marks`` says which database each day was written from (``daystatus.before_writing``).
+    ``marks`` says which database each day was written from, and ``lost`` names the days
+    whose journal came from another one (``daystatus.before_writing``).
     """
     options = options or DEFAULT_SYNTHESIS
     today = today or date.today().isoformat()
@@ -2168,14 +2175,16 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
             if daily := (stored_state.get(pid) or {}).get("daily"):
                 paragraphs[pid] = daily
     # Before the first archive: a run killed from here on leaves a journal whose days say
-    # which database they came from.
+    # which database they came from. A rebuilt day from another database keeps its old mark
+    # until the end: it holds the day back, and only the owner may finish what they began.
     being_written = rebuild.union(_date_key(e.ts_wall) for evlist in groups.values()
                                   for e in evlist)
-    new_marks = {d: marks[d] for d in being_written if (marks or {}).get(d)
+    new_marks = {d: marks[d] for d in being_written - (rebuild & set(lost or ()))
+                 if (marks or {}).get(d)
                  and marks[d] != (statuses.get(d) or {}).get("database")}
-    if new_marks and daystatus.save_marks(journal_dir, new_marks):
-        for d, mark in new_marks.items():
-            statuses[d] = {**statuses.get(d, {}), "database": mark}
+    if (new_marks or rebuild) and daystatus.change(
+            journal_dir, lambda there: daystatus.begin(there, new_marks, rebuild)):
+        daystatus.begin(statuses, new_marks, rebuild)
     _empty_sections(journal_dir, rebuild, groups)
 
     for pid in sorted(groups):
@@ -2294,6 +2303,12 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         # Tier-2 detailed entries: one append-only file per month, same idempotent
         # by-date merge as the archive. Only written when entry-writing is enabled.
         if pd.entries_by_period:
+            if rebuild and use_state:
+                # Killed from here on, the entry is of a part, but the hash of the whole day
+                # would still call it done when the day can be read again.
+                new_state[pid] = {**prior, "entered_days": {
+                    d: sha for d, sha in _entered(prior).items() if d not in rebuild}}
+                _save_synth_state(journal_dir, new_state)
             entries_dir = project_dir / "entries"
             entries_dir.mkdir(parents=True, exist_ok=True)
             for month, section in pd.entries_by_period.items():
@@ -2318,9 +2333,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
             # and the day can never be written properly without `--redo`. Which is
             # exactly what a keyless sweep, or a night against a spent free-tier quota,
             # would have quietly done to a month of history.
-            entered = dict(prior.get("entered_days") or {})
-            for legacy_day in (prior.get("synth_days") or []):
-                entered.setdefault(legacy_day, "")   # migrate: done, hash unknown
+            entered = _entered(prior)
             for day in entry_only & pd.entered_days:
                 entered[day] = day_fps[day]
             # A caught-up day is not the batch the fingerprint and paragraph describe.

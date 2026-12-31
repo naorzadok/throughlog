@@ -277,6 +277,13 @@ class WhatIsLeftAlone(_Home):
                 self.synthesize(_Model(), *flags)
                 self.assertNotIn(OLD[0], self.statuses())
 
+    def test_a_result_that_cannot_be_saved_is_said_once(self):
+        self.capture(*OLD[:3], LAST)
+        with mock.patch.object(daystatus, "change", return_value=False):
+            self.synthesize(_Model())
+        self.assertIn(OLD[0], self.entries().replace("-", ""))
+        self.assertEqual(sum(daystatus.NOT_SAVED in line for line in self.said), 1)
+
     def test_it_can_be_switched_off(self):
         self.settings["catch_up_days"] = 0
         self.capture(OLD[0], LAST)

@@ -154,7 +154,8 @@ def run(files: dict[str, Path], *, journal_dir: Path, client: Any, options: Any,
             got = run_day(files[day], {day: sizes[day]}, client if asking else None)
         except Exception as exc:              # noqa: BLE001 — one bad day, not the rest
             _record(journal_dir, day, daystatus.updated(
-                daystatus.load(journal_dir).get(day), {"": (daystatus.FAILED, f"{type(exc).__name__}: {exc}")},
+                daystatus.load(journal_dir).get(day),
+                {"": (daystatus.FAILED, f"{type(exc).__name__}: {exc}")},
                 tried=True, size=sizes[day]))
             total.days_failed += 1
             report.problems.append(f"{day}: {type(exc).__name__}: {exc}")
@@ -162,7 +163,8 @@ def run(files: dict[str, Path], *, journal_dir: Path, client: Any, options: Any,
             continue
         for name in ("days_written", "days_skipped", "days_failed", "days_facts_only"):
             setattr(total, name, getattr(total, name) + getattr(got, name))
-        total.problems.extend(got.problems)
+        total.problems.extend(p for p in got.problems   # it is about the file, not the day
+                              if p != daystatus.NOT_SAVED or p not in total.problems)
         total.partial.extend(got.partial)
         if not got.projects:
             continue                          # nothing tracked that day: costs no slot

@@ -277,7 +277,7 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
                             client=client, today=today, options=options,
                             day_sizes=day_sizes, catch_up=catch_up,
                             incomplete={*(incomplete or ()), *lost}, rebuild=rebuild,
-                            marks=marks)
+                            marks=marks, lost=lost)
     for day in sorted(lost.intersection(result.partial)):
         said = f"{_label(day)}: {daystatus.PARTLY_READ}"
         at = next((i for i, p in enumerate(result.problems) if p.startswith(said)), None)
