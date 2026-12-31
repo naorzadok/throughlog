@@ -1883,7 +1883,8 @@ def _record_day_statuses(journal_dir: Path, prior: dict[str, dict[str, Any]],
                          worked: set[str], tried: set[str], seen: set[str],
                          sizes: dict[str, int] | None, result: "SynthesisRun",
                          deleted: Iterable[str] = (), unsure: Iterable[str] = (),
-                         partial: Iterable[str] = ()) -> None:
+                         partial: Iterable[str] = (), rebuild: Iterable[str] = (),
+                         marks: dict[str, str] | None = None) -> None:
     """Save what became of each day, and count the run from those records.
 
     With ``sizes`` (a run over real day files) only those days are recorded: a stray
@@ -1892,7 +1893,9 @@ def _record_day_statuses(journal_dir: Path, prior: dict[str, dict[str, Any]],
     A day in ``deleted`` keeps what is recorded for projects this batch no longer shows.
     A day in ``unsure`` keeps its whole record. So does one in ``partial``, except for the
     number of attempts, unless it has none or something was written of it: then it is
-    failed, and owed until it can be read completely."""
+    failed, and owed until it can be read completely. ``marks`` is what
+    ``daystatus.before_writing`` gave; a kept record keeps its own, unless the owner had the
+    day written again (``rebuild``)."""
     records = dict(prior)
     for day in sorted(seen.union(sizes or (), partial)):
         if sizes is not None and day not in sizes:
@@ -1908,6 +1911,8 @@ def _record_day_statuses(journal_dir: Path, prior: dict[str, dict[str, Any]],
             if old and not got:
                 tries = old.get("attempts")
                 records[day] = {**old, "attempts": 1 + (tries if isinstance(tries, int) else 0)}
+                if day in rebuild and marks and day in marks:
+                    records[day]["database"] = marks[day]
                 continue
             states = {pid: daystatus.project_status(old, pid) for pid in before}
             got = {**{pid: (rec.get("status", daystatus.PENDING), rec.get("reason", ""))
@@ -1917,8 +1922,8 @@ def _record_day_statuses(journal_dir: Path, prior: dict[str, dict[str, Any]],
             got = {**{pid: _after_deletion(rec) for pid, rec in before.items()}, **got} \
                 or {"": (daystatus.FACTS_ONLY, daystatus.DELETED_RAW)}
         rec = daystatus.updated(old, got, tried=day in tried,
-                                size=(sizes or {}).get(day))
-        if old and all(old.get(k) == rec.get(k) for k in rec if k != "updated"):
+                                size=(sizes or {}).get(day), database=(marks or {}).get(day))
+        if old and all(old.get(k) == rec.get(k) for k in {*old, *rec} if k != "updated"):
             rec = old
         records[day] = rec
     daystatus.save(journal_dir, records)
@@ -2082,7 +2087,8 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         options: SynthesisOptions | None = None,
         day_sizes: dict[str, int] | None = None,
         catch_up: bool = False, incomplete: set[str] | None = None,
-        rebuild: set[str] | None = None) -> SynthesisRun:
+        rebuild: set[str] | None = None,
+        marks: dict[str, str] | None = None) -> SynthesisRun:
     """Synthesize a batch of CATEGORIZED events into overview/archive/entries/daily/exec
     files.
 
@@ -2099,6 +2105,8 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
 
     ``rebuild`` names incomplete days whose sections are replaced all the same, which loses
     what only the unreadable records held. Only the owner's own command may ask for it.
+
+    ``marks`` says which database each day was written from (``daystatus.before_writing``).
     """
     options = options or DEFAULT_SYNTHESIS
     today = today or date.today().isoformat()
@@ -2332,7 +2340,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         _save_synth_state(journal_dir, new_state)
     _record_day_statuses(journal_dir, statuses, outcomes, worked, tried,
                          {_date_key(e.ts_wall) for e in evs}, day_sizes, result,
-                         deleted or (), unsure, partial)
+                         deleted or (), unsure, partial, rebuild, marks)
 
     # Nothing changed this run (all projects reused/not-due): the daily/exec/period files
     # on disk are still correct, so don't re-bill the model rebuilding them (and don't

@@ -253,7 +253,8 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
                  day_sizes: dict[str, int] | None = None,
                  catch_up: bool = False,
                  incomplete: set[str] | None = None,
-                 rebuild: set[str] | None = None
+                 rebuild: set[str] | None = None,
+                 sources: list[Path] | None = None
                  ) -> synthesize.SynthesisRun:
     """Phase 0 (mark build output) then Phase 1 (categorize) then Phase 2 (synthesize).
 
@@ -266,13 +267,24 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
     ones stored earlier from still being sent to the model.
 
     ``incomplete`` names the days ``gather_events`` could only read in part, and
-    ``rebuild`` those the owner asked to have written again all the same.
+    ``rebuild`` those the owner asked to have written again all the same. ``sources`` are
+    the days ``events`` came from. The journal may have been written from more of them than
+    the database has now, and such a day is treated as one read in part.
     """
+    lost, marks = daystatus.before_writing(journal_dir, sources or [], rebuild or ())
     attribute(events, projects, client=client, use_commit_bodies=use_commit_bodies)
-    return synthesize.run(events, projects, journal_dir=journal_dir,
-                          client=client, today=today, options=options,
-                          day_sizes=day_sizes, catch_up=catch_up, incomplete=incomplete,
-                          rebuild=rebuild)
+    result = synthesize.run(events, projects, journal_dir=journal_dir,
+                            client=client, today=today, options=options,
+                            day_sizes=day_sizes, catch_up=catch_up,
+                            incomplete={*(incomplete or ()), *lost}, rebuild=rebuild,
+                            marks=marks)
+    for day in sorted(lost.intersection(result.partial).difference(rebuild or ())):
+        result.problems = [
+            p if not p.startswith(f"{_label(day)}: {daystatus.PARTLY_READ}") else
+            f"{p}. Why: {daystatus.LOST}. If you have the newer database, put it back. To "
+            f"write the day from what is there: tl synthesize --date {day} --rebuild-partial"
+            for p in result.problems]
+    return result
 
 
 def attribute(events: list[NormalizedEvent], projects: list[dict[str, Any]], *,
@@ -330,7 +342,8 @@ def _catch_up(cfg: dict[str, Any], ddir: Path, projects: list[dict[str, Any]],
         return run_pipeline(gather_events([path], partial), projects, journal_dir=journal_dir,
                             client=day_client, today=today, options=options,
                             use_commit_bodies=diff_policy_from(cfg, projects).commit_body,
-                            day_sizes=sizes, catch_up=True, incomplete=partial)
+                            day_sizes=sizes, catch_up=True, incomplete=partial,
+                            sources=[path])
 
     try:
         report = catchup.run(
@@ -370,14 +383,18 @@ def _kept_by_journal(events_dir: Path, journal_dir: Path, day: str) -> tuple[lis
     read completely, and what can be read of it, in words. No project when it can."""
     notes: list[str] = []
     count = damaged = 0
+    database = store.database_beside(events_dir)
+    lost = daystatus.lost_days(daystatus.recorded(journal_dir, database)[0], [day], database)
     with store.Captured(events_dir) as captured:
         try:
             events, damaged = captured.read(events_dir / f"{day}.jsonl")
             count = len(events)
         except OSError:
             pass
-        if day not in captured.incomplete:
+        if day not in captured.incomplete and not lost:
             return [], ""
+        if lost:
+            notes.append(daystatus.LOST)
         if captured.problem:
             notes.append(captured.problem)
     held = synthesize.held_back(journal_dir, {day})
@@ -534,7 +551,7 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
                            client=client, today=today, options=options,
                            use_commit_bodies=diff_policy_from(cfg, projects).commit_body,
                            day_sizes=sizes or None, incomplete=partial,
-                           rebuild=rebuild, catch_up=bool(rebuild))
+                           rebuild=rebuild, catch_up=bool(rebuild), sources=sources)
     except Exception as exc:                    # noqa: BLE001 — must not vanish silently
         import traceback
         say(f"[tl] FAILED: {exc.__class__.__name__}: {exc}")
@@ -824,7 +841,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
         res = run_pipeline(events, projects, journal_dir=journal_dir,
                            client=client, today=today, options=options,
                            use_commit_bodies=diff_policy_from(cfg, projects).commit_body,
-                           incomplete=partial)
+                           incomplete=partial, sources=[events_dir / f"{day}.jsonl"])
         for problem in res.problems:
             if daystatus.PARTLY_READ in problem:
                 print(f"  {problem}.")

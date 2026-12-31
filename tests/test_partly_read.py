@@ -23,6 +23,7 @@ class PartlyRead(Faults):
         sizes = daystatus.day_sizes([self.file])
         events = cli.gather_events([self.file], partial)
         return cli.run_pipeline(events, PROJECTS, journal_dir=self.journal, client=None,
+                                sources=[self.file],
                                 today="2026-06-25", incomplete=partial, day_sizes=sizes,
                                 catch_up=catch_up, options=synthesize.SynthesisOptions(**options))
 
@@ -212,6 +213,279 @@ class DatabaseAlone(PartlyRead):
         self.assertEqual(self.reading()[1], {DAY})
         self.go()
         self.assertEqual(self.written(), before)
+
+
+class LostDatabase(PartlyRead):
+    """The journal has more of a day than the database that is there now: it is missing, was
+    started again, or is an older copy. Nothing in the day itself shows that."""
+    MORNING, NOON, EVENING = (window(1, 0, "throughlog morning"), window(2, 5, "throughlog noon"),
+                              window(3, 9, "throughlog evening"))
+
+    def lose(self) -> None:
+        for p in self.dir.glob("throughlog.db*"):
+            p.unlink()
+
+    def text(self) -> str:
+        return "".join(self.written().values())
+
+    def assertKept(self, **how) -> None:
+        """An ordinary run leaves the day as it was, twice, and names it."""
+        before = self.written()
+        for _ in range(2):
+            result = self.go(**how)
+            self.assertEqual(self.written(), before)
+            self.assertEqual(result.partial, [DAY])
+            self.assertIn(f"{LABEL}: {daystatus.PARTLY_READ}", "\n".join(result.problems))
+            self.assertIn("--rebuild-partial", "\n".join(result.problems))
+
+    def assertWritten(self, words: str) -> None:
+        self.assertEqual(self.go().partial, [])
+        self.assertIn(words, self.text())
+
+    def plan(self) -> retention.RetentionPlan:
+        return retention.plan_retention(
+            self.dir, self.journal, retention.RetentionPolicy(raw_days=1),
+            today=date(2026, 9, 1), projects=PROJECTS)
+
+
+class DatabaseLost(LostDatabase):
+    def test_a_day_never_imported(self) -> None:
+        self.day_file([self.MORNING])
+        self.stored([self.NOON])
+        self.go()
+        self.lose()
+        self.assertKept()
+        self.assertKept(catch_up=True)
+        self.assertKept(redo=True)
+        self.db().close()                       # capture starts a new one
+        self.assertKept()
+        self.assertIn("throughlog noon", self.text())
+
+    def test_a_day_imported_some_days_after_the_upgrade(self) -> None:
+        self.day_file([self.MORNING])
+        self.stored([self.NOON])
+        self.go()
+        self.run_import(now=datetime.fromisoformat("2026-06-28T12:00:00+03:00"))
+        self.go()
+        self.lose()
+        self.assertKept()
+        self.db().close()
+        self.assertKept()
+        self.assertIn("throughlog noon", self.text())
+
+    def test_a_day_without_an_old_file(self) -> None:
+        self.stored([self.MORNING])
+        self.go()
+        self.lose()
+        self.stored([self.NOON])                # just as long, so no size tells
+        self.assertKept()
+        self.stored([self.EVENING])
+        self.assertKept(catch_up=True)
+        self.assertIn("throughlog morning", self.text())
+
+    def test_an_older_copy_of_the_same_database(self) -> None:
+        self.stored([self.MORNING])
+        self.go()
+        copy = self.path.read_bytes()
+        self.stored([self.NOON])
+        self.go()
+        self.lose()
+        self.path.write_bytes(copy)
+        self.assertKept()
+        self.assertIn("throughlog noon", self.text())
+
+    def test_the_same_database_back_again_is_enough(self) -> None:
+        self.stored([self.MORNING])
+        self.go()
+        copy = self.path.read_bytes()
+        self.lose()
+        self.stored([self.NOON])
+        self.assertKept()
+        self.lose()
+        self.path.write_bytes(copy)
+        self.stored([self.EVENING])
+        self.assertWritten("throughlog evening")
+
+    def test_a_copy_from_before_databases_were_marked(self) -> None:
+        self.stored([self.MORNING])
+        copy = self.path.read_bytes()
+        self.stored([self.NOON])
+        self.go()
+        self.lose()
+        self.path.write_bytes(copy)
+        self.sql("DROP TABLE IF EXISTS journal_marks")
+        self.assertKept()
+
+    def test_a_day_that_was_whole_in_its_old_file_goes_on(self) -> None:
+        self.day_file([self.MORNING])
+        self.stored([{**focus(9), "ts_wall": f"{OTHER[:4]}-{OTHER[4:6]}-{OTHER[6:]}T10:00:00+00:00"}])
+        self.go()
+        self.lose()
+        self.append(self.NOON)
+        self.assertWritten("throughlog noon")
+
+    def test_a_day_written_before_this_was_recorded_goes_on(self) -> None:
+        self.stored([self.MORNING])
+        self.go()
+        records = daystatus.load(self.journal)
+        self.assertTrue(records[DAY].pop("database"))
+        daystatus.save(self.journal, records)
+        self.stored([self.NOON])
+        self.assertWritten("throughlog noon")
+        self.assertTrue(self.record()["database"])
+
+    def test_a_database_from_before_this_gets_its_mark(self) -> None:
+        self.stored([self.MORNING])
+        self.sql("DROP TABLE journal_marks")
+        self.go()
+        self.lose()
+        self.stored([self.NOON])
+        self.assertKept()
+
+    def test_forgetting_and_importing_shrink_a_day_as_before(self) -> None:
+        self.day_file([self.MORNING])
+        self.stored([self.MORNING, self.NOON, self.EVENING])
+        self.go()
+        self.run_import()
+        self.assertEqual(self.go().partial, [])
+        self.command("forget", "--title", "noon", "--yes")
+        self.assertEqual(self.go().partial, [])
+        self.assertNotIn("throughlog noon", self.text())
+        self.assertIn("throughlog evening", self.text())
+
+    def test_a_database_that_is_busy_does_not_stop_the_run(self) -> None:
+        self.stored([self.MORNING])
+        with mock.patch.object(store.Database, "add_journal_mark",
+                               side_effect=store.NotReady("busy")):
+            self.assertWritten("throughlog morning")
+
+    def test_a_quiet_run_adds_no_mark(self) -> None:
+        self.stored([self.MORNING])
+        self.go()
+        was = self.record()["database"]
+        self.go()
+        self.assertEqual(self.record()["database"], was)
+        with self.db() as db:
+            self.assertEqual(db.journal_marks(), [was])
+
+    def test_retention_keeps_what_is_left_of_such_a_day(self) -> None:
+        self.stored([self.MORNING])
+        self.go()
+        self.lose()
+        self.stored([self.NOON])
+        [day] = self.plan().held
+        self.assertFalse(day.archived)
+        self.assertIn("database", day.reason)
+
+    def test_a_day_deleted_after_its_time_is_not_held_for_ever(self) -> None:
+        self.stored([self.MORNING])
+        self.go()
+        self.assertEqual(retention.apply_retention(self.plan()).errors, [])
+        self.assertNotIn("database", self.record())
+        self.stored([self.NOON])
+        self.go()
+        self.lose()
+        self.stored([self.EVENING])
+        self.go()
+        self.assertIn("throughlog morning", self.text())
+        self.assertIn("throughlog evening", self.text())
+        self.assertEqual([d.reason for d in self.plan().held], [])
+
+    def test_going_back_for_missed_days_keeps_it_too(self) -> None:
+        self.stored([self.MORNING])
+        self.go()
+        self.lose()
+        self.stored([self.NOON, self.EVENING])
+        later = [{**focus(20 + n), "ts_wall": f"2026-07-{n:02d}T10:00:00+00:00"}
+                 for n in range(1, 9)]
+        self.stored(later)
+        code, said = self.command("synthesize")
+        self.assertEqual(code, 0, said)
+        self.assertIn("missed days: went back for", said)
+        self.assertIn(f"--date {DAY} --rebuild-partial", said)
+        archive = (self.journal / "project_throughlog" / "archive.md").read_text("utf-8")
+        self.assertIn("throughlog morning", archive)
+        self.assertNotIn("throughlog noon", archive)
+
+    def test_forget_says_that_the_journal_still_has_the_day(self) -> None:
+        self.stored([self.MORNING])
+        self.go()
+        self.lose()
+        self.stored([self.NOON])
+        code, said = self.command("forget", "--title", "noon", "--yes")
+        self.assertEqual(code, 1, said)
+        self.assertIn(f"--date {DAY} --rebuild-partial", said)
+
+    def test_the_owner_may_have_it_written_again(self) -> None:
+        self.stored([self.MORNING])
+        self.go()
+        self.lose()
+        self.stored([self.NOON])
+        ask = ("synthesize", "--date", DAY)
+        code, said = self.command(*ask)
+        self.assertEqual(code, 0, said)
+        self.assertIn(f"--date {DAY} --rebuild-partial", said)
+        self.assertIn("throughlog morning", self.text())
+        code, said = self.command(*ask, "--rebuild-partial", answer="y")
+        self.assertEqual((code, self.asked), (0, True), said)
+        self.assertNotIn("throughlog morning", self.text())
+        self.assertIn("throughlog noon", self.text())
+        self.stored([self.EVENING])             # and from then on it is a day like any other
+        self.assertWritten("throughlog evening")
+
+    def test_also_when_nothing_of_a_project_is_left(self) -> None:
+        self.stored([self.MORNING])
+        self.go()
+        self.lose()
+        self.stored([focus(7)])
+        self.assertEqual(self.command("synthesize", "--date", DAY, "--rebuild-partial",
+                                      answer="y")[0], 0)
+        self.assertNotIn("throughlog morning", self.text())
+        self.stored([self.EVENING])
+        self.assertWritten("throughlog evening")
+
+
+class StatusDamaged(LostDatabase):
+    """The record of the journaled days cannot be read, so neither can what they drew on."""
+
+    def spoil(self) -> None:
+        (self.journal / daystatus.STATUS_FILE).write_text("{", encoding="utf-8")
+
+    def test_the_database_has_a_copy(self) -> None:
+        self.stored([self.MORNING])
+        self.assertEqual(self.command("synthesize", "--date", DAY)[0], 0)
+        self.stored([self.NOON])
+        self.spoil()
+        self.assertWritten("throughlog noon")
+
+    def test_a_copy_is_no_proof_for_another_database(self) -> None:
+        self.stored([self.MORNING])
+        self.command("synthesize", "--date", DAY)
+        self.lose()
+        self.stored([self.NOON])
+        self.assertKept()
+        self.command("synthesize", "--date", DAY)   # the new one gets a copy as well
+        self.spoil()
+        self.assertKept()
+
+    def test_with_the_database_lost_too_every_written_day_is_kept(self) -> None:
+        self.stored([self.MORNING])
+        self.go()
+        self.lose()
+        self.spoil()
+        self.stored([self.NOON])
+        self.assertKept()
+        self.assertEqual(self.command("synthesize", "--date", DAY, "--rebuild-partial",
+                                      answer="y")[0], 0)
+        self.stored([self.EVENING])
+        self.assertWritten("throughlog evening")
+
+    def test_a_missing_one_holds_nothing_back(self) -> None:
+        self.stored([self.MORNING])
+        self.go()
+        (self.journal / daystatus.STATUS_FILE).unlink()
+        self.stored([self.NOON])
+        self.assertWritten("throughlog noon")
 
 
 class RecordDamaged(PartlyRead):

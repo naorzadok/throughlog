@@ -55,7 +55,7 @@ class Faults(Importing):
         partial: set[str] = set()
         events = cli.gather_events([self.file], partial)
         return cli.run_pipeline(events, PROJECTS, journal_dir=self.journal, client=None,
-                                today="2026-06-25", incomplete=partial)
+                                today="2026-06-25", incomplete=partial, sources=[self.file])
 
     def written(self) -> dict[str, str]:
         """The day as the journal has it."""
@@ -115,7 +115,7 @@ class DatabaseFails(Faults):
         partial: set[str] = set()
         events = cli.gather_events([self.file], partial)
         cli.run_pipeline(events, PROJECTS, journal_dir=self.journal, client=None,
-                         today="2026-06-25", incomplete=partial,
+                         today="2026-06-25", incomplete=partial, sources=[self.file],
                          options=synthesize.SynthesisOptions(redo=True))
         self.assertEqual(self.written(), before)
 

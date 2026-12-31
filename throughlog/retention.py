@@ -214,9 +214,12 @@ def _examine(path: Path, captured: store.Captured, sections: dict[str, set[str]]
              statuses: dict[str, Any] | None,
              projects: Sequence[dict[str, Any]] | None,
              deleted: dict[str, dict[str, Any]] | None,
-             entry_owed: Callable[[set[tuple[str, str]], str], str]) -> DayCandidate | None:
+             entry_owed: Callable[[set[tuple[str, str]], str], str],
+             lost: set[str]) -> DayCandidate | None:
     """One old day: whether the journal holds it, and if not, why. None: nothing there.
-    ``statuses`` and ``deleted`` are None when they could not be read."""
+    ``statuses`` and ``deleted`` are None when they could not be read. ``lost`` is
+    ``daystatus.lost_days``: what is there now may not be in the journal."""
+    from throughlog import daystatus
     from throughlog.categorize import categorize_events
     from throughlog.schema import AGENT_REPORT, NormalizedEvent
     from throughlog.synthesize import SKIP_PROJECT_IDS
@@ -291,6 +294,8 @@ def _examine(path: Path, captured: store.Captured, sections: dict[str, set[str]]
         cand.reason = f"no journal section yet for: {', '.join(sorted(missing))}"
     elif not covered:
         cand.reason = "no journal section yet"
+    elif day in lost:
+        cand.reason = daystatus.LOST
     elif isinstance(recorded, int) and not unfinished and recorded != captured.size(path):
         cand.reason = "it changed after its journal section was written"
     elif late and not isinstance(recorded, int):
@@ -378,6 +383,8 @@ def plan_retention(data_dir: Path | str, journal_dir: Path | str,
     except purged.Unknown:
         deleted = None
 
+    lost = daystatus.lost_days(statuses or {}, statuses or {}, store.database_beside(events_dir))
+
     def entry_owed(worked: set[tuple[str, str]], day: str) -> str:
         return (_entry_owed(statuses or {}, worked, day, has_model=has_model)
                 if writes_entries else "")
@@ -388,7 +395,7 @@ def plan_retention(data_dir: Path | str, journal_dir: Path | str,
             cand = None
             if day is not None and day < plan.cutoff:
                 cand = _examine(path, captured, sections, statuses, projects,
-                                deleted, entry_owed)
+                                deleted, entry_owed, lost)
                 if cand is not None and cand.owed and automatic and cand.archived:
                     cand.archived, cand.reason = False, cand.owed
             if cand is None:

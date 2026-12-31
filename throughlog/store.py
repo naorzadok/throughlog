@@ -40,6 +40,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
 import sys
 import threading
@@ -193,7 +194,13 @@ _NEWER = ("the database was written by a newer version of ThroughLog. "
 _REPAIRED = ("a damaged record in the database was replaced by new data. "
              "If its day has an old day file, that still has what was in it.")
 
+# A random mark for each run that wrote days into the journal. The journal keeps the mark
+# (``daystatus``), so a database that does not know it is another one, or an older copy.
+_MARKS = """CREATE TABLE IF NOT EXISTS journal_marks (
+        id INTEGER PRIMARY KEY, mark TEXT NOT NULL UNIQUE)"""
+
 _SCHEMA = (
+    _MARKS,
     # One row per event that is not a file save. `body` is the whole gated event.
     """CREATE TABLE events (
         id INTEGER PRIMARY KEY, event_id TEXT UNIQUE, day TEXT NOT NULL,
@@ -1264,6 +1271,15 @@ class Database:
                 [(day.replace("-", ""), _text(rec.get("status") or ""), _dump(rec))
                  for day, rec in records.items()])
 
+    def add_journal_mark(self) -> str:
+        """A new mark. Raises. Call it after reading the days that are to be written: then
+        a database that knows the mark has everything they were written from."""
+        mark = secrets.token_hex(8)
+        with self._writing() as conn:
+            conn.execute(_MARKS)            # a database made before there were marks
+            conn.execute("INSERT INTO journal_marks (mark) VALUES (?)", (mark,))
+        return mark
+
     def save_model_send(self, send: dict[str, Any], row_id: int | None = None) -> int:
         """Add a send, or fill in the row ``row_id``. Raises. See ``SendLog``."""
         values = tuple(_text(send.get(k) or "") for k in ("label", "model", "host")) + tuple(
@@ -1488,6 +1504,12 @@ class Database:
     def day_results(self) -> dict[str, dict[str, Any]]:
         return {day: _load(rec) for day, rec in self._rows(
             "SELECT day, record FROM day_results ORDER BY day")}
+
+    def journal_marks(self) -> list[str]:
+        """Every mark, oldest first; none in a database made before there were marks."""
+        if not self._rows("SELECT 1 FROM sqlite_master WHERE name = 'journal_marks'"):
+            return []
+        return [r[0] for r in self._rows("SELECT mark FROM journal_marks ORDER BY id")]
 
     def source_health(self) -> dict[str, dict[str, str]]:
         return {r[0]: dict(zip(("status", "detail", "since", "updated"), r[1:]))
@@ -1867,8 +1889,9 @@ class Captured:
     def _what_is_short(self, path: Path | str, day: str, answered: bool) -> str:
         """Why a day file that is read without the imported part may be less than what was
         captured, or "": its old file was deleted after the import, and what is there came
-        later, or the day went on in a database that is lost now. Without any import record only a database that does not answer
-        (``answered``) leaves that open; one that does has shown what it holds."""
+        later, or the day went on in a database that is lost now. Without any import record
+        only a database that does not answer (``answered``) leaves that open; one that does
+        has shown what it holds."""
         if database_beside(self.events_dir) is None:
             return ""
         entry = self._entry(day)
