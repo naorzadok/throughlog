@@ -242,7 +242,8 @@ class BadEvent(Case):
                 db.add_event(focus(n))
         self.assertEqual([e["event_id"] for e in db.events()], ["focus-1", "focus-3"])
         health = db.health()
-        self.assertEqual((health["pending"], health["lost"]), (0, 1))
+        self.assertEqual((health["pending"], health["lost"]), (0, 0))
+        self.assertGreater(health["waiting"], 0)
 
 
 class OtherRecords(Case):
@@ -411,7 +412,7 @@ class FullDisk(Case):
         health = db.health()
         self.assertFalse(health["ok"])
         self.assertIn("full", health["error"])
-        self.assertGreater(health["pending"], 0)
+        self.assertGreater(health["waiting"], 0)
         self.assertEqual(len(self.log), 1, self.log)
         kept = sum(1 for _ in self.reader().events())     # still readable meanwhile
         self.assertGreater(kept, 0)
@@ -423,6 +424,7 @@ class FullDisk(Case):
 
     def test_waiting_events_are_bounded_and_the_loss_is_counted(self) -> None:
         self.path.write_bytes(b"not a database" * 100)
+        Path(f"{self.path}.waiting").mkdir()        # nor can they be set aside
         db = self.db()
         with mock.patch.object(store, "MAX_PENDING", 10):
             for n in range(25):
@@ -500,6 +502,14 @@ with store.Database(sys.argv[2], busy_sec=60) as db:
         self.assertEqual(self.reader().day_counts(),
                          {DAY: {FOCUS_SESSION: 400, FILE_CHANGE: 400}})
 
+    def test_a_side_file_may_go_while_the_database_is_being_opened(self) -> None:
+        """The last program to close removes it, between two looks of the next."""
+        with self.db() as db:
+            db.add_event(focus(1))
+        there = Path.exists
+        with mock.patch.object(Path, "exists", lambda p: p.name.endswith("-wal") or there(p)):
+            self.assertEqual(len(list(self.reader().events())), 1)
+
     def test_waiting_for_another_writer_is_bounded_and_nothing_is_lost(self) -> None:
         db = self.db(busy_sec=0.05, retry_sec=3600)
         db.add_event(focus(1))
@@ -509,7 +519,7 @@ with store.Database(sys.argv[2], busy_sec=60) as db:
         t0 = time.monotonic()
         db.add_event(focus(2))
         self.assertLess(time.monotonic() - t0, 5)
-        self.assertEqual(db.health()["pending"], 1)
+        self.assertGreater(db.health()["waiting"], 0)
         other.execute("ROLLBACK")
         self.assertTrue(db.flush())
         self.assertEqual(db.day_counts(), {DAY: {FOCUS_SESSION: 2}})
@@ -517,14 +527,15 @@ with store.Database(sys.argv[2], busy_sec=60) as db:
 
 class Bus(Case):
     def bus(self, db: store.Database) -> EventBus:
-        bus = EventBus(self.dir / "events", Allowlist([REPO]), store=db)
+        bus = EventBus(Allowlist([REPO]), store=db)
         self.addCleanup(bus.close)
         return bus
 
-    def lines(self) -> list[dict]:
-        return store.read_day(self.dir / "events" / f"{DAY}.jsonl")[0]
+    def aside(self) -> list[dict]:
+        """What waits in the overflow file."""
+        return [json.loads(line) for line in store.waiting_beside(self.path).lines()]
 
-    def test_an_event_goes_through_the_gate_to_both_places(self) -> None:
+    def test_an_event_goes_through_the_gate_to_the_database_only(self) -> None:
         bus = self.bus(self.db())
         key = "sk-or-v1-" + "abcdefgh1234567890" * 3
         self.assertTrue(bus.emit(make_event(
@@ -535,23 +546,24 @@ class Bus(Case):
                                       "action": "modified"}, ts_wall=at(0))
         self.assertFalse(bus.emit(outside))
         got = list(self.reader().events())
-        self.assertEqual(got, self.lines())
         self.assertEqual(len(got), 1)
+        self.assertEqual({p.name.split("-")[0] for p in self.dir.iterdir()}, {store.DB_NAME})
         self.assertNotIn(key, json.dumps(got))
         self.assertEqual(self.reader().file_days(DAY), [])
 
-    def test_a_broken_database_costs_the_day_file_nothing_and_is_visible(self) -> None:
+    def test_a_broken_database_costs_no_event_and_is_visible(self) -> None:
         self.path.write_bytes(b"not a database" * 100)
         bus = self.bus(self.db())
         for n in range(5):
             self.assertTrue(bus.emit(store_event(n)))
-        self.assertEqual(len(self.lines()), 5)
+        self.assertEqual(len(self.aside()), 5)
         self.assertEqual(len(self.log), 1)
         sup = Supervisor(bus, [], status_path=self.dir / "daemon_status.json")
         sup.write_status()
         status = json.loads((self.dir / "daemon_status.json").read_text("utf-8"))
         self.assertIn("database", status["errors"])
-        self.assertEqual(status["stats"]["database"]["pending"], 5)
+        self.assertEqual(status["stats"]["database"]["pending"], 0)
+        self.assertGreater(status["stats"]["database"]["waiting"], 0)
         page = server.render_page("Home", "<p>body</p>", projects=[], status=status)
         self.assertIn("Database problem: ", page)
         self.assertIn("Database problem: ", tray.problem_line(status))
@@ -569,14 +581,37 @@ class Bus(Case):
         bus = self.bus(db)
         with mock.patch.object(db, "add_event", side_effect=RuntimeError("boom")):
             self.assertTrue(bus.emit(store_event(1)))
-        self.assertEqual(len(self.lines()), 1)
+        self.assertEqual(len(self.aside()), 1)
         self.assertIn("RuntimeError", Supervisor(bus, []).status()["errors"]["database"])
+        self.assertEqual(db.health()["lost"], 0)
+        bus.emit(store_event(2))
+        self.assertEqual((len(list(self.reader().events())), self.aside()), (2, []))
 
-    def test_without_a_database_nothing_changes(self) -> None:
-        with EventBus(self.dir / "events", Allowlist([REPO])) as bus:
-            bus.emit(store_event(1))
-            self.assertNotIn("database", bus.stats())
-        self.assertFalse(self.path.exists())
+    def test_a_failure_after_the_event_was_queued_does_not_double_it(self) -> None:
+        db = self.db()
+        bus = self.bus(db)
+        saved = make_event(FILE_CHANGE, kind="fs", adapter="fs_git", ts_wall=at(0),
+                           payload={"path": f"{REPO}/app.py", "action": "modified"})
+        with mock.patch.object(db, "_start_timer", side_effect=RuntimeError("no thread")):
+            self.assertTrue(bus.emit(store_event(1)))
+            self.assertTrue(bus.emit(saved))
+        self.assertTrue(db.flush())
+        self.assertEqual(db.day_counts(), {DAY: {FOCUS_SESSION: 1, FILE_CHANGE: 1}})
+
+    def test_an_event_that_can_be_kept_nowhere_is_counted_and_stops_nothing(self) -> None:
+        db = self.db()
+        bus = self.bus(db)
+        odd = store_event(1)
+        odd.payload["odd"] = object()
+        self.assertTrue(bus.emit(odd))
+        self.assertEqual(db.health()["lost"], 1)
+        self.assertIn("database", Supervisor(bus, []).status()["errors"])
+        self.assertTrue(bus.emit(store_event(2)))
+        self.assertEqual(len(list(self.reader().events())), 1)
+
+    def test_a_bus_needs_a_database(self) -> None:
+        with self.assertRaises(TypeError):
+            EventBus(Allowlist([REPO]))
 
     def test_the_supervisor_records_source_health(self) -> None:
         db = self.db()
@@ -593,7 +628,9 @@ class Bus(Case):
         rt = capture.build_runtime(cfg={"paths": {"data_dir": str(self.dir)}}, projects=[])
         self.addCleanup(rt.bus.close)
         rt.bus.emit(store_event(1))
+        rt.sup.beat()
         self.assertEqual(len(list(self.reader().events())), 1)
+        self.assertFalse((self.dir / "events").exists())
 
 
 def store_event(n: int):

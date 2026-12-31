@@ -17,7 +17,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from throughlog import catchup, cli, daystatus, synthrun
+from throughlog import catchup, cli, daystatus, synthesize, synthrun
 from throughlog.llm.client import LLMError
 from throughlog.llm.prompts import DAILY_SEP, ENTRY_SYSTEM
 from tests.test_synthesize import PROJECTS as BASE_PROJECTS, TieredFake, focus
@@ -108,6 +108,58 @@ class _Home(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as f:
             f.write(f"\n---\n## {day[:4]}-{day[4:6]}-{day[6:]}\n\n{body}\n")
+
+
+class CutOff(_Home):
+    """A run that ends early leaves the day's mark behind, and asks for nothing twice."""
+
+    def database(self, *days):
+        from throughlog import store
+        with store.Database(self.tmp / "data" / store.DB_NAME) as db:
+            db.write_events([_work(d).to_dict() for d in days])
+
+    def test_a_finished_day_is_not_asked_for_again(self):
+        self.database(OLD[0], LAST)
+        self.synthesize(_Model())
+        with mock.patch.object(synthesize, "_project_archive", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.synthesize(_Model())
+        again = _Model()
+        self.synthesize(again)
+        self.assertEqual(again.asked, [])
+        self.assertEqual(set(self.statuses().values()), {"written"})
+
+    def test_a_day_cut_off_before_its_entry_is_asked_for_once(self):
+        self.database(LAST)
+        with mock.patch.object(synthesize, "synthesize_project", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.synthesize(_Model())
+        first, second = _Model(), _Model()
+        self.synthesize(first)
+        self.synthesize(second)
+        self.assertEqual((first.asked, second.asked), ([LAST], []))
+
+    def test_an_older_day_that_fails_keeps_the_mark_of_what_was_written(self):
+        self.database(OLD[0], LAST)
+        real = synthesize.synthesize_project
+
+        def fails(project, events, *args, **kw):
+            if kw.get("entries_only"):
+                raise RuntimeError("no luck")
+            return real(project, events, *args, **kw)
+        with mock.patch.object(synthesize, "synthesize_project", side_effect=fails):
+            self.synthesize(_Model())
+        record = daystatus.load(self.journal)[OLD[0]]
+        self.assertEqual(record["status"], "failed")
+        self.assertTrue(record.get("database"))
+
+    def test_an_entry_from_before_records_is_still_recognised(self):
+        self.database(OLD[0], LAST)
+        self.on_disk(OLD[0], "Prose that is there already.")
+        daystatus.save(self.journal, {OLD[0]: {"database": "a1"}})
+        catchup.adopt_existing(self.journal, {OLD[0]})
+        record = daystatus.load(self.journal)[OLD[0]]
+        self.assertEqual((record.get("status"), record["database"]), ("written", "a1"))
 
 
 class AMissedDay(_Home):
@@ -224,6 +276,13 @@ class WhatIsLeftAlone(_Home):
                 self.capture(OLD[0], LAST)
                 self.synthesize(_Model(), *flags)
                 self.assertNotIn(OLD[0], self.statuses())
+
+    def test_a_result_that_cannot_be_saved_is_said_once(self):
+        self.capture(*OLD[:3], LAST)
+        with mock.patch.object(daystatus, "change", return_value=False):
+            self.synthesize(_Model())
+        self.assertIn(OLD[0], self.entries().replace("-", ""))
+        self.assertEqual(sum(daystatus.NOT_SAVED in line for line in self.said), 1)
 
     def test_it_can_be_switched_off(self):
         self.settings["catch_up_days"] = 0

@@ -10,6 +10,7 @@ import functools
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from throughlog import cli, daystatus, store, synthrun, tray
+from throughlog import cli, daystatus, importer, store, synthrun, tray
 from throughlog import synthesize as syn
 from throughlog.llm.client import LLMError
 from throughlog.synthesize import SynthesisOptions
@@ -129,10 +130,56 @@ class DayResults(_Temp):
     def test_a_damaged_status_file_is_set_aside_not_fatal(self):
         path = self.tmp / daystatus.STATUS_FILE
         path.write_text("{not json", encoding="utf-8")
+        daystatus.before_writing(self.tmp, [self.tmp / "events" / "20260620.jsonl"])
         self.run_days(None)
         self.assertEqual(len(self.statuses()), 3)
         self.assertEqual((self.tmp / (daystatus.STATUS_FILE + ".damaged"))
                          .read_text(encoding="utf-8"), "{not json")
+
+
+class TwoWriters(unittest.TestCase):
+    """A journal run and an import change the same file. Neither undoes the other."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        daystatus.save(self.tmp, {"20260620": {"status": "written", "size": 5}})
+
+    def import_settles(self):
+        importer._settle_size(SimpleNamespace(journal=self.tmp, data=self.tmp), "20260620",
+                              {"was": 5, "db_size": 9, "size": 5, "imported": 5})
+
+    def a_run_marks(self):
+        self.assertTrue(daystatus.change(
+            self.tmp, lambda there: daystatus.begin(there, {"20260620": "a1"})))
+
+    def test_whichever_comes_first_the_other_waits(self):
+        for first, second in ((self.a_run_marks, self.import_settles),
+                              (self.import_settles, self.a_run_marks)):
+            with self.subTest(first.__name__):
+                daystatus.save(self.tmp, {"20260620": {"status": "written", "size": 5}})
+                read, go_on = threading.Event(), threading.Event()
+                real = daystatus.safejson.write_atomic
+
+                def slow(*args):
+                    if threading.current_thread() is one:
+                        read.set()
+                        go_on.wait(10)
+                    real(*args)
+                with mock.patch.object(daystatus.safejson, "write_atomic", side_effect=slow), \
+                        mock.patch.object(store, "not_imported", return_value=0):
+                    one = threading.Thread(target=first)
+                    two = threading.Thread(target=second)
+                    one.start()
+                    self.assertTrue(read.wait(10))
+                    two.start()
+                    two.join(0.3)
+                    self.assertTrue(two.is_alive())
+                    go_on.set()
+                    one.join(10)
+                    two.join(10)
+                self.assertEqual(daystatus.load(self.tmp)["20260620"],
+                                 {"status": "written", "size": 9, "database": "a1"})
 
 
 class CurrentStatus(unittest.TestCase):

@@ -1,6 +1,6 @@
 """Retention — let the raw capture store age out while the journal stays forever.
 
-The captured events (the day files and the database beside them) and the diff sidecars
+The captured events (the database, and the day files older versions wrote) and the diff sidecars
 older versions stored (``data/diffs/*.patch``) are the most sensitive things the product
 holds and the least valuable to keep, because everything durable has already been
 distilled into ``journal/``.
@@ -37,10 +37,11 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 from throughlog import purged, safejson, store
 from throughlog.store import referenced_diffs
@@ -213,9 +214,12 @@ def _examine(path: Path, captured: store.Captured, sections: dict[str, set[str]]
              statuses: dict[str, Any] | None,
              projects: Sequence[dict[str, Any]] | None,
              deleted: dict[str, dict[str, Any]] | None,
-             entry_owed: Callable[[set[tuple[str, str]], str], str]) -> DayCandidate | None:
+             entry_owed: Callable[[set[tuple[str, str]], str], str],
+             lost: set[str]) -> DayCandidate | None:
     """One old day: whether the journal holds it, and if not, why. None: nothing there.
-    ``statuses`` and ``deleted`` are None when they could not be read."""
+    ``statuses`` and ``deleted`` are None when they could not be read. ``lost`` is
+    ``daystatus.lost_days``: what is there now may not be in the journal."""
+    from throughlog import daystatus
     from throughlog.categorize import categorize_events
     from throughlog.schema import AGENT_REPORT, NormalizedEvent
     from throughlog.synthesize import SKIP_PROJECT_IDS
@@ -273,10 +277,12 @@ def _examine(path: Path, captured: store.Captured, sections: dict[str, set[str]]
     cand.journaled = {pid for pid, days in sections.items() if day in days}
 
     record = _record(statuses, day)
-    covered = bool(record) or bool(cand.journaled)
+    cut_off = bool(record.get("database")) and not record.get("status")
+    covered = (bool(record) and not cut_off) or bool(cand.journaled)
     recorded = record.get("size")
     before = (deleted or {}).get(day)
-    late = before is not None and not purged.same_attempt(before, cand.sizes)
+    unfinished = purged.same_attempt(before, cand.sizes)    # smaller, but nothing is new
+    late = before is not None and not unfinished
     if projects is None:
         cand.reason = "the project list could not be read"
     elif damaged:
@@ -289,7 +295,11 @@ def _examine(path: Path, captured: store.Captured, sections: dict[str, set[str]]
         cand.reason = f"no journal section yet for: {', '.join(sorted(missing))}"
     elif not covered:
         cand.reason = "no journal section yet"
-    elif isinstance(recorded, int) and recorded != captured.size(path):
+    elif day in lost:
+        cand.reason = daystatus.LOST
+    elif cut_off:
+        cand.reason = "the run that wrote its journal section did not finish"
+    elif isinstance(recorded, int) and not unfinished and recorded != captured.size(path):
         cand.reason = "it changed after its journal section was written"
     elif late and not isinstance(recorded, int):
         cand.reason = "events arrived after it was deleted, and no run has covered them yet"
@@ -376,6 +386,8 @@ def plan_retention(data_dir: Path | str, journal_dir: Path | str,
     except purged.Unknown:
         deleted = None
 
+    lost = daystatus.lost_days(statuses or {}, statuses or {}, store.database_beside(events_dir))
+
     def entry_owed(worked: set[tuple[str, str]], day: str) -> str:
         return (_entry_owed(statuses or {}, worked, day, has_model=has_model)
                 if writes_entries else "")
@@ -386,7 +398,7 @@ def plan_retention(data_dir: Path | str, journal_dir: Path | str,
             cand = None
             if day is not None and day < plan.cutoff:
                 cand = _examine(path, captured, sections, statuses, projects,
-                                deleted, entry_owed)
+                                deleted, entry_owed, lost)
                 if cand is not None and cand.owed and automatic and cand.archived:
                     cand.archived, cand.reason = False, cand.owed
             if cand is None:
@@ -399,7 +411,7 @@ def plan_retention(data_dir: Path | str, journal_dir: Path | str,
     diffs_dir = root / "diffs"
     if diffs_dir.is_dir() and not unsure:
         # An orphan is collectable at any age; anything else waits for its window.
-        live = _referenced_diffs(events_dir) if events_dir.is_dir() else None
+        live = _referenced_diffs(events_dir)
         for patch in sorted(diffs_dir.glob("*.patch")):
             try:
                 stat = patch.stat()
@@ -423,7 +435,7 @@ def format_plan(plan: RetentionPlan, policy: RetentionPolicy, *,
     verb = "removed" if purged else "would remove"
     if not policy.is_active:
         return ("[tl] retention is off (retention.enabled=false or raw_days=0) — "
-                "nothing ages out; data/events keeps growing.")
+                "nothing ages out; the captured events keep growing.")
     out = [f"[tl] retention: raw events {policy.raw_days}d, "
            f"diff sidecars {policy.sidecar_days}d. "
            f"journal/ is never purged."]
@@ -530,9 +542,29 @@ class PurgeOutcome:
     errors: list[str] = field(default_factory=list)
 
 
-def _delete_day(cand: DayCandidate, plan: RetentionPlan, db: store.Database | None) -> None:
+@contextmanager
+def _waiting_out(plan: RetentionPlan, day: str) -> Iterator[int]:
+    """Holds the events that still wait for the database, and lets go of those of ``day``
+    once its deletion ended well. Gives their size."""
+    aside = store.WaitingDays(plan.events_dir)
+    if aside.file is None or not aside.file.size():
+        yield 0
+        return
+    with aside.file.taken() as batch:
+        own = []
+        for raw in batch.lines:
+            ev = store.parse_line(raw)
+            if ev is not None and store.day_of(ev.get("ts_wall")) == day:
+                own.append((raw, ev))
+            else:
+                batch.keep.append(raw)
+        yield store.size_of(own)
+
+
+def _delete_day(cand: DayCandidate, plan: RetentionPlan, db: store.Database | None,
+                waiting: int) -> None:
     """Everything before the day file goes. Raises, and then nothing was deleted."""
-    if _sizes(cand.path, db.day_size(cand.date) if db else 0) != cand.sizes:
+    if _sizes(cand.path, waiting + (db.day_size(cand.date) if db else 0)) != cand.sizes:
         raise ValueError("it changed after the list was made, so it was kept")
     before, record = purged.mark(plan.journal_dir, cand.date, projects=cand.journaled,
                                  unassigned=cand.unassigned, sizes=cand.sizes)
@@ -580,11 +612,12 @@ def apply_retention(plan: RetentionPlan) -> PurgeOutcome:
     try:
         for cand in plan.days:
             try:
-                if db is None:
-                    _delete_day(cand, plan, None)
-                else:
-                    with db.editing():
-                        _delete_day(cand, plan, db)
+                with _waiting_out(plan, cand.date) as waiting:
+                    if db is None:
+                        _delete_day(cand, plan, None, waiting)
+                    else:
+                        with db.editing():
+                            _delete_day(cand, plan, db, waiting)
                 # After the database: a day file that cannot be removed is still whole,
                 # and the next plan lists it again.
                 cand.path.unlink(missing_ok=True)

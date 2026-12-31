@@ -28,6 +28,7 @@ from throughlog.privacy.gate import gate, Dropped
 from throughlog.privacy.diff_policy import DiffPolicy
 from throughlog.schema import make_event, NormalizedEvent, CLIPBOARD, FILE_CHANGE
 from throughlog.sources import agent_ingest, fs_git
+from throughlog.store import DB_NAME, Database, captured_days, read_captured
 
 OLD_SETTINGS = {
     "privacy": {"capture_diffs": True, "clipboard_preview": True,
@@ -124,14 +125,15 @@ class NoStoredDiffText(unittest.TestCase):
             proj.mkdir()
             cfg = {"privacy": {"capture_diffs": True, "diff_digest": True}}
             policy = cfgmod.diff_policy_from(cfg, [])
-            with EventBus(root / "events", Allowlist([proj]),
-                          diff_policy=policy) as bus:
+            with EventBus(Allowlist([proj]),
+                          diff_policy=policy, store=Database(root / DB_NAME)) as bus:
                 self.assertTrue(bus.emit(make_event(
                     FILE_CHANGE, kind="os", adapter="fs_git",
                     payload={"path": str(proj / "a.py"), "action": "modified",
                              "diff": DIFF})))
             self.assertFalse((root / "diffs").exists())
-            stored = next((root / "events").glob("*.jsonl")).read_text(encoding="utf-8")
+            stored = "".join(p.read_bytes().decode("latin-1")
+                             for p in root.rglob("*") if p.is_file() and p.parent != proj)
             self.assertIn("added_name", stored)          # the digest's symbol name
             self.assertNotIn("def added_name", stored)   # never the line itself
             self.assertNotIn("diff_ref", stored)
@@ -176,14 +178,15 @@ class NoDiffOnSave(unittest.TestCase):
         (self.proj / ".git").mkdir(parents=True)
         (self.proj / "a.py").write_text("x = 1\n", encoding="utf-8")
         self.policy = DiffPolicy(diff_digest=True)
-        self.bus = EventBus(self.root / "events", Allowlist([str(self.proj)]),
-                            diff_policy=self.policy)
+        self.bus = EventBus(Allowlist([str(self.proj)]),
+                            diff_policy=self.policy,
+                            store=Database(self.root / DB_NAME))
         self.addCleanup(self.bus.close)
 
     def _stored(self) -> list[dict]:
         self.bus.close()
-        return [json.loads(line) for f in (self.root / "events").glob("*.jsonl")
-                for line in f.read_text(encoding="utf-8").splitlines()]
+        return [e for day in captured_days(self.root / "events")
+                for e in read_captured(day)[0]]
 
     def test_a_save_starts_no_git_diff_and_has_no_digest(self):
         started = []

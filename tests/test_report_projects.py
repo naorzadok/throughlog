@@ -110,7 +110,7 @@ class NothingLeft(unittest.TestCase):
         self.drop = self.data / "agent_drop"
         self.done = self.drop / "_processed"
         self.done.mkdir(parents=True)
-        self.bus = EventBus(self.data / "events", Allowlist([self.tracked]),
+        self.bus = EventBus(Allowlist([self.tracked]),
                             store=store.Database(self.data / store.DB_NAME))
         self.addCleanup(self.bus.close)
 

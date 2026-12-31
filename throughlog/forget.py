@@ -21,7 +21,7 @@ Three properties this module is built around:
   is *not* matched by a time window: the tool refuses to guess when something
   happened before deleting it.
 
-**Two places, one answer.** Everything captured is in a day file, in the database, or in
+**Two places, one answer.** Everything captured is in the database, in an old day file, or in
 both, so both are searched and a match in either copy removes both. The database keeps
 file saves as stretches of work ("saved 12 times, 10:02 to 10:40"), so a stretch goes as a
 whole when any part of it is matched, and the day file loses the same saves. Build output
@@ -32,10 +32,10 @@ when that takes more than what was asked for.
 never its text, so a second delivery or an import of old files cannot bring it back.
 
 **It works while capture runs.** The database change is one transaction. In the day file
-the lines are overwritten with spaces where they stand, which cannot disturb a program
-that is adding to the end; past days are then rewritten without the gaps. Each day is then
-read again, and again until nothing matches, because an event captured in between is in
-the database and in the day file at different moments.
+the lines are overwritten with spaces where they stand, which cannot disturb an older
+version that is adding to the end; past days are then rewritten without the gaps. Each day
+is then read again, and again until nothing matches, because an event can be captured in
+between.
 
 **It can always be finished.** Stopped half way, the same command finds what is left: lines
 and agent reports whose events are already marked forgotten count as matches, and the
@@ -62,6 +62,7 @@ from typing import Any, Callable, Iterable, Iterator
 from throughlog import safejson, store
 from throughlog.store import Database, DayRows, FileRow, Known, StoreError, referenced_diffs
 from throughlog.timeline import effective_dt
+from throughlog.waiting import Waiting
 
 # Payload keys whose values name an application/executable, for ``--app``.
 # ``shell``/``tool`` are here because a SHELL_COMMAND names its program in those
@@ -403,6 +404,10 @@ def _decide(day: str, lines: list[_Line], rows: DayRows, known: Known,
             out.alongside += len(part) - len(direct)
             dropped = [s for s in (row.spans if row else []) if _inside(s[0], span)]
             removed += dropped
+            # An export writes a stretch as one line, and that copy may be put back. It is
+            # numbered by where the stretch starts, in the database or over both places.
+            out.marks |= {store.fingerprint(ev) for ev in stored}
+            out.marks.add(store.stretch_mark(day, path, span[0]))
             only_stored = sum(sum(s[2].values()) for s in dropped) - len(
                 [ev for ev in counted if _inside(ev["ts_wall"], span)])
             if only_stored > 0:
@@ -431,6 +436,7 @@ def _decide(day: str, lines: list[_Line], rows: DayRows, known: Known,
         for line in here:
             take(line)
         out.alongside += len(here) - len(direct)
+        out.marks.add(store.stretch_mark(day, folder, "folder"))
         if count:
             out.folders.append(folder)
             out.types["FILE_CHANGE"] += only_stored
@@ -505,10 +511,19 @@ def plan_forget(events_dir: Path | str, criteria: Criteria, *,
     path = store.database_beside(root)
     db = store.open_reader(path) if path is not None and path.exists() else None
     ids: set[str] = set()
+    aside = store.WaitingDays(root)
     try:
-        for path in _day_paths(root, criteria, db, plan):
+        try:
+            aside.read()
+            if aside.damaged:
+                plan.damaged[aside.damaged_in] = aside.damaged
+        except OSError:
+            plan.unreadable.append(str(aside.file.path))
+            aside = None
+        for path in _day_paths(root, criteria, db, plan, aside):
             try:
                 lines = _lines_of(path.read_bytes()) if path.exists() else []
+                lines += _waiting_lines(path.stem, lines, aside)
             except OSError:
                 plan.unreadable.append(str(path))
                 continue
@@ -528,6 +543,15 @@ def plan_forget(events_dir: Path | str, criteria: Criteria, *,
                     matched=found.matched, damaged=found.damaged, alongside=found.alongside,
                     types=dict(found.types),
                     samples=[_describe(ev) for ev in found.shown[:samples_per_day]]))
+        for day in _whole_days(criteria) if aside is not None else ():
+            if n := aside.damaged_of(day):
+                own = next((d for d in plan.days if d.date == day), None)
+                if own is None:
+                    own = DayPlan(date=day, path=root / f"{day}.jsonl")
+                    plan.days.append(own)
+                own.total += n
+                own.matched += n
+                own.types["unreadable"] = n
         folder = _reports_folder(root)
         goes = _report_test(folder, criteria, ids, db)
         picked = [r for _, reports in _report_files(folder, plan.report_errors)
@@ -545,13 +569,29 @@ def _describe_report(report: dict[str, Any]) -> str:
     return _describe({**report, "payload": payload if isinstance(payload, dict) else {}})
 
 
+def _whole_days(criteria: Criteria) -> tuple[str, ...]:
+    """The days that go whatever is in them, so also what nobody can read of them."""
+    return () if criteria.has_event_predicate else tuple(dict.fromkeys(criteria.dates))
+
+
 def _nothing_stored() -> tuple[DayRows, Known]:
     return DayRows([], {}, {}), Known({}, set(), set())
 
 
+def _waiting_lines(day: str, lines: list[_Line], aside: store.WaitingDays | None
+                   ) -> list[_Line]:
+    """The day's events the database could not take yet, without copies of ``lines``."""
+    waits = aside.read().get(day, []) if aside is not None else []
+    there = {store.fingerprint(x.ev) for x in lines if x.ev} if waits else set()
+    return [_Line(-1, raw, ev) for raw, ev in waits if store.fingerprint(ev) not in there]
+
+
 def _day_paths(root: Path, criteria: Criteria, db: Database | None,
-               told: "ForgetPlan | ForgetOutcome") -> list[Path]:
+               told: "ForgetPlan | ForgetOutcome",
+               aside: store.WaitingDays | None) -> list[Path]:
     paths = set(root.glob("*.jsonl"))
+    if aside is not None:
+        paths |= {root / f"{day}.jsonl" for day in aside.read()}
     if db is not None:
         try:
             paths |= {root / f"{day}.jsonl" for day in db.days()}
@@ -560,11 +600,17 @@ def _day_paths(root: Path, criteria: Criteria, db: Database | None,
     return sorted(p for p in paths if not criteria.dates or p.stem in criteria.dates)
 
 
+def _unchecked(where: str, n: int) -> str:
+    """``where`` is a day, or a file beside the database, which the owner may delete."""
+    return (f"  warning: {where} has {n} damaged record(s) that could not be checked; they "
+            "are kept." + ("" if where.isdigit() else
+                           " If they may hold it, delete that file from the data folder."))
+
+
 def _unchecked_lines(plan: ForgetPlan) -> list[str]:
     """What this command could not look inside. Said out loud because the text someone
     wants gone may be sitting in exactly the line that could not be read."""
-    out = [f"  warning: {date} has {n} damaged record(s) that could not be checked; "
-           f"they are kept." for date, n in sorted(plan.damaged.items())]
+    out = [_unchecked(where, n) for where, n in sorted(plan.damaged.items())]
     out.extend(f"  warning: could not read {bad} — left untouched."
                for bad in plan.unreadable)
     out.extend(f"  warning: agent report {bad}" for bad in plan.report_errors)
@@ -591,7 +637,7 @@ def format_plan(plan: ForgetPlan, criteria: Criteria) -> str:
             out.append(f"    includes {d.alongside} file save(s) from the same stretch of "
                        "work as a match. A stretch is removed as a whole.")
     for d in plan.emptied:
-        out.append(f"  note: {d.date} would be emptied completely and its day file removed.")
+        out.append(f"  note: {d.date} would be emptied completely.")
     if plan.reports:
         out.append(f"[tl] would remove {plan.reports} processed agent report(s), kept as "
                    "they were delivered:")
@@ -614,6 +660,7 @@ class ForgetOutcome:
     sidecars_removed: int = 0
     damaged_kept: int = 0
     reports_removed: int = 0
+    unchecked: str = ""             # what is left that nobody could read, among the waiting
     problem: str = ""               # why the database could not be changed
     errors: list[str] = field(default_factory=list)
 
@@ -666,6 +713,16 @@ def _remove_lines(path: Path, lines: list[_Line], out: ForgetOutcome) -> None:
     except OSError:                 # still held open by capture; the text is gone already
         with open(path, "ab") as f:
             f.write(b"\n")          # a new size, so the day still counts as changed
+
+
+def _remove_waiting(file: Waiting | None, day: str, marks: set[bytes]) -> None:
+    def new(raw: bytes) -> bytes | None:
+        ev = store.parse_line(raw)
+        goes = ev is not None and store.day_of(ev.get("ts_wall")) == day \
+            and store.fingerprint(ev) in marks
+        return b"" if goes else None
+    if file is not None:
+        file.change(new)
 
 
 def _reports_folder(events_dir: Path) -> Path:
@@ -739,13 +796,14 @@ _MAX_ROUNDS = 10
 
 
 def _forget_day(path: Path, criteria: Criteria, db: Database | None, beside: Path | None,
-                ids: set[str], out: ForgetOutcome) -> None:
-    """One day, until a fresh look at both places finds nothing more to remove."""
+                aside: store.WaitingDays | None, ids: set[str], out: ForgetOutcome) -> None:
+    """One day, until a fresh look at every place finds nothing more to remove."""
     removed = 0
     counted: set[bytes] = set()     # gone from the database, its line found a round later
     for _ in range(_MAX_ROUNDS):
         try:
             lines = _lines_of(path.read_bytes()) if path.exists() else []
+            lines += _waiting_lines(path.stem, lines, aside)
         except OSError as exc:
             out.errors.append(f"{path}: {exc}")
             return
@@ -770,7 +828,9 @@ def _forget_day(path: Path, criteria: Criteria, db: Database | None, beside: Pat
             return
         ids |= found.ids
         try:
-            _remove_lines(path, found.lines, out)
+            _remove_lines(path, [x for x in found.lines if x.start >= 0], out)
+            if aside is not None:
+                _remove_waiting(aside.file, path.stem, found.marks)
         except OSError as exc:
             out.errors.append(f"{path}: {exc}")
             return
@@ -801,8 +861,8 @@ def _sweep(root: Path, diffs_dir: Path, db: Database | None, out: ForgetOutcome)
         return
     live = _referenced_diffs(root)
     if live is None:
-        out.errors.append("skipped the diff-sidecar sweep: a day file could not "
-                          "be read, so orphans cannot be identified safely.")
+        out.errors.append("skipped the diff-sidecar sweep: the captured events could "
+                          "not all be read, so orphans cannot be identified safely.")
         return
     for patch in patches:
         if patch.stem in live:
@@ -838,8 +898,8 @@ def finish_forget(events_dir: Path | str, criteria: Criteria, *,
 
 def apply_forget(events_dir: Path | str, criteria: Criteria, *,
                  diffs_dir: Path | str | None = None) -> ForgetOutcome:
-    """Remove the matches from the database, the day files and the processed agent
-    reports, then drop any diff sidecar nothing references any more.
+    """Remove the matches from the database, the events waiting for it, the day files and
+    the processed agent reports, then drop any diff sidecar nothing references any more.
 
     The database goes first, in one transaction per day that also remembers what was
     forgotten. If anything stops this half way, running it again finishes the job: what is
@@ -860,8 +920,22 @@ def apply_forget(events_dir: Path | str, criteria: Criteria, *,
     ids: set[str] = set()
     try:
         listed = db if db is not None and beside.exists() else None
-        for path in _day_paths(root, criteria, listed, out):
-            _forget_day(path, criteria, db, beside, ids, out)
+        aside = store.WaitingDays(root)
+        try:
+            aside.read()
+        except OSError as exc:
+            out.errors.append(f"{aside.file.path}: {exc}")
+            aside = None
+        for path in _day_paths(root, criteria, listed, out, aside):
+            _forget_day(path, criteria, db, beside, aside, ids, out)
+        if aside is not None:
+            try:
+                out.removed += sum(map(aside.remove_damaged, _whole_days(criteria)))
+                aside.read()
+                if aside.damaged:
+                    out.unchecked = _unchecked(aside.damaged_in, aside.damaged)
+            except OSError as exc:
+                out.errors.append(f"{aside.file.path}: {exc}")
         stored = db if db is not None and beside.exists() else None
         folder = _reports_folder(root)
         out.reports_removed += remove_reports(
@@ -908,6 +982,8 @@ def format_outcome(outcome: ForgetOutcome, plan: ForgetPlan,
     if outcome.damaged_kept:
         out.append(f"[tl] {outcome.damaged_kept} damaged record(s) in the changed day(s) "
                    "could not be checked and were kept as they were.")
+    if outcome.unchecked:
+        out.append(outcome.unchecked)
     for e in outcome.errors:
         out.append(f"  error: {e}")
     return "\n".join(out)

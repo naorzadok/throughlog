@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import sqlite3
+import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -61,6 +62,19 @@ class Forgetting(Reading):
         return b"".join(p.read_bytes() for p in files)
 
 
+class AnotherFolder(unittest.TestCase):
+    """A folder of day files that is not a data folder has no database and no other files."""
+
+    def test_a_whole_day_goes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / f"{DAY}.jsonl"
+            file.write_text(json.dumps(titled(1, PHRASE)) + "\n", "utf-8")
+            out = apply_forget(Path(tmp), Criteria(dates=[DAY]))
+            self.assertEqual((out.errors, out.removed), ([], 1))
+            self.assertNotIn(PHRASE, "".join(p.read_text("utf-8")
+                                             for p in Path(tmp).rglob("*") if p.is_file()))
+
+
 class TwoPlaces(Forgetting):
     def test_an_event_goes_from_both(self) -> None:
         self.both([titled(1, "Client Z"), focus(2)])
@@ -95,7 +109,7 @@ class TwoPlaces(Forgetting):
         self.both(events)
         self.forget(between(0, 3000))
         after = plain(self.read()[0])
-        with self.db() as db, EventBus(self.events_dir, Allowlist([REPO]), store=db) as bus:
+        with self.db() as db, EventBus(Allowlist([REPO]), store=db) as bus:
             for ev in events:
                 bus.emit(NormalizedEvent.from_dict(ev))
         self.assertEqual(plain(self.read()[0]), after)
@@ -183,7 +197,7 @@ class NothingLeftBehind(Forgetting):
 
     def test_nor_while_capture_has_both_open(self) -> None:
         db = self.db()
-        bus = EventBus(self.events_dir, Allowlist([REPO]), store=db)
+        bus = EventBus(Allowlist([REPO]), store=db)
         self.addCleanup(bus.close)
         for ev in self.planted():
             bus.emit(NormalizedEvent.from_dict(ev))
@@ -314,28 +328,27 @@ class RunAgain(Forgetting):
 
 class WhileCapturing(Forgetting):
     def capture_during(self, times: int) -> forget.ForgetOutcome:
-        """Capture files one more matching event each time a day has just been read."""
+        """Capture files one more matching event each time a day has just been cleaned."""
         db = self.db()
-        bus = EventBus(self.events_dir, Allowlist([REPO]), store=db)
+        bus = EventBus(Allowlist([REPO]), store=db)
         self.addCleanup(bus.close)
         bus.emit(NormalizedEvent.from_dict(titled(1, PHRASE)))
         bus.emit(NormalizedEvent.from_dict(focus(2)))
-        real, sent = forget._lines_of, []
+        real, sent = forget._remove_lines, []
 
-        def read_then_capture(data: bytes) -> list:
-            lines = real(data)
+        def clean_then_capture(*args) -> None:
+            real(*args)
             if len(sent) < times:
                 sent.append(1)
                 bus.emit(NormalizedEvent.from_dict(titled(100 + len(sent), PHRASE)))
-            return lines
 
-        with mock.patch.object(forget, "_lines_of", read_then_capture):
+        with mock.patch.object(forget, "_remove_lines", clean_then_capture):
             return apply_forget(self.events_dir, Criteria(texts=(PHRASE,)))
 
     def test_an_event_captured_in_between_goes_as_well(self) -> None:
         out = self.capture_during(1)
         self.assertEqual((out.errors, out.removed, out.kept), ([], 2, 1))
-        self.assertNotIn(PHRASE, self.file.read_text("utf-8"))
+        self.assertNotIn(PHRASE.encode(), self.raw())
         self.assertEqual(self.ids(), ["focus-2"])
 
     def test_when_they_never_stop_it_says_so(self) -> None:

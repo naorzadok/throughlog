@@ -28,7 +28,7 @@ _NOBODY = {"dev", "me", "you", "user", "username", "name", "public", "runner", "
 
 _CAPTURED = re.compile(
     r"(?:^|/)(?:data|journal)/|(?:^|/)(?:config|projects)\.json$|(?:^|/)\.env$"
-    r"|\.(?:jsonl|patch|db|sqlite3?|db-wal|db-shm)$", re.I)
+    r"|\.(?:jsonl|patch|db|sqlite3?|db-wal|db-shm|db\.waiting(?:\.damaged)?)$", re.I)
 
 
 def check_path(path: str) -> str:

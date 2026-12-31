@@ -5,16 +5,17 @@ and no captured corpus can still produce a populated, correctly-attributed,
 privacy-clean dashboard. If any of this regresses, the launch front door breaks.
 """
 
-import json
+import io
 import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from throughlog import demo
+from throughlog import demo, store
 from throughlog import synthesize as syn
 from throughlog.categorize import categorize_events
 from throughlog.schema import AGENT_REPORT, validate, IDLE_START, IDLE_END
@@ -55,8 +56,7 @@ class DemoEvents(unittest.TestCase):
 
 class DemoPipeline(unittest.TestCase):
     def _run(self, out: Path):
-        store = demo.write_demo_thinlog(out / f"{demo.DEMO_DAY}.jsonl")
-        raw = [json.loads(l) for l in store.read_text(encoding="utf-8").splitlines()]
+        raw, _ = store.read_captured(demo.write_demo_day(out))
         from throughlog.schema import NormalizedEvent
         events = [NormalizedEvent.from_dict(d) for d in reconcile(raw)]
         categorize_events(events, demo.DEMO_PROJECTS, client=None)
@@ -79,12 +79,19 @@ class DemoPipeline(unittest.TestCase):
             self.assertIn("### Agent activity", acme)        # the wedge shows
             self.assertIn("claude-code", acme)
 
-    def test_thinlog_write_is_deterministic(self):
-        # Byte-stable output is what lets the demo be screenshot-stable.
+    def test_every_run_stores_the_same_day(self):
+        # What lets the demo be screenshot-stable.
         with tempfile.TemporaryDirectory() as d:
-            a = demo.write_demo_thinlog(Path(d) / "a.jsonl").read_bytes()
-            b = demo.write_demo_thinlog(Path(d) / "b.jsonl").read_bytes()
+            a, b = (store.read_captured(demo.write_demo_day(Path(d) / name))
+                    for name in "ab")
             self.assertEqual(a, b)
+            self.assertEqual(len(a[0]), len(demo.build_demo_events()))
+
+    def test_the_stored_day_passes_the_audit(self):
+        from throughlog.privacy.gate import _audit_main
+        with tempfile.TemporaryDirectory() as d, redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                _audit_main(["--audit", str(demo.write_demo_day(Path(d)))]), 0)
 
 
 if __name__ == "__main__":

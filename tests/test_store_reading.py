@@ -148,10 +148,12 @@ class Repairs(Case):
         db._pending.extend(events)
         with mock.patch.object(store.Database, "_put_event", staticmethod(put)):
             self.assertFalse(db.flush())
-            self.assertTrue(db.flush())
+            self.assertFalse(db.flush())        # one goes on waiting in the file
         self.assertEqual([e["payload"]["anchor"] for e in db.events()], ["window 1", "window 3"])
         self.assertIn("git", db.source_health())
-        self.assertEqual(db.health()["lost"], 1)
+        health = db.health()
+        self.assertEqual((health["pending"], health["lost"]), (0, 0))
+        self.assertGreater(health["waiting"], 0)
 
     def test_a_damaged_record_does_not_block_what_comes_after(self) -> None:
         with self.db() as db:
@@ -220,9 +222,9 @@ class Forgotten(Case):
         db.write_events([focus(1), save(1), focus(2)])
         self.assertEqual(db.day_counts(), {DAY: {"FOCUS_SESSION": 1}})
 
-    def test_the_bus_does_not_write_it_to_the_day_file_again(self) -> None:
+    def test_the_bus_does_not_take_it_again(self) -> None:
         db = self.db()
-        bus = EventBus(self.dir / "events", Allowlist([REPO]), store=db)
+        bus = EventBus(Allowlist([REPO]), store=db)
         self.addCleanup(bus.close)
         with db.editing():
             db.remember_forgotten([store.fingerprint(focus(1))])
@@ -232,7 +234,7 @@ class Forgotten(Case):
 
     def test_a_check_that_fails_records_the_event(self) -> None:
         db = self.db()
-        bus = EventBus(self.dir / "events", Allowlist([REPO]), store=db)
+        bus = EventBus(Allowlist([REPO]), store=db)
         self.addCleanup(bus.close)
         self.path.write_bytes(b"garbage " * 100)
         self.assertTrue(bus.emit(NormalizedEvent.from_dict(focus(1))))

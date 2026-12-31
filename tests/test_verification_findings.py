@@ -70,6 +70,7 @@ class RegressionGuards(unittest.TestCase):
         from throughlog.sources.agent_ingest import ingest_report
         from throughlog.bus import EventBus
         from throughlog.privacy.allowlist import Allowlist
+        from throughlog.store import DB_NAME, Database, captured_days
         from throughlog.synthesize import load_events
 
         raw = {
@@ -84,11 +85,11 @@ class RegressionGuards(unittest.TestCase):
         self.assertEqual(ev.trust, "validated")  # documents the validation gap
 
         d = tempfile.mkdtemp()
-        bus = EventBus(os.path.join(d, "events"), Allowlist([os.path.join(os.sep, "repo")]))
+        bus = EventBus(Allowlist([os.path.join(os.sep, "repo")]),
+                       store=Database(os.path.join(d, DB_NAME)))
         self.assertTrue(bus.emit(ev))            # persists through gate+bus
         bus.close()
-        path = os.path.join(d, "events",
-                            os.listdir(os.path.join(d, "events"))[0])
+        path, = captured_days(os.path.join(d, "events"))
         # Documented contract: synthesis never crashes on persisted data.
         events = load_events(path)               # <-- raises ValueError today
         self.assertEqual(len(events), 1)

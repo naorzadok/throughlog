@@ -24,7 +24,7 @@ python -m throughlog.cli synthesize                        # the default nightly
 python -m throughlog.cli synthesize --days 22 --redo       # rewrite 22 days, ignoring the watermark
 python -m throughlog.cli synthesize --all                  # every day on disk (expensive)
 python -m throughlog.cli synthesize --replay --no-llm      # deterministic; uses the demo day if there is no corpus
-python -m throughlog.cli synthesize --date 20260506        # data/events/<date>.jsonl
+python -m throughlog.cli synthesize --date 20260506        # one captured day
 python -m throughlog.cli synthesize --date 20260506 --rebuild-partial   # a day that can only be read in part; asks first
 python -m throughlog.cli synthesize --events path/to/log.jsonl
 # What the last run did (also in the dashboard control bar):
@@ -40,8 +40,8 @@ python -m throughlog.categorize  --smoke      # Phase 1 on an ambiguous event
 python -m throughlog.synthesize  --smoke      # Phase 2: archive, overview, executive summary
 
 # Privacy audit: show that a store leaks nothing, and list what it holds
-python -m throughlog.cli demo --no-serve && python -m throughlog.privacy.gate --audit data/demo/20260624.jsonl
-python -m throughlog.privacy.gate --audit data/events/20260808.jsonl --no-inventory   # leak check only
+python -m throughlog.cli demo --no-serve && python -m throughlog.privacy.gate --audit data/demo/events/20260624.jsonl
+python -m throughlog.privacy.gate --audit data/events/20260808.jsonl --no-inventory   # leak check only. The path names the day; no such file is needed
 
 # Live capture (needs: pip install -e .[capture])
 python -m throughlog.cli capture                           # supervisor, Ctrl+C to stop

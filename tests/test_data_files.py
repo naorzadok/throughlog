@@ -1,7 +1,6 @@
 """`.jsonl` data files are recorded, and ThroughLog never records itself."""
 from __future__ import annotations
 
-import json
 import os
 import sys
 import tempfile
@@ -16,6 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from throughlog.bus import EventBus
 from throughlog.privacy.gate import Allowlist
 from throughlog.sources import fs_git
+from throughlog.store import DB_NAME, Database, captured_days, read_captured
 from throughlog.sources.fs_git import (
     FileChurnFilter, RawFsEvent, make_excluder, watch_live,
 )
@@ -72,15 +72,17 @@ class OwnFolder(unittest.TestCase):
             root = Path(tmp).resolve()
             own = root / "tl_data"
             (own / "events").mkdir(parents=True)
-            bus = EventBus(own / "events", Allowlist([str(root)]))
+            bus = EventBus(Allowlist([str(root)]),
+                           store=Database(own / DB_NAME))
             stop = threading.Event()
             t = threading.Thread(target=watch_live, args=(bus, [str(root)]),
                                  kwargs={"stop": stop, "exclude": [own]}, daemon=True)
             t.start()
 
             def stored():
-                return [json.loads(line) for f in (own / "events").glob("*.jsonl")
-                        for line in f.read_text(encoding="utf-8").splitlines()]
+                bus.store.flush()
+                return [e for day in captured_days(own / "events")
+                        for e in read_captured(day)[0]]
             try:
                 deadline = time.monotonic() + 5
                 n = 0

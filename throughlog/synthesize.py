@@ -593,7 +593,7 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
     # Android work contributes ~2,000 build artifacts, and 2,000 lines nobody will
     # read is how a permanent record stops being readable. The folder and the count
     # are the whole content — "Gradle rebuilt app/build 1,842 times" is the fact,
-    # and the individual paths live in data/events/ for as long as retention keeps
+    # and the individual files are in the captured events for as long as retention keeps
     # them, which is exactly the tier that is allowed to age out.
     if gen_folders:
         total = sum(gen_folders.values())
@@ -1764,7 +1764,7 @@ def _write_day_shapes(journal_dir: Path, evs: Sequence[Any],
                       kept: Iterable[str] = ()) -> list[str]:
     """Fold each day in the batch and park its shape in ``journal/shapes/``.
 
-    ``data/events/`` is purged at ninety days (:mod:`throughlog.retention`) and
+    The captured events are purged at ninety days (:mod:`throughlog.retention`) and
     ``journal/`` never is, so without this the Timeline goes blank exactly as far
     back as the raw store reaches and a year-old day has prose about it but no
     shape at all. A :class:`~throughlog.blocks.DayShape` is a few dozen numbers —
@@ -1883,7 +1883,8 @@ def _record_day_statuses(journal_dir: Path, prior: dict[str, dict[str, Any]],
                          worked: set[str], tried: set[str], seen: set[str],
                          sizes: dict[str, int] | None, result: "SynthesisRun",
                          deleted: Iterable[str] = (), unsure: Iterable[str] = (),
-                         partial: Iterable[str] = ()) -> None:
+                         partial: Iterable[str] = (), rebuild: Iterable[str] = (),
+                         marks: dict[str, str] | None = None) -> None:
     """Save what became of each day, and count the run from those records.
 
     With ``sizes`` (a run over real day files) only those days are recorded: a stray
@@ -1892,8 +1893,10 @@ def _record_day_statuses(journal_dir: Path, prior: dict[str, dict[str, Any]],
     A day in ``deleted`` keeps what is recorded for projects this batch no longer shows.
     A day in ``unsure`` keeps its whole record. So does one in ``partial``, except for the
     number of attempts, unless it has none or something was written of it: then it is
-    failed, and owed until it can be read completely."""
-    records = dict(prior)
+    failed, and owed until it can be read completely. ``marks`` is what
+    ``daystatus.before_writing`` gave; a kept record keeps its own, unless the owner had the
+    day written again (``rebuild``)."""
+    records: dict[str, dict[str, Any]] = {}
     for day in sorted(seen.union(sizes or (), partial)):
         if sizes is not None and day not in sizes:
             continue
@@ -1905,9 +1908,11 @@ def _record_day_statuses(journal_dir: Path, prior: dict[str, dict[str, Any]],
         before = {pid: rec for pid, rec in before.items() if pid} \
             if isinstance(before, dict) else {}
         if day in partial:
-            if old and not got:
+            if old and old.get("status") and not got:
                 tries = old.get("attempts")
                 records[day] = {**old, "attempts": 1 + (tries if isinstance(tries, int) else 0)}
+                if day in rebuild and marks and day in marks:
+                    records[day]["database"] = marks[day]
                 continue
             states = {pid: daystatus.project_status(old, pid) for pid in before}
             got = {**{pid: (rec.get("status", daystatus.PENDING), rec.get("reason", ""))
@@ -1917,11 +1922,12 @@ def _record_day_statuses(journal_dir: Path, prior: dict[str, dict[str, Any]],
             got = {**{pid: _after_deletion(rec) for pid, rec in before.items()}, **got} \
                 or {"": (daystatus.FACTS_ONLY, daystatus.DELETED_RAW)}
         rec = daystatus.updated(old, got, tried=day in tried,
-                                size=(sizes or {}).get(day))
-        if old and all(old.get(k) == rec.get(k) for k in rec if k != "updated"):
-            rec = old
+                                size=(sizes or {}).get(day), database=(marks or {}).get(day))
+        if old and all(old.get(k) == rec.get(k) for k in {*old, *rec} if k != "updated"):
+            continue
         records[day] = rec
-    daystatus.save(journal_dir, records)
+    if records and not daystatus.save(journal_dir, records):
+        result.problems.append(daystatus.NOT_SAVED)
 
     for day, got in outcomes.items():
         states = {s for s, _ in got.values()}
@@ -1966,6 +1972,12 @@ def _days_to_enter(current: dict[str, str], prior: dict[str, Any]) -> set[str]:
                 if d not in entered or (entered[d] and entered[d] != sha)}
     legacy = set(prior.get("synth_days") or [])
     return {d for d in current if d not in legacy}
+
+
+def _entered(prior: dict[str, Any]) -> dict[str, str]:
+    """The watermark, with the days of its older shape as done, hash unknown."""
+    return {**dict.fromkeys(prior.get("synth_days") or [], ""),
+            **(prior.get("entered_days") or {})}
 
 
 def _load_synth_state(journal_dir: Path) -> dict[str, dict[str, Any]]:
@@ -2082,7 +2094,8 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         options: SynthesisOptions | None = None,
         day_sizes: dict[str, int] | None = None,
         catch_up: bool = False, incomplete: set[str] | None = None,
-        rebuild: set[str] | None = None) -> SynthesisRun:
+        rebuild: set[str] | None = None,
+        marks: dict[str, str] | None = None, lost: set[str] | None = None) -> SynthesisRun:
     """Synthesize a batch of CATEGORIZED events into overview/archive/entries/daily/exec
     files.
 
@@ -2099,6 +2112,9 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
 
     ``rebuild`` names incomplete days whose sections are replaced all the same, which loses
     what only the unreadable records held. Only the owner's own command may ask for it.
+
+    ``marks`` says which database each day was written from, and ``lost`` names the days
+    whose journal came from another one (``daystatus.before_writing``).
     """
     options = options or DEFAULT_SYNTHESIS
     today = today or date.today().isoformat()
@@ -2158,6 +2174,17 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
             groups.pop(pid, None)
             if daily := (stored_state.get(pid) or {}).get("daily"):
                 paragraphs[pid] = daily
+    # Before the first archive: a run killed from here on leaves a journal whose days say
+    # which database they came from. A rebuilt day from another database keeps its old mark
+    # until the end: it holds the day back, and only the owner may finish what they began.
+    being_written = rebuild.union(_date_key(e.ts_wall) for evlist in groups.values()
+                                  for e in evlist)
+    new_marks = {d: marks[d] for d in being_written - (rebuild & set(lost or ()))
+                 if (marks or {}).get(d)
+                 and marks[d] != (statuses.get(d) or {}).get("database")}
+    if (new_marks or rebuild) and daystatus.change(
+            journal_dir, lambda there: daystatus.begin(there, new_marks, rebuild)):
+        daystatus.begin(statuses, new_marks, rebuild)
     _empty_sections(journal_dir, rebuild, groups)
 
     for pid in sorted(groups):
@@ -2276,6 +2303,12 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         # Tier-2 detailed entries: one append-only file per month, same idempotent
         # by-date merge as the archive. Only written when entry-writing is enabled.
         if pd.entries_by_period:
+            if rebuild and use_state:
+                # Killed from here on, the entry is of a part, but the hash of the whole day
+                # would still call it done when the day can be read again.
+                new_state[pid] = {**prior, "entered_days": {
+                    d: sha for d, sha in _entered(prior).items() if d not in rebuild}}
+                _save_synth_state(journal_dir, new_state)
             entries_dir = project_dir / "entries"
             entries_dir.mkdir(parents=True, exist_ok=True)
             for month, section in pd.entries_by_period.items():
@@ -2300,9 +2333,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
             # and the day can never be written properly without `--redo`. Which is
             # exactly what a keyless sweep, or a night against a spent free-tier quota,
             # would have quietly done to a month of history.
-            entered = dict(prior.get("entered_days") or {})
-            for legacy_day in (prior.get("synth_days") or []):
-                entered.setdefault(legacy_day, "")   # migrate: done, hash unknown
+            entered = _entered(prior)
             for day in entry_only & pd.entered_days:
                 entered[day] = day_fps[day]
             # A caught-up day is not the batch the fingerprint and paragraph describe.
@@ -2322,7 +2353,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     kept_days = set().union(*not_written.values())
     result.problems += [
         f"{_date_label(d)}: {daystatus.PARTLY_READ}. " + (
-            "It was written again from the part that could be, as you asked" if d in rebuild
+            "It was written again from what could be read, as you asked" if d in rebuild
             else "What the journal has of that day was kept" if d in kept_days
             else "The part that could be read was written" if outcomes.get(d)
             else "Nothing was written of it")
@@ -2332,7 +2363,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         _save_synth_state(journal_dir, new_state)
     _record_day_statuses(journal_dir, statuses, outcomes, worked, tried,
                          {_date_key(e.ts_wall) for e in evs}, day_sizes, result,
-                         deleted or (), unsure, partial)
+                         deleted or (), unsure, partial, rebuild, marks)
 
     # Nothing changed this run (all projects reused/not-due): the daily/exec/period files
     # on disk are still correct, so don't re-bill the model rebuilding them (and don't
@@ -2370,7 +2401,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
 
 
 def load_events(path: str | Path) -> list[NormalizedEvent]:
-    """Read a persisted thin-log JSONL, reconcile to real order, return events."""
+    """Read one captured day, reconcile to real order, return events."""
     from throughlog.timeline import load_jsonl, reconcile
     return oldtime.mark([NormalizedEvent.from_dict(d) for d in reconcile(load_jsonl(path))],
                         Path(path).parent.parent)

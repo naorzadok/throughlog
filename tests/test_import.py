@@ -366,12 +366,15 @@ class Interrupted(Importing):
 
     def test_the_recorder_may_run_during_the_import(self) -> None:
         self.day_file([focus(1)])
-        bus = EventBus(self.events_dir, Allowlist([REPO]), store=self.db())
+        bus = EventBus(Allowlist([REPO]), store=self.db())
         self.addCleanup(bus.close)
 
         def emit(n: int) -> None:
             bus.emit(NormalizedEvent.from_dict(captured([focus(n, n)])[0]))
+        before = self.file.read_bytes()
         emit(2)
+        self.assertEqual(self.file.read_bytes(), before)        # nothing is added to it
+        self.assertEqual(sorted(e["event_id"] for e in self.read()[0]), ["focus-1", "focus-2"])
         real = importer._prepare
 
         def meanwhile(*a):
@@ -419,9 +422,9 @@ class Reading_(Importing):
 
     def test_a_day_keeps_its_size_when_its_old_file_goes(self) -> None:
         self.day_file(self.sample())
+        self.run_import()
         with store.Captured(self.events_dir) as captured:
             before = captured.size(self.file)
-        self.run_import()
         found = importer.old_files(self.setup())
         self.assertEqual(found.days, [self.file])
         importer.delete_old(self.setup(), found.days)
@@ -678,12 +681,19 @@ class Command(Importing):
         self.tl("--yes")
         self.tl("--delete-old-files", answer="y")
         code, text = self.tl("--export", str(self.dir / "back"))
-        self.assertEqual((code, "1 days written" in text), (0, True), text)
+        self.assertEqual((code, "1 day written" in text), (0, True), text)
         self.assertIn("in place of the ones with the same name. Keep the old ones aside", text)
         with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute("UPDATE events SET body = '{' WHERE event_id = 'focus-1'")
         code, text = self.tl("--export", str(self.dir / "again"))
         self.assertEqual((code, "2026-06-24" in text), (1, True), text)
+
+    def test_going_back_does_not_call_a_day_of_the_database_alone_incomplete(self) -> None:
+        self.stored([focus(3, 9)])
+        code, text = self.tl("--export", str(self.dir / "back"))
+        self.assertEqual((code, "1 day written" in text), (0, True), text)
+        self.assertIn("There is no old file for 2026-06-24.", text)
+        self.assertNotIn("not complete", text)
 
     def test_going_back_names_what_was_forgotten_or_deleted_and_exits_1(self) -> None:
         self.day_file([save(1), save(2, 5)])

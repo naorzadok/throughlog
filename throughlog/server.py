@@ -832,7 +832,7 @@ def untracked_work(data_dir_path: Path, cfg: dict[str, Any],
 def capture_inventory(data_dir_path: Path, *, days: int = 7) -> Any:
     """What the store actually holds, for the Settings "what's being captured" card.
 
-    Bounded to the most recent ``days`` day-files for the same reason as
+    Bounded to the most recent ``days`` captured days for the same reason as
     :func:`untracked_work`: this runs on every Settings render, and a busy day is tens
     of thousands of events. A week is the right bound because the card is about the
     *shape* of capture, which saturates after a day or two — scanning the whole corpus
@@ -928,8 +928,7 @@ def backfill_project(entry: dict[str, Any], cfg: dict[str, Any],
         if not repos:
             return 0
         ddir = Path(data_dir_path)
-        bus = EventBus(ddir / "events",
-                       Allowlist([str(r) for r in allowlist_roots(cfg, projects)]),
+        bus = EventBus(Allowlist([str(r) for r in allowlist_roots(cfg, projects)]),
                        diff_policy=diff_policy_from(cfg, projects),
                        store=store.Database(ddir / store.DB_NAME))
         try:

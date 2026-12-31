@@ -59,7 +59,7 @@ class PlantedProblems(unittest.TestCase):
 
     def test_personal_files_and_stores_fail_by_name(self):
         for name in ("config.json", "projects.json", "data/throughlog.db", "journal/daily.md",
-                     "x/.env", "ab.patch"):
+                     "copy.db.waiting", "copy.db.waiting.damaged", "x/.env", "ab.patch"):
             with self.subTest(name):
                 self.assertTrue(check_repo.check_path(name))
         for name in ("config.example.json", "sim/scenarios/a1.json", "throughlog/journal_view.py"):

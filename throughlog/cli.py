@@ -1,11 +1,11 @@
 """tl — the ThroughLog command-line entry point — the deployable analysis surface.
 
     python -m throughlog.cli synthesize --replay              # the bundled real day
-    python -m throughlog.cli synthesize --date 20260506       # data/events/20260506.jsonl
-    python -m throughlog.cli synthesize --events some.jsonl    # an explicit thin-log file
+    python -m throughlog.cli synthesize --date 20260506       # one captured day
+    python -m throughlog.cli synthesize --events some.jsonl    # an explicit JSONL file
     python -m throughlog.cli synthesize --replay --no-llm      # deterministic only (offline)
 
-Wires the finished pipeline end-to-end: read a persisted thin-log -> reconcile to
+Wires the finished pipeline end-to-end: read the captured events -> reconcile to
 real order -> Phase 1 categorize (deterministic signal stack, LLM only for genuine
 ambiguity) -> Phase 2 synthesize (overview/archive/daily/executive summary). Live
 capture (the source adapters feeding the bus) is a separate concern; this command
@@ -79,7 +79,7 @@ def read_days(paths: list[Path], incomplete: set[str] | None = None
 
 
 def _resolve_sources(args: argparse.Namespace, cfg: dict[str, Any]) -> list[Path]:
-    """The day-files this run covers.
+    """The days this run covers.
 
     The bare, no-flags case is deliberately NOT "every file on disk" any more. Every
     automatic trigger takes this branch, and globbing the whole corpus meant a
@@ -253,7 +253,8 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
                  day_sizes: dict[str, int] | None = None,
                  catch_up: bool = False,
                  incomplete: set[str] | None = None,
-                 rebuild: set[str] | None = None
+                 rebuild: set[str] | None = None,
+                 sources: list[Path] | None = None
                  ) -> synthesize.SynthesisRun:
     """Phase 0 (mark build output) then Phase 1 (categorize) then Phase 2 (synthesize).
 
@@ -266,13 +267,30 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
     ones stored earlier from still being sent to the model.
 
     ``incomplete`` names the days ``gather_events`` could only read in part, and
-    ``rebuild`` those the owner asked to have written again all the same.
+    ``rebuild`` those the owner asked to have written again all the same. ``sources`` are
+    the days ``events`` came from. When this is not the database the journal of a day was
+    written from, the day is treated as one read in part.
     """
+    lost, marks = daystatus.before_writing(journal_dir, sources or [], rebuild or ())
     attribute(events, projects, client=client, use_commit_bodies=use_commit_bodies)
-    return synthesize.run(events, projects, journal_dir=journal_dir,
-                          client=client, today=today, options=options,
-                          day_sizes=day_sizes, catch_up=catch_up, incomplete=incomplete,
-                          rebuild=rebuild)
+    result = synthesize.run(events, projects, journal_dir=journal_dir,
+                            client=client, today=today, options=options,
+                            day_sizes=day_sizes, catch_up=catch_up,
+                            incomplete={*(incomplete or ()), *lost}, rebuild=rebuild,
+                            marks=marks, lost=lost)
+    for day in sorted(lost.intersection(result.partial)):
+        said = f"{_label(day)}: {daystatus.PARTLY_READ}"
+        at = next((i for i, p in enumerate(result.problems) if p.startswith(said)), None)
+        if at is None:
+            continue
+        what = result.problems[at][len(said):]
+        why = daystatus.LOST if day not in (incomplete or ()) else \
+            f"{daystatus.PARTLY_READ}, and {daystatus.LOST}"
+        result.problems[at] = f"{_label(day)}: {why}{what}" + (
+            "" if day in (rebuild or ()) else
+            ". If you have the database it was written from, put it back. To write the day "
+            f"from what is there: tl synthesize --date {day} --rebuild-partial")
+    return result
 
 
 def attribute(events: list[NormalizedEvent], projects: list[dict[str, Any]], *,
@@ -330,7 +348,8 @@ def _catch_up(cfg: dict[str, Any], ddir: Path, projects: list[dict[str, Any]],
         return run_pipeline(gather_events([path], partial), projects, journal_dir=journal_dir,
                             client=day_client, today=today, options=options,
                             use_commit_bodies=diff_policy_from(cfg, projects).commit_body,
-                            day_sizes=sizes, catch_up=True, incomplete=partial)
+                            day_sizes=sizes, catch_up=True, incomplete=partial,
+                            sources=[path])
 
     try:
         report = catchup.run(
@@ -366,18 +385,22 @@ def _label(day: str) -> str:
 
 
 def _kept_by_journal(events_dir: Path, journal_dir: Path, day: str) -> tuple[list[str], str]:
-    """The projects whose journal keeps its section of ``day`` because the day cannot be
-    read completely, and what can be read of it, in words. No project when it can."""
+    """The projects whose journal keeps its section of ``day`` because the day may
+    not be complete, and what can be read of it, in words. No project when it is."""
     notes: list[str] = []
     count = damaged = 0
+    database = store.database_beside(events_dir)
+    lost = daystatus.lost_days(daystatus.recorded(journal_dir, database)[0], [day], database)
     with store.Captured(events_dir) as captured:
         try:
             events, damaged = captured.read(events_dir / f"{day}.jsonl")
             count = len(events)
         except OSError:
             pass
-        if day not in captured.incomplete:
+        if day not in captured.incomplete and not lost:
             return [], ""
+        if lost:
+            notes.append(daystatus.LOST)
         if captured.problem:
             notes.append(captured.problem)
     held = synthesize.held_back(journal_dir, {day})
@@ -408,10 +431,10 @@ def _may_rebuild(args: argparse.Namespace, cfg: dict[str, Any],
     if not projects:
         print(f"[tl] nothing the journal has of {_label(day)} would be lost: an ordinary run.")
         return set(), None
-    print(f"[tl] {_label(day)} cannot be read completely: {readable}.\n"
+    print(f"[tl] {_label(day)} may not be complete: {readable}.\n"
           f"[tl] Its section in archive.md will be replaced for: {', '.join(projects)}.\n"
-          "[tl] What only the unreadable records held is then lost from the journal too, "
-          "for good. If you can restore the database from a backup, do that first.\n"
+          "[tl] Anything of that day that only the journal has is then lost for good. "
+          "If you can restore the database from a backup, do that first.\n"
           "[tl] The day's entries/ are only written again by a working model. The overview, "
           "daily.md and the weekly and monthly summaries are not changed. Any of them may "
           "still mention what you forgot.")
@@ -534,7 +557,7 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
                            client=client, today=today, options=options,
                            use_commit_bodies=diff_policy_from(cfg, projects).commit_body,
                            day_sizes=sizes or None, incomplete=partial,
-                           rebuild=rebuild, catch_up=bool(rebuild))
+                           rebuild=rebuild, catch_up=bool(rebuild), sources=sources)
     except Exception as exc:                    # noqa: BLE001 — must not vanish silently
         import traceback
         say(f"[tl] FAILED: {exc.__class__.__name__}: {exc}")
@@ -556,9 +579,9 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         _keep_day_results(ddir, journal_dir, say)
     say(f"[tl] days: {res.days_written} written, {res.days_facts_only} saved as facts only, "
         f"{res.days_failed} failed, {res.days_skipped} already current"
-        + (f", {len(res.partial)} not read completely" if res.partial else ""))
+        + (f", {len(res.partial)} may not be complete" if res.partial else ""))
     for problem in res.problems:
-        if daystatus.PARTLY_READ in problem:
+        if any(said in problem for said in daystatus.SAID):
             say(f"[tl] {problem}.")
     for day, before in entries.items():
         for name, text in _day_entries(journal_dir, day).items():
@@ -765,7 +788,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     # scrubbed and stamped exactly like a live one.
     if repos:
         roots = cfgmod.allowlist_roots(cfg, projects)
-        bus = EventBus(events_dir, Allowlist([str(r) for r in roots]),
+        bus = EventBus(Allowlist([str(r) for r in roots]),
                        diff_policy=cfgmod.diff_policy_from(cfg, projects),
                        store=store.Database(ddir / store.DB_NAME))
         try:
@@ -824,9 +847,9 @@ def cmd_adopt(args: argparse.Namespace) -> int:
         res = run_pipeline(events, projects, journal_dir=journal_dir,
                            client=client, today=today, options=options,
                            use_commit_bodies=diff_policy_from(cfg, projects).commit_body,
-                           incomplete=partial)
+                           incomplete=partial, sources=[events_dir / f"{day}.jsonl"])
         for problem in res.problems:
-            if daystatus.PARTLY_READ in problem:
+            if any(said in problem for said in daystatus.SAID):
                 print(f"  {problem}.")
         hit = sum(1 for e in events
                   if e.attribution and e.attribution.project_id in
@@ -855,8 +878,8 @@ def cmd_suggest(args: argparse.Namespace) -> int:
     if titles.mode_in(cfg):
         print("[tl] no suggestions while privacy mode is on.")
         return 0
-    if not events_dir.is_dir():
-        print(f"[tl] no captured events under {events_dir} — run `tl up` first.")
+    if not store.captured_days(events_dir):
+        print(f"[tl] no captured events under {events_dir.parent} — run `tl up` first.")
         return 0
 
     allow = Allowlist([str(r) for r in cfgmod.allowlist_roots(cfg, projects)])
@@ -870,7 +893,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
 
 
 def cmd_forget(args: argparse.Namespace) -> int:
-    """Remove already-captured events from the thin log.
+    """Remove already-captured events from every copy.
 
     The gate is prospective; this is the only way to change your mind afterwards, and
     it is the stated mitigation for the fact that a sensitive-app denylist fails open.
@@ -1008,16 +1031,25 @@ def cmd_import(args: argparse.Namespace) -> int:
 def _import_export(setup: Any, args: argparse.Namespace) -> int:
     from throughlog import importer
     done = importer.export(setup, Path(args.export))
-    print(f"[tl] {len(done.written)} days written to {args.export}. To go back to an older "
+    count = len(done.written)
+    print(f"[tl] {count} day{'' if count == 1 else 's'} written to {args.export}. To go back to an older "
           "version, quit ThroughLog and put these files in data/events in place of the ones "
           "with the same name. Keep the old ones aside.")
     print("[tl] A day not written is complete in data/events already, unless it is named here. "
           "What is recorded from now on is not in this copy, so quit ThroughLog before the "
           "export you use. ThroughLog does not remove old window titles from the copy or delete "
           "it: that is up to you.")
+    print("[tl] A copy you make before a 'tl forget' still holds what you forget. Make a new "
+          "one afterwards, and delete the earlier one.")
     if done.left_out:
         print(f"[tl] Left out, because you deleted them: "
               f"{', '.join(_label(d) for d in done.left_out)}.")
+    if days := done.no_old_file:
+        which = _label(days[0]) if len(days) == 1 else \
+            f"{len(days)} days between {_label(days[0])} and {_label(days[-1])}"
+        print(f"[tl] There is no old file for {which}. ThroughLog now records in the database "
+              "only, so that is usual, and what the database has is in the copy. If you deleted "
+              "an old file before it was imported, what only that file had is missing.")
     for problem in done.problems:
         print(f"[tl] {problem}")
     return 1 if done.problems else 0
@@ -1281,17 +1313,13 @@ def cmd_demo(args: argparse.Namespace) -> int:
     import shutil
     from throughlog import demo as demomod
     out = BASE_DIR / "data" / "demo"
-    # Store under events/ (the shape the bus produces) so the dashboard's Timeline
-    # and time-per-project chart discover the demo day via the normal events path.
-    store = out / "events" / f"{demomod.DEMO_DAY}.jsonl"
     journal = out / "journal"
 
     # The archive is append-only, so regenerate from a clean slate each run —
     # the demo must show exactly one day, however many times it is invoked.
     if out.exists():
         shutil.rmtree(out, ignore_errors=True)
-    demomod.write_demo_thinlog(store)
-    events = gather_events([store])
+    events = gather_events([demomod.write_demo_day(out)])
     print(f"[tl] demo: {len(events)} synthetic events -> {journal}  (no key needed)")
     res = run_pipeline(events, demomod.DEMO_PROJECTS, journal_dir=journal,
                        client=None, today=demomod.DEMO_TODAY)
@@ -1797,15 +1825,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     syn = sub.add_parser("synthesize", help="categorize + synthesize captured events")
     src = syn.add_mutually_exclusive_group()
-    src.add_argument("--events", help="explicit thin-log JSONL file")
-    src.add_argument("--date", metavar="YYYYMMDD", help="data/events/<date>.jsonl")
+    src.add_argument("--events", help="an explicit JSONL file of events")
+    src.add_argument("--date", metavar="YYYYMMDD", help="one captured day")
     src.add_argument("--replay", action="store_true",
                      help="the bundled real-day corpus in data/events_replay/")
     src.add_argument("--days", type=int, metavar="N",
-                     help="the most recent N day-files (default: config "
+                     help="the most recent N captured days (default: config "
                           "synthesis.run_window_days)")
     src.add_argument("--all", action="store_true",
-                     help="every day-file on disk (the old default; a full backfill)")
+                     help="every captured day (the old default; a full backfill)")
     syn.add_argument("--redo", action="store_true",
                      help="re-write days the watermark already covers (use after "
                           "improving prompts, or to repair a journal)")
@@ -1908,7 +1936,7 @@ def build_parser() -> argparse.ArgumentParser:
                          help="events at or after WHEN (14:00, 2026-08-07, full ISO)")
     fg.add_argument("--until", metavar="WHEN", help="events at or before WHEN")
     fg.add_argument("--date", action="append", metavar="YYYYMMDD",
-                    help="restrict to this day file (repeatable)")
+                    help="restrict to this day (repeatable)")
     fg.add_argument("--app", action="append", metavar="NAME",
                     help="events whose process (or a background window's) matches NAME")
     fg.add_argument("--title", action="append", metavar="TEXT",

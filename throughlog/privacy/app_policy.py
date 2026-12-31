@@ -4,7 +4,7 @@ Window titles are the widest capture surface in this product. ``gate._PATH_GATED
 covers only ``FILE_CHANGE``/``GIT_COMMIT``, so a focus session is persisted no matter
 which app produced it. That is deliberate — it is exactly what makes work in a
 not-yet-tracked folder recoverable later (see ``adopt.py``) — but it also means a
-banking tab or a WhatsApp thread lands in ``data/events/`` scrubbed only for secrets.
+banking tab or a WhatsApp thread lands in the captured events scrubbed only for secrets.
 
 The answer here is **anonymization, not dropping**. A denied session keeps its
 duration and is marked ``private``; everything identifying is discarded. The day
