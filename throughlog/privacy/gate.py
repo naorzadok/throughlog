@@ -37,6 +37,7 @@ stripped, and no title is anonymized.
 from __future__ import annotations
 
 import os
+import uuid
 from dataclasses import dataclass
 from pathlib import PureWindowsPath
 from typing import Any
@@ -398,10 +399,21 @@ def rescrub(ev: dict[str, Any], app_policy: AppPolicy = DEFAULT_APP_POLICY
     return out
 
 
+_ID_MAX = 200
+
+
+def usable_id(event_id: Any) -> bool:
+    """Whether the id a report came with can be used. It is stored as it is, so it must not
+    be a place for a secret."""
+    return isinstance(event_id, str) and 0 < len(event_id) <= _ID_MAX \
+        and not redactors.scrub(event_id, unknown=False)[1]
+
+
 def clean_report(report: Any) -> Any:
     """A kept copy of an agent report under today's rules, whatever its shape: copies kept
     by an older version are as the agent sent them. The same object when nothing had to
-    change. Its id stays, because that is how ``forget`` and retention find it."""
+    change. Its id stays, because that is how ``forget`` and retention find it, unless it
+    could not have been stored: then the event has another one, and so does the copy."""
     if not isinstance(report, dict):
         new = _redact_walk(report, set())
         return report if new == report else new
@@ -410,11 +422,19 @@ def clean_report(report: Any) -> Any:
         out = rescrub(report)
         if out is None:                     # a clipboard event, which is no longer kept
             out = {**report, "payload": {}}
-    done = ("event_id", "payload", "source", "privacy")
-    rest = {k: v for k, v in out.items()
-            if k not in done or not isinstance(v, (dict, str))}
+    # A payload that is a dict went through ``rescrub``, which knows its fields.
+    done = {"event_id", "source"} | ({"payload"} if isinstance(out.get("payload"), dict)
+                                     else set())
+    rest = {k: v for k, v in out.items() if k not in done}
     clean = _redact_walk(rest, set())
-    if clean == rest:
+    if "source" in out:
+        source = out["source"]
+        clean["source"] = _scrub_source(source, set()) if isinstance(source, dict) \
+            else _redact_walk(source, set())
+    if out.get("event_id") is not None:
+        eid = out["event_id"]
+        clean["event_id"] = eid if usable_id(eid) else uuid.uuid4().hex
+    if all(k in out and out[k] == v for k, v in clean.items()):
         return out
     return {**{k: v for k, v in out.items() if k not in rest}, **clean}
 

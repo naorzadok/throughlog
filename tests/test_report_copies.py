@@ -134,6 +134,22 @@ class CopiesAlreadyThere(Folder):
         self.clean()
         self.assertEqual(path.read_bytes(), before)
 
+    def test_a_secret_anywhere_else_in_them(self) -> None:
+        shapes = {
+            "id": {**self.raw(), "event_id": f"r-{TOKEN}"},
+            "long": {**self.raw(), "event_id": [TOKEN]},
+            "privacy": {**self.raw(), "privacy": {"note": TOKEN, TOKEN: 1}},
+            "text": {**self.raw(), "payload": f"used {TOKEN}", "source": f"by {TOKEN}"},
+            "source": {**self.raw(), "payload": None, "source": {"identity": TOKEN}}}
+        for name, made in shapes.items():
+            self.old(made, f"{name}.json")
+        self.clean()
+        self.assertEqual(bytes_holding(self.data, TOKEN), [])
+        before = {p.name: p.read_bytes() for p in self.done.iterdir()}
+        self.assertTrue(json.loads(before["id.json"])["event_id"])
+        self.clean()
+        self.assertEqual({p.name: p.read_bytes() for p in self.done.iterdir()}, before)
+
     def test_also_when_the_project_list_is_unreadable(self) -> None:
         self.old(self.raw(f"used {TOKEN}"))
         self.projects.write_text("{broken", "utf-8")
@@ -172,6 +188,33 @@ class BadAndLocked(Folder):
         (self.drop / "r.json").write_text(json.dumps(self.raw()), "utf-8-sig")
         self.read()
         self.assertEqual([e["trust"] for e in self.events()], ["validated"])
+
+    def test_other_encodings_of_json_are_no_mistake(self) -> None:
+        for n, encoding in enumerate(("utf-16", "utf-8-sig")):      # `>` in PowerShell 5.1
+            (self.drop / f"r{n}.json").write_text(json.dumps(self.raw(f"n{n}")), encoding)
+        self.read()
+        self.assertEqual([e["trust"] for e in self.events()], ["validated"] * 2)
+        self.assertEqual({self.kept(f"r{n}.json")["event_id"] for n in range(2)},
+                         {e["event_id"] for e in self.events()})
+
+    def test_a_missing_folder_for_the_copies_is_made(self) -> None:
+        self.done.rmdir()
+        self.leave(self.raw(f"used {TOKEN}"))
+        self.read()
+        self.assertIn("used ", self.kept()["payload"]["summary"])
+
+    def test_a_copy_that_cannot_be_kept_waits_and_is_not_called_unreadable(self) -> None:
+        self.leave(self.raw(f"used {TOKEN}"), "a.json")
+        with mock.patch.object(agent_ingest, "_keep", side_effect=OSError("full")):
+            for _ in range(3):
+                self.now += agent_ingest.GIVE_UP_SEC
+                self.read()
+        self.assertFalse((self.drop / agent_ingest.ASIDE).exists())
+        self.assertEqual([p.name for p in self.drop.iterdir() if p.is_file()],
+                         ["a.json" + agent_ingest.CLAIMED])
+        self.read()
+        self.assertEqual([e["trust"] for e in self.events()], ["validated"])
+        self.assertEqual(self.kept("a.json")["event_id"], self.events()[0]["event_id"])
 
     def test_a_bad_file_is_recorded_once_and_moved_aside(self) -> None:
         self.leave("{broken", "a.json")
@@ -273,6 +316,16 @@ class Retention(Aged):
         (self.done / name).write_text(json.dumps(
             {"type": "AGENT_REPORT", "ts_wall": ts_wall, "payload": {"summary": PHRASE}}),
             "utf-8")
+
+    def test_files_nobody_could_read_are_named(self) -> None:
+        aside = self.drop / "_unreadable"
+        self.assertNotIn(str(aside), format_plan(self.plan(), RetentionPolicy()))
+        aside.mkdir()
+        self.assertNotIn(str(aside), format_plan(self.plan(), RetentionPolicy()))
+        (aside / "a.json").write_text("{broken", "utf-8")
+        said = format_plan(self.plan(), RetentionPolicy())
+        self.assertIn(str(aside), said)
+        self.assertIn("as they were delivered", said)
 
     def test_a_copy_left_behind_goes_on_the_next_run(self) -> None:
         apply_retention(self.plan())

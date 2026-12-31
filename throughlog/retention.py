@@ -354,6 +354,19 @@ def _referenced_diffs(events_dir: Path) -> set[str] | None:
     return referenced_diffs(events_dir)
 
 
+def _set_aside(events_dir: Path | None) -> Path | None:
+    """The folder of agent files nobody could read, when there are any. Clean-up cannot
+    tell how old their content is, or what it is."""
+    from throughlog.sources.agent_ingest import ASIDE
+    if events_dir is None:
+        return None
+    folder = events_dir.parent / "agent_drop" / ASIDE
+    try:
+        return folder if any(folder.iterdir()) else None
+    except OSError:
+        return None
+
+
 def _reports_folder(events_dir: Path) -> Path:
     return events_dir.parent / "agent_drop" / "_processed"
 
@@ -513,6 +526,9 @@ def format_plan(plan: RetentionPlan, policy: RetentionPolicy, *,
             out.append(f"       and {len(plan.held) - 6} more")
         out.append("     `python -m throughlog.cli synthesize --date <day>` writes a missing "
                    "section. `forget --date <day>` deletes a day whatever its state.")
+    if aside := _set_aside(plan.events_dir):
+        out.append(f"[tl] agent files that could not be read are kept as they were delivered, "
+                   f"and are never cleaned up. Delete them yourself: {aside}")
     if not purged and not plan.is_empty:
         out.append("[tl] nothing was deleted. To actually purge: "
                    "python -m throughlog.cli retention --purge --yes")

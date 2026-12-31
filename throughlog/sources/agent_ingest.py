@@ -36,9 +36,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from throughlog.privacy import redactors
 from throughlog.privacy.gate import (FIRST_PARTY_KEY, REPORT_FOLDER_KEYS,
-                                     REPORTED_KEY, clean_report)
+                                     REPORTED_KEY, clean_report, usable_id)
 from throughlog.schema import (
     NormalizedEvent, Source, validate, now_iso,
     AGENT_REPORT, SCHEMA_VERSION,
@@ -156,28 +155,33 @@ def ingest_report(raw: dict, *, now: str | None = None,
 CLAIMED = ".reading"                # added to the name of a file while it is being read
 ASIDE = "_unreadable"               # below the drop folder: files nobody could read
 GIVE_UP_SEC = 60.0                  # a file still being written is finished long before
-_ID_MAX = 200
 _clock = time.monotonic
 _failing: dict[str, float] = {}     # claimed files that could not be read, and since when
 
 
-def _own_id(raw: dict) -> bool:
-    """Whether the report's own id can be used. It is stored as it is, so it must not be
-    a place for a secret."""
-    eid = raw.get("event_id")
-    return isinstance(eid, str) and 0 < len(eid) <= _ID_MAX and not redactors.scrub(
-        eid, unknown=False)[1]
+class _Unreadable(Exception):
+    """The file itself is locked or is no JSON. Whatever else goes wrong says nothing of the
+    file, and must not set aside a report that is stored already."""
+
+
+def _read_file(path: Path) -> tuple[bytes, int, object]:
+    try:
+        stamp = path.stat().st_mtime_ns     # a claim does not change it
+        body = path.read_bytes()
+        # The bytes, not text: some programs write UTF-16 or a byte order mark first, Windows
+        # PowerShell among them, and json tells these apart.
+        return body, stamp, json.loads(body)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise _Unreadable(str(exc)) from exc
 
 
 def _ingest_file(emitter, path: Path, name: str, *, cfg: AgentIngestConfig | None,
                  first_party: bool) -> tuple[int, list[dict], bool]:
     """Offer every report in one file. Returns how many, the stored ones as the gate left
-    them, and whether the file held a list. Raises when the file, or a report in it, could
-    not be read; its other reports are stored all the same."""
-    stamp = path.stat().st_mtime_ns         # a claim does not change it
-    body = path.read_bytes()
-    # Some programs put a byte order mark first, Windows PowerShell among them.
-    data = json.loads(body.decode("utf-8-sig"))
+    them, and whether the file held a list. Raises ``_Unreadable`` when the file could not be
+    read, and another error when a report in it could not be stored; its other reports are
+    stored all the same."""
+    body, stamp, data = _read_file(path)
     reports = data if isinstance(data, list) else [data]
     kept: list[dict] = []
     failed: Exception | None = None
@@ -185,7 +189,7 @@ def _ingest_file(emitter, path: Path, name: str, *, cfg: AgentIngestConfig | Non
         raw = raw if isinstance(raw, dict) else {}
         try:
             ev = ingest_report(raw, cfg=cfg, first_party=first_party)
-            if ev.trust == "rejected" or not _own_id(raw):
+            if ev.trust == "rejected" or not usable_id(raw.get("event_id")):
                 ev.event_id = hashlib.sha256(
                     f"{name}|{stamp}|{n}|".encode("utf-8", "replace") + body).hexdigest()[:32]
             # A malformed report that names no folder leaves only its stub.
@@ -200,6 +204,7 @@ def _ingest_file(emitter, path: Path, name: str, *, cfg: AgentIngestConfig | Non
 
 
 def _keep(archive: Path, name: str, kept: list[dict], many: bool) -> None:
+    archive.mkdir(parents=True, exist_ok=True)
     tmp = archive / f"{name}.tmp"
     tmp.write_bytes(json.dumps(kept if many else kept[0],
                                ensure_ascii=False).encode("utf-8", "replace"))
@@ -237,13 +242,15 @@ def _take(emitter, folder: Path, path: Path, name: str, archive: Path, *,
         path.unlink()
         _failing.pop(str(path), None)
         return count
-    except Exception:                       # noqa: BLE001 - the other files go on
+    except _Unreadable:
         since = _failing.setdefault(str(path), _clock())
         if _clock() - since < GIVE_UP_SEC or not _set_aside(folder, path, name):
             return 0
         del _failing[str(path)]
         _unreadable(emitter, name)
         return 1
+    except Exception:                       # noqa: BLE001 - the other files go on
+        return 0                            # the claimed file stays, and is read again
 
 
 def ingest_drop_folder(emitter, folder, *, cfg: AgentIngestConfig | None = None,
