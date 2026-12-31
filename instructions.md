@@ -590,7 +590,7 @@ keys, and your project list never leave the machine via git.
 python -m unittest discover -s tests -p "test_*.py"   # ~240 deterministic tests, expect OK
 python -m sim.simulator --all                          # 17 end-to-end scenarios through the real bus
 python -m throughlog.cli demo --no-serve                      # builds the demo day's journal, no key
-python -m throughlog.privacy.gate --audit data/demo/20260624.jsonl   # prove the store would leak nothing (RESULT: CLEAN)
+python -m throughlog.privacy.gate --audit data/demo/events/20260624.jsonl   # prove the store would leak nothing (RESULT: CLEAN)
 ```
 
 If you have an API key and want to confirm the LLM path end-to-end:

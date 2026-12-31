@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from throughlog.schema import NormalizedEvent          # noqa: E402
 from throughlog.privacy.allowlist import Allowlist      # noqa: E402
 from throughlog.bus import EventBus                      # noqa: E402
+from throughlog.store import DB_NAME, Captured, Database  # noqa: E402
 from throughlog.sources.os_focus import (                # noqa: E402
     FocusSessionizer, FocusSample, Window,
 )
@@ -37,7 +38,7 @@ from throughlog.sources.agent_ingest import (              # noqa: E402
 from throughlog.sources.intent_bridge import (             # noqa: E402
     make_narration,
 )
-from throughlog.timeline import reconcile                  # noqa: E402
+from throughlog.timeline import reconcile, save_count      # noqa: E402
 
 SCENARIO_DIR = Path(__file__).resolve().parent / "scenarios"
 
@@ -256,7 +257,8 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
             procs, titles = resolve_denylist(ap_spec.get("denylist", []))
             app_policy = AppPolicy(enabled=bool(ap_spec.get("enabled", True)),
                                    processes=procs, titles=titles)
-        bus = EventBus(out, allow, diff_policy=diff_policy, app_policy=app_policy)
+        bus = EventBus(out / "events", allow, diff_policy=diff_policy,
+                       app_policy=app_policy, store=Database(out / DB_NAME))
         if scn.get("privacy_mode"):
             inside = title_rule(scn.get("projects", []))
             bus.title_rule = lambda: inside
@@ -284,14 +286,27 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
 
         persisted: list[dict] = []
         text = ""
-        for f in sorted(out.glob("*.jsonl")):
-            for line in f.read_text(encoding="utf-8").splitlines():
-                text += line + "\n"
-                persisted.append(json.loads(line))
+        with Captured(out / "events") as captured:
+            for day in captured.paths():
+                persisted.extend(captured.read(day)[0])
+                # Everything stored, not only what a reader shows: a leak is a leak in a
+                # record nobody displays, too.
+                text += "".join(record + "\n" for record, _ in captured.texts(day))
+            if captured.problem:
+                return False, [captured.problem]
+        for f in sorted((out / "events").glob("*.jsonl")):
+            text += f.read_text(encoding="utf-8")
+        text += "".join(json.dumps(ev, ensure_ascii=False) + "\n"
+                        for ev in persisted)
 
         return _check(scn.get("expect", {}), bus, persisted, text, msgs), msgs
     finally:
         shutil.rmtree(out, ignore_errors=True)
+
+
+def _stands_for(ev: dict) -> int:
+    """How many captured events this one is: saves of a file come back joined."""
+    return save_count(ev.get("payload") or {}) if ev.get("type") == "FILE_CHANGE" else 1
 
 
 def _check(expect: dict, bus: EventBus, persisted: list[dict], text: str,
@@ -330,7 +345,7 @@ def _check(expect: dict, bus: EventBus, persisted: list[dict], text: str,
         counts: dict[str, int] = {}
         for ev in persisted:
             t = ev.get("type", "?")
-            counts[t] = counts.get(t, 0) + 1
+            counts[t] = counts.get(t, 0) + _stands_for(ev)
         for t, n in expect["event_types"].items():
             if counts.get(t, 0) != n:
                 ok = False
@@ -339,9 +354,9 @@ def _check(expect: dict, bus: EventBus, persisted: list[dict], text: str,
     if "actor_counts" in expect:
         actors: dict[str, int] = {}
         for ev in persisted:
-            a = (ev.get("payload") or {}).get("actor")
-            if a is not None:
-                actors[a] = actors.get(a, 0) + 1
+            p = ev.get("payload") or {}
+            if (a := p.get("actor")) is not None:
+                actors[a] = actors.get(a, 0) + _stands_for(ev)
         for a, n in expect["actor_counts"].items():
             if actors.get(a, 0) != n:
                 ok = False
@@ -350,9 +365,10 @@ def _check(expect: dict, bus: EventBus, persisted: list[dict], text: str,
     if "action_counts" in expect:
         actions: dict[str, int] = {}
         for ev in persisted:
-            a = (ev.get("payload") or {}).get("action")
-            if a is not None:
-                actions[a] = actions.get(a, 0) + 1
+            p = ev.get("payload") or {}
+            if p.get("action") is not None:
+                for a, n in (p.get("actions") or {p["action"]: 1}).items():
+                    actions[a] = actions.get(a, 0) + n
         for a, n in expect["action_counts"].items():
             if actions.get(a, 0) != n:
                 ok = False
@@ -362,7 +378,7 @@ def _check(expect: dict, bus: EventBus, persisted: list[dict], text: str,
         trust: dict[str, int] = {}
         for ev in persisted:
             t = ev.get("trust", "validated")
-            trust[t] = trust.get(t, 0) + 1
+            trust[t] = trust.get(t, 0) + _stands_for(ev)
         for t, n in expect["trust_counts"].items():
             if trust.get(t, 0) != n:
                 ok = False

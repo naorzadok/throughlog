@@ -314,28 +314,27 @@ class RunAgain(Forgetting):
 
 class WhileCapturing(Forgetting):
     def capture_during(self, times: int) -> forget.ForgetOutcome:
-        """Capture files one more matching event each time a day has just been read."""
+        """Capture files one more matching event each time a day has just been cleaned."""
         db = self.db()
         bus = EventBus(self.events_dir, Allowlist([REPO]), store=db)
         self.addCleanup(bus.close)
         bus.emit(NormalizedEvent.from_dict(titled(1, PHRASE)))
         bus.emit(NormalizedEvent.from_dict(focus(2)))
-        real, sent = forget._lines_of, []
+        real, sent = forget._remove_lines, []
 
-        def read_then_capture(data: bytes) -> list:
-            lines = real(data)
+        def clean_then_capture(*args) -> None:
+            real(*args)
             if len(sent) < times:
                 sent.append(1)
                 bus.emit(NormalizedEvent.from_dict(titled(100 + len(sent), PHRASE)))
-            return lines
 
-        with mock.patch.object(forget, "_lines_of", read_then_capture):
+        with mock.patch.object(forget, "_remove_lines", clean_then_capture):
             return apply_forget(self.events_dir, Criteria(texts=(PHRASE,)))
 
     def test_an_event_captured_in_between_goes_as_well(self) -> None:
         out = self.capture_during(1)
         self.assertEqual((out.errors, out.removed, out.kept), ([], 2, 1))
-        self.assertNotIn(PHRASE, self.file.read_text("utf-8"))
+        self.assertNotIn(PHRASE.encode(), self.raw())
         self.assertEqual(self.ids(), ["focus-2"])
 
     def test_when_they_never_stop_it_says_so(self) -> None:

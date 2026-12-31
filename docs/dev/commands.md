@@ -40,7 +40,7 @@ python -m throughlog.categorize  --smoke      # Phase 1 on an ambiguous event
 python -m throughlog.synthesize  --smoke      # Phase 2: archive, overview, executive summary
 
 # Privacy audit: show that a store leaks nothing, and list what it holds
-python -m throughlog.cli demo --no-serve && python -m throughlog.privacy.gate --audit data/demo/20260624.jsonl
+python -m throughlog.cli demo --no-serve && python -m throughlog.privacy.gate --audit data/demo/events/20260624.jsonl
 python -m throughlog.privacy.gate --audit data/events/20260808.jsonl --no-inventory   # leak check only
 
 # Live capture (needs: pip install -e .[capture])

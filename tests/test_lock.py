@@ -23,8 +23,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from throughlog.lock import AlreadyRecording, CaptureLock
-from throughlog.store import read_day
-from throughlog.timeline import load_jsonl, reconcile
+from throughlog.store import captured_days, read_captured
+from throughlog.timeline import reconcile
 
 ROUTES = ("capture", "tray", "up")
 WAIT = 40.0
@@ -168,6 +168,12 @@ class OneRecorder(unittest.TestCase):
             c.wait_for(lambda: any(c.started(n) for n in "abc"), "a")
             self.assertEqual(sum(c.started(n) for n in "abc"), 1)
 
+    def _commands(self, c) -> list[float]:
+        """How long each stored command ran, as the records of every recorder add up."""
+        days = captured_days(c.base / "data" / "events")
+        return [e["payload"]["duration_sec"] for day in days for e in reconcile(
+            read_captured(day)[0]) if e["type"] == "SHELL_COMMAND"]
+
     def test_a_killed_recorder_never_blocks_the_next_and_its_command_stays_one(self):
         with _Case() as c:
             a = c.start("capture", "a", mode="begin")
@@ -175,14 +181,12 @@ class OneRecorder(unittest.TestCase):
             status = c.base / "data" / "daemon_status.json"
             c.wait_for(status.exists, "a")          # a fresh heartbeat is left behind
             c.kill(a)
+            before = self._commands(c)
+            self.assertEqual(len(before), 1)
+            self.assertLess(before[0], 300.0)
             c.start("capture", "b", mode="finish")
             c.wait_for(lambda: c.started("b"), "b")
-            files = list((c.base / "data" / "events").glob("*.jsonl"))
-            written = [e for f in files for e in read_day(f)[0]]
-            self.assertGreater(len([e for e in written if e["type"] == "SHELL_COMMAND"]), 1)
-            runs = [e for f in files for e in load_jsonl(f) if e["type"] == "SHELL_COMMAND"]
-            self.assertEqual([e["payload"]["duration_sec"] for e in reconcile(runs)],
-                             [300.0])
+            self.assertEqual(self._commands(c), [300.0])
 
     def test_the_second_dashboard_on_a_port_is_refused(self):
         from throughlog.server import make_server

@@ -17,6 +17,7 @@ import os
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -26,6 +27,7 @@ from throughlog.privacy.allowlist import Allowlist
 from throughlog.privacy.gate import FIRST_PARTY_KEY, gate
 from throughlog.schema import AGENT_REPORT, NormalizedEvent, SCHEMA_VERSION
 from throughlog.sources.agent_ingest import ingest_drop_folder, ingest_report
+from throughlog.store import DB_NAME, Database
 
 NOW = "2026-06-21T12:00:00+03:00"
 
@@ -135,13 +137,13 @@ class SendersCannotPromoteThemselves(unittest.TestCase):
 
     def test_an_injected_transient_never_reaches_disk(self):
         d = tempfile.mkdtemp()
-        bus = EventBus(os.path.join(d, "events"), Allowlist([REPO]))
+        bus = EventBus(os.path.join(d, "events"), Allowlist([REPO]),
+                       store=Database(os.path.join(d, DB_NAME)))
         bus.emit(ingest_report(_report(_diff_clean="AKIA1234567890ABCDEF"), now=NOW))
         bus.close()
-        written = "".join(
-            open(os.path.join(root, n), encoding="utf-8").read()
-            for root, _, names in os.walk(d) for n in names)
-        self.assertNotIn("AKIA1234567890ABCDEF", written)
+        written = b"".join(p.read_bytes() for p in Path(d).rglob("*") if p.is_file())
+        self.assertIn(b"AGENT_REPORT", written)
+        self.assertNotIn(b"AKIA1234567890ABCDEF", written)
 
     def test_the_marker_is_consumed_and_never_persisted(self):
         out = _gated(_report(), first_party=True)

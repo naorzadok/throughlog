@@ -9,9 +9,11 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from throughlog.bus import EventBus
-from throughlog.schema import make_event, FILE_CHANGE
+from throughlog.schema import make_event, FILE_CHANGE, FOCUS_SESSION
+from throughlog.store import DB_NAME, Database, read_captured
 from throughlog.privacy.allowlist import Allowlist
 from throughlog.privacy.diff_policy import DiffPolicy
+from throughlog.privacy.gate import gate
 
 REPO = "C:/Users/dev/Desktop/projects/throughlog"
 ALLOW = Allowlist([REPO])
@@ -34,6 +36,22 @@ def _lines(out: Path):
             for l in f.read_text(encoding="utf-8").splitlines() if l.strip()]
 
 
+def _bus(folder, **kwargs) -> EventBus:
+    """A bus on a data folder, with its database, as capture builds it."""
+    return EventBus(Path(folder) / "events", ALLOW, store=Database(Path(folder) / DB_NAME),
+                    **kwargs)
+
+
+def _stored(folder) -> list[dict]:
+    return read_captured(Path(folder) / "events" / "20260105.jsonl")[0]
+
+
+def _window(n: int):
+    return make_event(FOCUS_SESSION, kind="os", adapter="os_focus",
+                      ts_wall="2026-01-05T10:00:00+00:00",
+                      payload={"anchor": f"window {n}", "duration_sec": 5})
+
+
 def _evt(n: int):
     return make_event(FILE_CHANGE, kind="fs", adapter="fs_git",
                       ts_wall="2026-01-05T10:00:00+00:00",
@@ -44,10 +62,10 @@ def _evt(n: int):
 _WRITER = """
 import sys, time
 sys.path.insert(0, sys.argv[1])
-from tests.test_bus import EventBus, ALLOW, _evt
-bus = EventBus(sys.argv[2], ALLOW)
+from tests.test_bus import _bus, _window
+bus = _bus(sys.argv[2])
 for n in range(20):
-    assert bus.emit(_evt(n))
+    assert bus.emit(_window(n))
     print(n, flush=True)
 print("done", flush=True)
 time.sleep(60)
@@ -71,7 +89,7 @@ class Durability(unittest.TestCase):
                 p.wait()
                 p.stdout.close()
             self.assertEqual(len(seen), 20)
-            self.assertEqual(len(_lines(Path(d))), 20)
+            self.assertEqual(len(_stored(d)), 20)
 
     def test_cut_off_last_line_does_not_swallow_the_next_event(self):
         with tempfile.TemporaryDirectory() as d:
@@ -126,10 +144,13 @@ class Auditor(unittest.TestCase):
     secret still fails the audit."""
 
     def _store(self, d) -> Path:
-        out = Path(d) / "events"
-        with EventBus(out, ALLOW, diff_policy=ON) as bus:
-            bus.emit(_fc(_diff('+API_KEY = "sk-ant-api03-LEAK1234567890abcdefGHIJ"')))
-        return sorted(out.glob("*.jsonl"))[0]
+        """A gated event in an old day file."""
+        gated = gate(_fc(_diff('+API_KEY = "sk-ant-api03-LEAK1234567890abcdefGHIJ"')),
+                     ALLOW, ON)
+        out = Path(d) / "events" / "20260105.jsonl"
+        out.parent.mkdir()
+        out.write_text(gated.to_json() + "\n", encoding="utf-8")
+        return out
 
     def test_clean_store_audits_clean(self):
         from throughlog.privacy.gate import _audit_main

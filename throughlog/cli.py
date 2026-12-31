@@ -1283,17 +1283,13 @@ def cmd_demo(args: argparse.Namespace) -> int:
     import shutil
     from throughlog import demo as demomod
     out = BASE_DIR / "data" / "demo"
-    # Store under events/ (the shape the bus produces) so the dashboard's Timeline
-    # and time-per-project chart discover the demo day via the normal events path.
-    store = out / "events" / f"{demomod.DEMO_DAY}.jsonl"
     journal = out / "journal"
 
     # The archive is append-only, so regenerate from a clean slate each run —
     # the demo must show exactly one day, however many times it is invoked.
     if out.exists():
         shutil.rmtree(out, ignore_errors=True)
-    demomod.write_demo_thinlog(store)
-    events = gather_events([store])
+    events = gather_events([demomod.write_demo_day(out)])
     print(f"[tl] demo: {len(events)} synthetic events -> {journal}  (no key needed)")
     res = run_pipeline(events, demomod.DEMO_PROJECTS, journal_dir=journal,
                        client=None, today=demomod.DEMO_TODAY)
