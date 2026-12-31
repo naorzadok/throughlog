@@ -2455,6 +2455,12 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
                         partial | set(deleted or ()),
                         set() if deleted is None else set(day_sizes or ()),
                         waiting | unplaced)
+    # Before any text changes: a run that stops halfway leaves days in which the next one
+    # finds nothing new, and a summary of them that may name what was deleted.
+    from throughlog import catchup                   # it imports this module
+    noted = [] if catch_up else catchup.note_before_writing(
+        journal_dir, {_date_key(e.ts_wall) for e in evs} | {day for _, day in empty} | rebuild,
+        options.summary_cadence)
     placed_now: dict[str, dict[str, Any]] = {}
     for (pid, day), forgotten in sorted(empty.items()):
         removed.pop((pid, day), None)
@@ -2555,6 +2561,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
                             lambda there: daystatus.begin(there, new_marks, rebuild)):
             daystatus.begin(statuses, new_marks, rebuild)
         elif rebuild:
+            catchup.take_back(journal_dir, noted)
             raise RebuildRefused(
                 f"{', '.join(map(_date_label, sorted(rebuild)))} was not written again: "
                 "day_status.json could not be saved, and it has to say first that the day "
@@ -2789,6 +2796,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     # on disk are still correct, so don't re-bill the model rebuilding them (and don't
     # prepend a duplicate daily).
     if catch_up or (not any_changed and (use_state or partial or held_days)):
+        catchup.take_back(journal_dir, noted)
         return result
 
     _prepend_daily(journal_dir, today, paragraphs, has_today=any(
@@ -2808,8 +2816,9 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         gran = "week" if options.summary_cadence == "weekly" else "month"
         run_dates = {_date_key(e.ts_wall) for evlist in groups.values() for e in evlist}
         errs: list[str] = []
-        from throughlog import catchup               # it imports this module
-        for pk in sorted({_period_key(d, gran) for d in run_dates}):
+        periods = sorted({_period_key(d, gran) for d in run_dates})
+        catchup.take_back(journal_dir, set(noted) - set(periods))
+        for pk in periods:
             got = refresh_period_summary(journal_dir, pk, gran, client=client,
                                          projects=projects)
             try:

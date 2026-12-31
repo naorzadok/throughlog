@@ -21,13 +21,15 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from throughlog import daystatus, safejson, synthesize
 
 STATE_FILE = ".catch_up.json"          # periods whose summary still has to be rebuilt
+_GRANULARITY = {"weekly": "week", "monthly": "month"}       # by synthesis.summary_cadence
 MAX_LOOKED_AT = 15                     # days opened per run, including ones with no activity
 MAX_FAILURES = 2                       # in a row, before the model is left alone
 
@@ -137,6 +139,16 @@ def run(files: dict[str, Path], *, journal_dir: Path, client: Any, options: Any,
     has_model = client is not None
     asking = has_model and model_ok
     periods = _owed_periods(journal_dir)
+    later: set[str] = set()         # periods of a day that raised, for the next run to build
+    gran = _GRANULARITY.get(options.summary_cadence)
+
+    def save_periods() -> None:
+        try:
+            _save_periods(journal_dir, periods)
+        except OSError as exc:      # the days come first, and it is only about their summary
+            said = f"summaries that are still to be written were not noted: {exc}"
+            if said not in report.problems:
+                report.problems.append(said)
 
     def still_owed(ask: bool) -> list[str]:
         return [d for d in owed(daystatus.load(journal_dir), sizes, has_model=ask,
@@ -150,6 +162,13 @@ def run(files: dict[str, Path], *, journal_dir: Path, client: Any, options: Any,
             break
         day = queue[0]
         report.days.append(day)
+        # Noted before the text changes: a run that stops in between leaves a day in which
+        # the next one finds nothing new, and a summary that may name what was deleted.
+        period = synthesize._period_key(day, gran) if gran else ""
+        noted = bool(period) and period not in periods
+        if noted:
+            periods[period] = gran
+            save_periods()
         try:
             got = run_day(files[day], {day: sizes[day]}, client if asking else None)
         except Exception as exc:              # noqa: BLE001 — one bad day, not the rest
@@ -160,7 +179,14 @@ def run(files: dict[str, Path], *, journal_dir: Path, client: Any, options: Any,
             total.days_failed += 1
             report.problems.append(f"{day}: {type(exc).__name__}: {exc}")
             used += 1
+            if noted:
+                later.add(period)
             continue
+        if got.changed:
+            later.discard(period)
+        elif noted:                           # else its summary would be paid for again
+            del periods[period]
+            save_periods()
         for name in ("days_written", "days_skipped", "days_failed", "days_facts_only"):
             setattr(total, name, getattr(total, name) + getattr(got, name))
         total.problems.extend(p for p in got.problems   # it is about the file, not the day
@@ -169,16 +195,15 @@ def run(files: dict[str, Path], *, journal_dir: Path, client: Any, options: Any,
         if not got.projects and not got.days_failed:
             continue                          # nothing tracked that day: costs no slot
         used += 1
-        if got.changed:                       # else its summary would be paid for again
-            _add_period(periods, day, options)
-            _save_periods(journal_dir, periods)
         if has_model and not asking:
             _mark_waiting(journal_dir, day)
         failures = failures + 1 if got.days_failed else 0
         if asking and failures >= MAX_FAILURES:
             asking = False
 
-    _rebuild(journal_dir, periods, client if asking else None, has_model, report, projects)
+    _rebuild(journal_dir, periods, client if asking else None, has_model, report, projects,
+             later)
+    save_periods()
     total.summaries.extend(pk for pk in report.summaries if pk not in total.summaries)
     total.problems.extend(report.problems)
     # Nothing is dropped for being tried this run: a day that failed again still waits.
@@ -216,12 +241,6 @@ def _save_periods(journal_dir: Path, periods: dict[str, str]) -> None:
         safejson.write_atomic(path, {"periods": periods})
 
 
-def _add_period(periods: dict[str, str], day: str, options: Any) -> None:
-    gran = {"weekly": "week", "monthly": "month"}.get(options.summary_cadence)
-    if gran:
-        periods[synthesize._period_key(day, gran)] = gran
-
-
 def note_period(journal_dir: Path, period_key: str, period: str, *, owed: bool) -> None:
     """Remember a summary that a model still has to write, or that it now has."""
     periods = _owed_periods(journal_dir)
@@ -233,16 +252,37 @@ def note_period(journal_dir: Path, period_key: str, period: str, *, owed: bool) 
         _save_periods(journal_dir, periods)
 
 
+def note_before_writing(journal_dir: Path, days: Iterable[str], cadence: str) -> list[str]:
+    """Note the summaries of ``days`` before their text changes, for a run that stops halfway.
+    Returns those not owed already, for ``take_back``. A failure to save never stops a run."""
+    gran = _GRANULARITY.get(cadence)
+    owed_before = _owed_periods(journal_dir)
+    noted = sorted({synthesize._period_key(d, gran) for d in days} - set(owed_before)) \
+        if gran else []
+    if noted:
+        with suppress(OSError):
+            _save_periods(journal_dir, {**owed_before, **dict.fromkeys(noted, gran)})
+    return noted
+
+
+def take_back(journal_dir: Path, noted: Iterable[str]) -> None:
+    """The run came to its end, so what it only noted beforehand is not owed."""
+    for period_key in noted:
+        with suppress(OSError):
+            note_period(journal_dir, period_key, "", owed=False)
+
+
 def has_owed_periods(journal_dir: Path) -> bool:
     return bool(_owed_periods(journal_dir))
 
 
 def _rebuild(journal_dir: Path, periods: dict[str, str], client: Any, has_model: bool,
-             report: Report, projects: list[dict[str, Any]] | None) -> None:
+             report: Report, projects: list[dict[str, Any]] | None,
+             later: set[str]) -> None:
     """Rebuild each owed summary once. A summary already there is replaced only by one the
-    model wrote; until then it stays owed."""
+    model wrote; until then it stays owed. Those in ``later`` are left for the next run."""
     for pk, gran in sorted(periods.items()):
-        if client is None and has_model:
+        if pk in later or (client is None and has_model):
             continue
         got = synthesize.refresh_period_summary(journal_dir, pk, gran, client=client,
                                                 projects=projects)
@@ -252,4 +292,3 @@ def _rebuild(journal_dir: Path, periods: dict[str, str], client: Any, has_model:
             report.summaries.append(pk)
         if not got.owed:
             del periods[pk]
-    _save_periods(journal_dir, periods)
