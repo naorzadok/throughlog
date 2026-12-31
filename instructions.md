@@ -280,6 +280,7 @@ The other sections (used only by the commands that need them):
 
 | Section | Used by | What it holds |
 |---|---|---|
+| `llm.circuit_breaker` | synthesis | `false` by default; `true` stops retrying a rate-limited model for the rest of a run. |
 | `privacy.allowlist_extra` | the gate | extra folders to watch beyond your projects' paths. |
 | `paths` | everything | where events (`data/`) and journal (`journal/`) are written. |
 | `report.slack_webhook` / `report.github_token` | `tl report` | a Slack incoming-webhook URL and/or a GitHub token for posting standups. |
