@@ -42,6 +42,35 @@ def without_background(text: str) -> str:
     return _ALSO.sub("", text)
 
 
+# One line of the archive's own window list, and the list it stands in. The heading has lost
+# its marks where ``ask`` split the text, and has more of them among late records.
+_SESSION = re.compile(r"- (\S*) — (.*) \(((?:\d+s|not timed)(?:, [^()]*)?)\).*")
+_LIST = re.compile(r"#{0,6} *Sessions\s*")
+_APP = re.compile(r"[\w.+-]+\.exe", re.IGNORECASE)
+
+
+def for_cloud(text: str, inside: Inside) -> str:
+    """Journal text as a cloud model may see it: no "also: ..." lists, and in a raw list of
+    windows no title that ``inside`` does not know. A local model may have given such a
+    window to a project, and older archives hold them too. The line no longer names the app,
+    so a window that counts only by its app is left out as well. Never write this back."""
+    out, listed = [], False
+    for line in without_background(text).splitlines():
+        if _LIST.fullmatch(line):
+            listed = True
+        elif line.startswith(("#", "---")):
+            listed = False
+        elif listed and line.strip():
+            session = _SESSION.fullmatch(line)
+            title = session[2] if session else line
+            if not (_APP.fullmatch(title) or inside(FOCUS_SESSION, {"anchor": title})):
+                if not session:
+                    continue
+                line = f"- {session[1]} — a window ({session[3]})"
+        out.append(line)
+    return "\n".join(out)
+
+
 def nothing_inside(_type: str, _payload: Mapping[str, Any]) -> bool:
     """The rule when the project list is unknown and no title may be kept."""
     return False

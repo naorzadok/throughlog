@@ -204,6 +204,70 @@ class Journal(unittest.TestCase):
         self.assertIn("project list", err)
 
 
+class RawSessions(unittest.TestCase):
+    """A day no model wrote up is a list of windows, in the archive and as its entry. A local
+    model may have given one of them to a project; a cloud model still may not see it."""
+
+    RAW = ("---\n## 2026-06-24\n\n### Sessions\n"
+           f"- 10:00 — {SECRET} (600s, active) — planning\n"
+           "- 10:20 — girder drawing (300s, active) — also: Music\n"
+           "- 10:30 — cad.exe (60s)\n\n"
+           "### Commits\n- 11:00 — raise the timeout (30s) [me]\n\n---\n")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.raw = self.RAW
+        self.file = self.dir / "project_bridge" / "entries" / "2026-06.md"
+        self.file.parent.mkdir(parents=True)
+        self.file.write_text(self.raw, encoding="utf-8")
+
+    def _check(self, model):
+        self.assertTrue(model.prompts)
+        self.assertNotIn(SECRET, model.sent)
+        self.assertNotIn("planning", model.sent)
+        self.assertIn("- 10:00 — a window (600s, active)", model.sent)
+        self.assertIn("girder drawing (300s, active)", model.sent)
+        self.assertIn("- 10:30 — cad.exe (60s)", model.sent)
+        self.assertEqual(self.file.read_text(encoding="utf-8"), self.raw)
+
+    def test_the_period_summary_does_not_send_an_outside_title(self):
+        model = Recorder()
+        synthesize.summarize_period(self.dir, "2026-W26", "week", client=model,
+                                    projects=PROJECTS)
+        self._check(model)
+        self.assertIn("raise the timeout (30s)", model.sent)
+
+    def test_ask_does_not_send_an_outside_title(self):
+        model = Recorder()
+        ask.answer("girder", ask.load_corpus(self.dir), model, projects=PROJECTS)
+        self._check(model)
+
+    def test_records_that_arrived_later_are_judged_too(self):
+        text = self.raw.replace("### Sessions", "### Records that arrived later\n\n#### Sessions")
+        self.file.write_text(text, encoding="utf-8")
+        model = Recorder()
+        synthesize.summarize_period(self.dir, "2026-W26", "week", client=model,
+                                    projects=PROJECTS)
+        self.assertNotIn(SECRET, model.sent)
+
+    def test_a_title_a_local_model_assigned_stays_here_after_a_switch_to_the_cloud(self):
+        local = Recorder(json.dumps({"assignments": [
+            {"index": 0, "project_id": "bridge", "confidence": 0.9}]}), cloud=False)
+        with tempfile.TemporaryDirectory() as d:
+            cli.run_pipeline([focus(SECRET), focus("girder drawing")], PROJECTS,
+                             journal_dir=d, client=local, today="2026-06-24")
+            archive = (Path(d) / "project_bridge" / "archive.md").read_text(encoding="utf-8")
+            self.assertIn(SECRET, archive)
+            cloud = Recorder()
+            ask.answer("girder drawing", ask.load_corpus(d), cloud, projects=PROJECTS)
+            synthesize.summarize_period(d, "2026-W26", "week", client=cloud,
+                                        projects=PROJECTS)
+        self.assertEqual(len(cloud.prompts), 2)
+        self.assertNotIn(SECRET, cloud.sent)
+
+
 class Enrichment(unittest.TestCase):
     """A folder is sent to a model only once it is a tracked project."""
 

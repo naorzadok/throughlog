@@ -32,9 +32,10 @@ from pathlib import Path
 from typing import Any
 
 from throughlog import oldtime
+from throughlog.categorize import title_rule
 from throughlog.llm.client import LLMError, leaves_computer
 from throughlog.llm import prompts
-from throughlog.privacy.titles import without_background
+from throughlog.privacy.titles import for_cloud
 
 
 # --------------------------------------------------------------------------- #
@@ -189,8 +190,9 @@ def _deterministic_answer(passages: list[Passage]) -> str:
 
 def _may_send(passages: list[Passage], projects: list[dict[str, Any]] | None) -> list[Passage]:
     """What a cloud model may see: text about tracked projects and no others."""
+    inside = title_rule(projects or [])
     tracked = {p.get("id") for p in projects or []}
-    return [replace(p, text=without_background(p.text)) for p in passages
+    return [replace(p, text=for_cloud(p.text, inside)) for p in passages
             if p.projects and tracked.issuperset(p.projects)]
 
 

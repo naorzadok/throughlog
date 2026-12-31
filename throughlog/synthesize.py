@@ -29,13 +29,14 @@ from pathlib import Path
 from typing import Any
 
 from throughlog import activity, daystatus, generated, oldtime, purged, sysproc
+from throughlog.categorize import title_rule
 from throughlog.schema import (
     NormalizedEvent,
     FOCUS_SESSION, DEEP_WORK, LONG_RUN, FILE_CHANGE, GIT_COMMIT,
     NARRATION, CLIPBOARD, IDLE_START, IDLE_END, AGENT_REPORT, SHELL_COMMAND,
 )
 from throughlog.llm.client import LLMError, leaves_computer
-from throughlog.privacy.titles import without_background
+from throughlog.privacy.titles import for_cloud
 from throughlog.timeline import save_count
 from throughlog.llm.prompts import (
     DAILY_SEP, build_overview_prompt, build_chunk_summary_prompt,
@@ -1685,8 +1686,8 @@ def summarize_period(journal_dir: str | Path, period_key: str, period: str,
                     "so nothing was sent to the model")
         tracked = {p.get("id") for p in projects}
         kept_here = {pid: text for pid, text in sections.items() if pid not in tracked}
-        sent = {pid: without_background(oldtime.without_hours(text, journal_dir)) for pid, text in sections.items()
-                if pid in tracked}
+        inside = title_rule(projects)
+        sent = {pid: for_cloud(text, inside) for pid, text in sent.items() if pid in tracked}
         if not sent:
             return _fallback_period_body(sections), None
     system, user = build_period_summary_prompt(_period_label(period_key, period), sent)
