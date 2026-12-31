@@ -45,8 +45,8 @@ guarantees below.
   whisper notes │     │ → drop secrets      │    │ de-dup     │    │ only if ambiguous)   │
   AI-agent runs ┘     │ → stamp audit trail │    └────────────┘     │                      └────────────────────
                       └────────────────────┘           │           └ Phase 2: write the
-                              │                  data/events/         journal + summary
-                       nothing reaches disk      YYYYMMDD.jsonl       (LLM writes prose)
+                              │                  data/                journal + summary
+                       nothing reaches disk      throughlog.db        (LLM writes prose)
                        until it passes here                                  │
                               │                                       ┌──────┴───── before any cloud send,
                        (a SECOND independent egress re-scrub runs ────┘             every payload is
@@ -145,7 +145,7 @@ extras.
 
 ```powershell
 python -m throughlog.cli --help
-python -m unittest discover -s tests -p "test_*.py"    # ~240 tests, expect OK
+python -m unittest discover -s tests -p "test_*.py"    # expect OK
 python -m throughlog.cli demo                                  # the 30-second guided tour ↓
 ```
 
@@ -339,7 +339,7 @@ without a console:
 ### 7.4 Turn the day into journal (synthesize)
 
 ```powershell
-python -m throughlog.cli synthesize                 # analyze everything captured in data/events/
+python -m throughlog.cli synthesize                 # analyze the last few captured days
 python -m throughlog.cli synthesize --date 20260622 # just one day
 python -m throughlog.cli synthesize --no-llm        # deterministic archive only, no API key needed
 python -m throughlog.cli synthesize --replay --no-llm  # no corpus yet? falls back to the built-in demo day
@@ -479,8 +479,10 @@ the local drop-folder source with `--no-agents`.
 
 So you never have to remember. Capture-at-logon is a **Startup folder** launcher on Windows
 and the nightly run is a **Task Scheduler** task; on macOS both use **launchd**, on Linux
-**cron**. The right one is chosen for your platform (no admin rights needed on Windows), and
-the definition is generated internally, so there's no fragile command-line quoting.
+**cron**. The right one is chosen for your platform and the definition is generated
+internally, so there's no fragile command-line quoting. On Windows, starting at logon needs no
+admin rights, but `schedule enable` does: run it from an administrator terminal, or leave
+`tl up` open and set the nightly time in its Settings instead.
 
 ```powershell
 # Start capturing automatically every time you log in:
@@ -516,7 +518,7 @@ morning, open `journal/` or run `tl serve`.
 | `tl init [root]` | Auto-discover git repos under `root` (default `~/projects`) into `projects.json`. Merge-only. Flags: `--dry-run`, `--depth N` (default 4), `--out PATH`. |
 | `tl capture` | Record live in the console (`Ctrl+C` to stop). Flags: `--no-agents`, `--no-git`, `--no-shell`, `--no-hotkeys`, `--heartbeat SEC`. |
 | `tl tray` | Record live behind a tray icon. Same source flags. |
-| `tl synthesize` | Build journal from captured events. Sources: `--date YYYYMMDD`, `--events FILE`, `--replay` (default: all of `data/events/`). `--no-llm` = deterministic only. `--journal-dir DIR` to override output. |
+| `tl synthesize` | Build journal from captured events. Sources: `--date YYYYMMDD`, `--events FILE`, `--replay` (default: the last few captured days; `--all` for every day). `--no-llm` = deterministic only. `--journal-dir DIR` to override output. |
 | `tl serve` | Local read-only dashboard over the journal. Flags: `--host`, `--port` (default 8799), `--journal-dir`, `--data`, `--no-browser`. |
 | `tl report` | Push the daily/weekly standup. Target: `--stdout` (default), `--slack` (`--slack-webhook URL`), `--github OWNER/REPO#N` (`--github-token TOKEN`). Scope: `--date YYYY-MM-DD`, `--weekly`. |
 | `tl autostart {enable\|disable\|status}` | Capture on logon (Windows Startup folder / launchd / cron). `--tray`; `--no-agents` / `--no-git` / `--no-shell` pass through. |
@@ -556,7 +558,7 @@ throughlog/
 ├── instructions.md          # this file
 ├── sim/scenarios/           # declarative end-to-end cases replayed through the real bus
 ├── data/                    # captured output (gitignored — nothing here is committed)
-│   ├── events/YYYYMMDD.jsonl #   the gated, thin event log
+│   ├── throughlog.db        #   the gated, thin event log (older versions: events/YYYYMMDD.jsonl)
 │   ├── demo/                #   `tl demo` regenerates its store + journal here
 │   ├── agent_drop/          #   drop agent reports here
 │   └── daemon_status.json   #   capture heartbeat (alive/paused/counts)
@@ -587,8 +589,8 @@ keys, and your project list never leave the machine via git.
 ## 14. Verify the install is healthy
 
 ```powershell
-python -m unittest discover -s tests -p "test_*.py"   # ~240 deterministic tests, expect OK
-python -m sim.simulator --all                          # 17 end-to-end scenarios through the real bus
+python -m unittest discover -s tests -p "test_*.py"   # deterministic tests, expect OK
+python -m sim.simulator --all                          # end-to-end scenarios through the real bus
 python -m throughlog.cli demo --no-serve                      # builds the demo day's journal, no key
 python -m throughlog.privacy.gate --audit data/demo/events/20260624.jsonl   # prove the store would leak nothing (RESULT: CLEAN)
 ```

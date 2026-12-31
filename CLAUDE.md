@@ -15,7 +15,7 @@ The rest: `docs/dev/commands.md`. No linter or formatter: match the surrounding 
 
 ## Pipeline
 
-`sources/` → `EventBus.emit` + privacy gate → `data/` (day files, database) → `categorize.py` → `synthesize.py` (archive, then model prose) → `journal/` → dashboard. Capture runs all day, synthesis nightly.
+`sources/` → `EventBus.emit` + privacy gate → `data/throughlog.db` → `categorize.py` → `synthesize.py` (archive, then model prose) → `journal/` → dashboard. Capture runs all day, synthesis nightly.
 
 ## Read before changing a module
 

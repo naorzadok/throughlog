@@ -42,7 +42,7 @@ A deterministic priority ladder that records which rung produced the answer: UIA
 
 ## How a run is launched, bounded and reported (`throughlog/synthrun.py`)
 
-The tray's *Synthesize now*, the dashboard button and `nightly.py` all start runs. They used to spawn a bare `tl synthesize` over **every** day file (42 days of entry calls per press, so the run never finished), under `pythonw` where `sys.stdout is None` and `print()` does nothing, inside `except Exception: pass`. Nothing on disk could say why the journal was empty. This module owns the launch so that cannot return.
+The tray's *Synthesize now*, the dashboard button and `nightly.py` all start runs. They used to spawn a bare `tl synthesize` over **every** captured day (42 days of entry calls per press, so the run never finished), under `pythonw` where `sys.stdout is None` and `print()` does nothing, inside `except Exception: pass`. Nothing on disk could say why the journal was empty. This module owns the launch so that cannot return.
 
 - **Bounded by default.** `select_window` takes the last `synthesis.run_window_days` (3) days; `--all`, `--days N` and `--date` are the explicit widenings. Windowing is by the `YYYYMMDD` *filename*, not mtime (mtime says when we last wrote, not which day the events are). A file not named for a day is never windowed out: we cannot place it in time, and dropping it would silently lose a corpus. `window_days` resolves junk and negatives to the default, never to `0`, because `0` is the unbounded run this prevents.
 - **This is safe only because of `_merge_dated_sections`**: a narrow window replaces the day sections it covers and cannot erase the ones it skips.
