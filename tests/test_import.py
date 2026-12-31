@@ -685,6 +685,21 @@ class Command(Importing):
         code, text = self.tl("--export", str(self.dir / "again"))
         self.assertEqual((code, "2026-06-24" in text), (1, True), text)
 
+    def test_going_back_names_what_was_forgotten_or_deleted_and_exits_1(self) -> None:
+        self.day_file([save(1), save(2, 5)])
+        self.tl("--yes")
+        whole = self.file.read_bytes()
+        self.file.unlink()
+        forget.apply_forget(self.events_dir, forget.Criteria(texts=("app.py",)))
+        self.file.write_bytes(whole)
+        code, text = self.tl("--export", str(self.dir / "back"))
+        self.assertEqual((code, "forgotten or lost" in text), (1, True), text)
+        self.assertNotIn("different event", text)
+        purged.mark(self.journal, DAY, unassigned={}, sizes=(0, 0), projects=[])
+        code, text = self.tl("--export", str(self.dir / "again"))
+        self.assertEqual((code, "2026-06-24 was deleted" in text), (1, True), text)
+        self.assertEqual(self.file.read_bytes(), whole)
+
 
 if __name__ == "__main__":
     unittest.main()

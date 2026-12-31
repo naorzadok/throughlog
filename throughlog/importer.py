@@ -332,54 +332,105 @@ def _compare_elsewhere(db: Database, ready: _Prepared, what: list[str]) -> None:
             ready.clashes.add(i)
 
 
-def _compare_saves(db: Database, ready: _Prepared, what: list[str],
-                   before: store.DayRows) -> None:
-    """A save whose id was already counted must be one the database counts, or it clashes.
-    ``before`` is the day as it was without this file.
+class _Counted:
+    """Which record of the database accounts for a save whose id was counted before.
 
     Only counts, times and actions are kept of a save, and the last one of a file whole. So a
     different save of the same file, with the same action and within a stretch of others,
     cannot be told from the one that was counted."""
+
+    def __init__(self, db: Database, ready: _Prepared, days: dict[bytes, str],
+                 before: store.DayRows) -> None:
+        """``days`` as from ``save_days``; ``before`` is the day without this file."""
+        self.db, self.ready, self.days = db, ready, days
+        self.rows = {ready.result.day: before}
+        self.left: dict[tuple[str, str], list[list[Any]]] = {}  # what no line has claimed yet
+        self.lasts: dict[str, set[str]] = {}
+
+    def look(self, i: int) -> str:
+        """``held``; ``other`` when the id belongs to a different save the database has;
+        ``gone`` when no record accounts for it; ``damaged`` when that cannot be told."""
+        mark, ev, _ = self.ready.lines[i]
+        day = self.days.get(mark, self.ready.result.day)
+        if day not in self.rows:
+            self.rows[day] = self.db.day_rows(day)
+        rows, folder = self.rows[day], store.folder_of(ev)
+        if folder is not None:
+            row = rows.folders.get(folder)
+            spans = [] if row is None else [[row.first, row.last, {"": row.saves}]]
+            span = [ev["ts_wall"], ev["ts_wall"], {"": 1}]
+        else:
+            row = rows.files.get(store._text(ev["payload"]["path"]))
+            if row is not None and (row.last is None or row.spans is None
+                                    or sum(map(store._saves_in, row.spans)) != row.saves):
+                return "damaged"
+            spans, span = row.spans if row else [], store.save_span(ev)
+            if row and ev.get("event_id") and row.last.get("event_id") == ev["event_id"] and \
+                    not (_at(row.last.get("ts_wall")) == _at(ev["ts_wall"])
+                         and _is_held(self.ready, i, row.last)):
+                return "other"
+        key = (day, folder if folder is not None else "\0" + ev["payload"]["path"])
+        free = self.left.setdefault(key, [[s, e, dict(a)] for s, e, a in spans])
+        action = next(iter(span[2]))
+        for stretch in free:
+            if store._covers(stretch, span) and stretch[2].get(action, 0) > 0:
+                stretch[2][action] -= 1
+                return "held"
+        if day not in self.lasts:
+            self.lasts[day] = {str(r.last.get("event_id") or "")
+                               for r in rows.files.values() if r.last}
+        return "other" if str(ev.get("event_id") or "\0") in self.lasts[day] else "gone"
+
+
+def _compare_saves(db: Database, ready: _Prepared, what: list[str],
+                   before: store.DayRows) -> None:
+    """A save whose id was already counted must be one the database counts, or it clashes."""
     at = [i for i, fate in enumerate(what)
           if fate == "known" and store.is_countable_save(ready.lines[i].event)
           and store.summary_of(ready.lines[i].event) is None]
     if not at:
         return
-    counted = db.save_days(ready.lines[i].mark for i in at)
-    today = ready.result.day
-    rows = {today: before}
-    left: dict[tuple[str, str], list[list[Any]]] = {}       # what no line has claimed yet
+    counted = _Counted(db, ready, db.save_days(ready.lines[i].mark for i in at), before)
     for i in at:
+        found = counted.look(i)
+        if found == "damaged":
+            if counted.days.get(ready.lines[i].mark, ready.result.day) != ready.result.day:
+                raise CheckFailed(store.DAMAGED_DAY)
+            continue                    # its times are lost; ``_file_is_held`` keeps the file
+        if found != "held":
+            ready.clashes.add(i)
+
+
+def _settle_saves(db: Database, ready: _Prepared, what: list[str], rows: store.DayRows,
+                  days: dict[bytes, str], deleted: set[str]) -> None:
+    """The fate of every counted save, for an export. One that no record accounts for was
+    forgotten or lost, and nothing can tell which: it is ``gone`` and stays out, as in an
+    import. One with an id that a different save has clashes, and is written too. One that
+    only a deleted or damaged day accounts for is ``new``: rather twice than lost."""
+    counted = _Counted(db, ready, days, rows)
+    twins: dict[bytes, list[int]] = {}      # different saves of this file with one id
+    for i in ready.clashes:
+        if what[i] == "again" and store.is_countable_save(ready.lines[i].event):
+            twins.setdefault(ready.lines[i].mark, []).append(i)
+    for i, fate in enumerate(list(what)):       # as it was: a twin is settled with its first
         mark, ev, _ = ready.lines[i]
-        day = counted.get(mark, today)
-        if day not in rows:
-            rows[day] = db.day_rows(day)
-        folder = store.folder_of(ev)
-        if folder is not None:
-            row = rows[day].folders.get(folder)
-            spans = [] if row is None else [[row.first, row.last, {"": row.saves}]]
-            span = [ev["ts_wall"], ev["ts_wall"], {"": 1}]
-        else:
-            row = rows[day].files.get(store._text(ev["payload"]["path"]))
-            if row is not None and (row.last is None or row.spans is None
-                                    or sum(map(store._saves_in, row.spans)) != row.saves):
-                if day != today:
-                    raise CheckFailed(store.DAMAGED_DAY)
-                continue                # its times are lost; ``_file_is_held`` keeps the file
-            spans, span = row.spans if row else [], store.save_span(ev)
-            if row and ev.get("event_id") and row.last.get("event_id") == ev["event_id"] and \
-                    not (_at(row.last.get("ts_wall")) == _at(ev["ts_wall"])
-                         and _is_held(ready, i, row.last)):
-                ready.clashes.add(i)
-                continue
-        key = (day, folder if folder is not None else "\0" + ev["payload"]["path"])
-        free = left.setdefault(key, [[s, e, dict(a)] for s, e, a in spans])
-        action = next(iter(span[2]))
-        for stretch in free:
-            if store._covers(stretch, span) and stretch[2].get(action, 0) > 0:
-                stretch[2][action] -= 1
-                break
-        else:
+        if fate != "known" or not store.is_countable_save(ev) or store.summary_of(ev):
+            continue
+        found, day = counted.look(i), days[mark]
+        if found in ("other", "gone"):
+            # Perhaps it is not the first line with the id that was counted, but another.
+            for twin in twins.get(mark, ()):
+                if counted.look(twin) == "held":
+                    found, what[twin] = "other", "new" if day in deleted else "known"
+                    ready.clashes.discard(twin)
+                    break
+        if found == "gone":
+            what[i] = "gone"
+            for twin in twins.get(mark, ()):
+                what[twin] = "gone"
+        elif day in deleted or (found == "damaged" and day != ready.result.day):
+            what[i] = "new"
+        elif found == "other":
             ready.clashes.add(i)
 
 
@@ -889,13 +940,14 @@ class Exported:
 
 
 def _written_together(db: Database, setup: Setup, day: str, path: Path | None,
-                      days: set[str]) -> tuple[list[dict[str, Any]] | None, list[str]]:
-    """``(events, what is wrong with them)`` of one day: all the database holds, and every
-    readable line of the old file that it does not. ``None`` instead of the events when the
-    old file alone gives back all the database has, so that it can stay as it is.
+                      deleted: set[str]) -> tuple[list[dict[str, Any]] | None, list[str], int]:
+    """``(events, what is wrong with them, files with saves left out)`` of one day: all the
+    database holds, and every readable line of the old file that it does not. ``None``
+    instead of the events when the old file alone gives back all the database has, so that
+    it can stay as it is.
 
-    ``days`` are the days that are not deleted: a line held under one of them is safe there.
-    In doubt something is given twice and named, never left out."""
+    A save the database counted but no longer has is left out: it may have been forgotten
+    (``_settle_saves``). In any other doubt something is given twice and named."""
     rows, why = db.day_rows(day), []
     ready = _Prepared(DayResult(day), 0, 0, setup.app_policy, nothing_inside)
     enough = path is not None and (rows.empty or db.is_imported(day))
@@ -924,19 +976,16 @@ def _written_together(db: Database, setup: Setup, day: str, path: Path | None,
             what.append("")
         else:
             what.append("again" if mark in seen else
-                        "known" if counted.get(mark) in days else "new")
+                        "known" if mark in counted else "new")
             seen.add(mark)
     try:
         _compare_elsewhere(db, ready, what)
     except CheckFailed:
         pass                            # these lines are written here in any case
-    try:
-        _compare_saves(db, ready, what, rows)
-    except CheckFailed:                 # another day's record is damaged: count them here
-        what = ["new" if fate == "known" and counted[lines[i].mark] != day else fate
-                for i, fate in enumerate(what)]
-        _compare_saves(db, ready, what, rows)
-    clashes = {i for i in ready.clashes if what[i] != "forgotten"}
+    _settle_saves(db, ready, what, rows, counted, deleted)
+    clashes = {i for i in ready.clashes if what[i] not in ("forgotten", "gone")}
+    gone_files = {store._text(lines[i].event["payload"]["path"])
+                  for i, fate in enumerate(what) if fate == "gone"}
 
     events, all_given = _events_together(ready, what, rows, clashes)
     damaged = any(ev is None and eid not in events for _, eid, ev in rows.events)
@@ -960,14 +1009,17 @@ def _written_together(db: Database, setup: Setup, day: str, path: Path | None,
                       and all(own[1].get(f) == row for f, row in rows.folders.items()))
     except store.StoreError:
         all_given = False
-    if enough and all_given and not (rows.damaged or clashes or "forgotten" in what):
-        return None, why
+    if enough and all_given and not (rows.damaged or clashes or "forgotten" in what or gone_files):
+        return None, why, 0
 
     for name, row in rows.files.items():
         saves, held = files[False].get(name, []), sum(map(store._saves_in, row.spans or []))
         if name not in rows.broken and held == row.saves:
             continue
         damaged |= len(saves) < row.saves
+        if len(saves) > row.saves:      # some were forgotten, and nothing tells which
+            damaged, saves = True, []
+            gone_files.add(name)
         rows.files[name] = (row._replace(saves=held) if held > len(saves) else
                             store._merge_file(None, saves) if saves else
                             store.FileRow(0, [], None))
@@ -988,7 +1040,7 @@ def _written_together(db: Database, setup: Setup, day: str, path: Path | None,
     if ready.result.damaged_lines:
         why.append(f"line {_numbers(ready.result.damaged_lines)} of its old file cannot be "
                    "read and is only there")
-    return sorted(out, key=lambda ev: _at(ev.get("ts_wall"))), why
+    return sorted(out, key=lambda ev: _at(ev.get("ts_wall"))), why, len(gone_files)
 
 
 def _events_together(ready: _Prepared, what: list[str], rows: store.DayRows, clashes: set[int]
@@ -1089,8 +1141,8 @@ def export(setup: Setup, folder: Path) -> Exported:
 
     Lines from an old file pass the rules of an import. File saves are one line per stretch:
     single saves are no longer known. Never writes over a file. A day the owner deleted is
-    left out; one with something missing or unsettled is named. Never writes to the database
-    or to ``data/events``."""
+    left out, and named when its old file is still there; one with something missing or
+    unsettled is named too. Never writes to the database or to ``data/events``."""
     folder = Path(folder)
     if _inside(folder, setup.events):
         raise Refused("Choose a folder outside data/events: the old files stay as they are.")
@@ -1119,7 +1171,7 @@ def export(setup: Setup, folder: Path) -> Exported:
         for day in sorted((held | files.keys()) - deleted):
             path = files.get(day)
             try:
-                events, why = _written_together(db, setup, day, path, held - deleted)
+                events, why, gone = _written_together(db, setup, day, path, deleted)
             except Exception as exc:    # one day must not stop the others
                 out.problems.append(f"{_label(day)} could not be written ({_words(exc)}). Keep "
                                     "the database and its old file.")
@@ -1132,6 +1184,12 @@ def export(setup: Setup, folder: Path) -> Exported:
                 why += _only_in_old_file(entries.get(day), path)
             if why:
                 out.problems.append(f"{_label(day)} is not complete: {'; '.join(why)}.")
+            if gone:
+                out.problems.append(
+                    f"{_label(day)}: saves of {gone} file{'s' * (gone != 1)} were counted before "
+                    "but are no longer in the database: forgotten or lost. They are left out. "
+                    "The old file still holds them, so take that file out of data/events before "
+                    "you start the older version.")
             if events is None:
                 continue
             target = folder / f"{day}.jsonl"
@@ -1141,6 +1199,10 @@ def export(setup: Setup, folder: Path) -> Exported:
                     f.write(json.dumps(ev, ensure_ascii=False, separators=(",", ":"))
                             .encode("utf-8", "replace") + b"\n")
             out.written.append(target)
+        for day in sorted(files.keys() & deleted):
+            out.problems.append(f"{_label(day)} was deleted, but its old file is still in "
+                                "data/events and the older version would show it. Take that "
+                                "file out before you start the older version.")
         for day in sorted((entries.keys() | unverified.keys()) - held - deleted - files.keys()):
             if day in unverified or (entries[day].get("lines") and not db.is_imported(day)):
                 out.problems.append(f"{_label(day)} could not be written: its old file is gone "

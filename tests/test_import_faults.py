@@ -543,18 +543,132 @@ class GoingBack(Faults):
         self.stored([focus(3, 9)])
         self.assertEqual(self.back([*early, focus(3, 9)], written=[DAY]).problems, [])
 
-    def test_counted_saves_whose_record_is_missing_are_not_lost(self) -> None:
-        events = [save(1, 10), save(2, 20, f"{REPO}/other.py"), focus(1),
-                  *(save(n, 30 + n, f"{REPO}/build/{n}.o", generated=True) for n in (3, 4, 5))]
-        self.day_file(events)
+    def test_counted_saves_whose_record_is_missing_are_left_out_and_named(self) -> None:
+        other = save(2, 20, f"{REPO}/other.py")
+        built = [save(n, 30 + n, f"{REPO}/build/{n}.o", generated=True) for n in (3, 4, 5)]
+        rest = [save(1, 10), focus(1), focus(2, 50)]
+        self.day_file([save(1, 10), other, focus(1), *built])
         self.run_import()
         self.stored([focus(2, 50)])             # so the day has to be written
-        for n, text in enumerate(("DELETE FROM file_days WHERE path LIKE '%other.py'",
-                                  "UPDATE folder_counts SET saves = 1",
-                                  "DELETE FROM folder_counts")):
+        for n, (text, kept, files) in enumerate((
+                ("DELETE FROM file_days WHERE path LIKE '%other.py'", built, 1),
+                ("UPDATE folder_counts SET saves = 1", built[:1], 3),
+                ("DELETE FROM folder_counts", [], 4))):
             self.sql(text)
-            done = self.back([*events, focus(2, 50)], written=[DAY], name=f"back{n}")
-            self.assertEqual(len(done.problems), 1)     # nothing lost, and named
+            done = self.back([*rest, *kept], written=[DAY], name=f"back{n}")
+            self.assertLeftOut(done, files)
+
+    def assertLeftOut(self, done: importer.Exported, files: int, day: str = "2026-06-24") -> None:
+        """One message, about saves that are gone, that says what to do with the old file."""
+        self.assertEqual(len(done.problems), 1, done.problems)
+        said = done.problems[0]
+        self.assertIn(f"{day}: saves of {files} file{'s' * (files != 1)} were counted before", said)
+        self.assertIn("forgotten or lost", said)
+        self.assertIn("take that file out of data/events", said)
+        self.assertNotIn("different event", said)
+
+    def forget_without_the_file(self, criteria: forget.Criteria) -> None:
+        aside = self.file.read_bytes()
+        self.file.unlink()
+        self.assertEqual(forget.apply_forget(self.events_dir, criteria).errors, [])
+        self.file.write_bytes(aside)
+
+    BUSY = [save(1, 0), save(2, 5), save(3, 9), save(4, 12, f"{REPO}/other.py"),
+            save(5, 14, f"{REPO}/other.py"),
+            *(save(n, 20 + n, f"{REPO}/build/{n}.o", generated=True) for n in (6, 7))]
+
+    def test_a_day_forgotten_while_its_file_was_away_stays_forgotten(self) -> None:
+        self.day_file([focus(1), *self.BUSY])
+        self.run_import()
+        self.forget_without_the_file(forget.Criteria(since=datetime.fromisoformat(at(-60))))
+        with self.db() as db:
+            self.assertEqual(db.days(), [])
+        done = self.back([], written=[DAY])
+        self.assertEqual(self.lines(done), [])
+        self.assertLeftOut(done, 4)
+
+    def test_so_do_the_saves_of_a_day_that_keeps_other_things(self) -> None:
+        self.day_file([focus(1), *self.BUSY])
+        self.run_import()
+        self.forget_without_the_file(forget.Criteria(texts=("app.py",)))
+        self.assertLeftOut(self.back([focus(1), *self.BUSY[3:]], written=[DAY]), 1)
+
+    def test_and_those_captured_live_and_never_imported(self) -> None:
+        self.day_file([focus(1), *self.BUSY, focus(9, 40)])
+        self.stored(self.BUSY)
+        self.forget_without_the_file(forget.Criteria(texts=("app.py",)))
+        done = importer.export(self.setup(), self.dir / "back")
+        self.assertFalse([e for e in self.lines(done) if "app.py" in json.dumps(e)])
+        self.assertLeftOut(done, 1)
+
+    def test_forgetting_with_the_old_file_there_leaves_nothing_to_say(self) -> None:
+        events = [focus(1), *self.BUSY]
+        for n, (criteria, left) in enumerate((
+                (forget.Criteria(since=datetime.fromisoformat(at(-60))), []),
+                (forget.Criteria(texts=("app.py",)), [focus(1), *self.BUSY[3:]]))):
+            with self.subTest(n):
+                self.day_file(events)
+                whole = self.file.read_bytes()
+                self.run_import()
+                forget.apply_forget(self.events_dir, criteria)
+                done = importer.export(self.setup(), self.dir / f"a{n}")
+                self.assertEqual(done.problems, [])
+                self.assertNotIn("app.py", "".join(p.read_text("utf-8") for p in done.written))
+                self.file.write_bytes(whole)            # and with an old copy put back
+                self.assertEqual(self.back(left, written=[DAY], name=f"b{n}").problems, [])
+                self.start_over()
+
+    def test_forgetting_some_saves_of_a_file_keeps_its_others(self) -> None:
+        early, late = [save(1, 0), save(2, 5)], [save(3, 9000), save(4, 9005)]
+        self.day_file([focus(1), *early, *late])
+        self.run_import()
+        self.forget_without_the_file(forget.Criteria(until=datetime.fromisoformat(at(60))))
+        self.assertLeftOut(self.back(late, written=[DAY]), 1)
+
+    def test_a_damaged_record_does_not_bring_forgotten_saves_back(self) -> None:
+        self.day_file([save(1, 0), save(2, 5), save(3, 9000)])
+        self.run_import()
+        self.forget_without_the_file(forget.Criteria(until=datetime.fromisoformat(at(60))))
+        self.sql("UPDATE file_days SET spans = '['")
+        done = importer.export(self.setup(), self.dir / "back")
+        self.assertEqual(self.lines(done), [])          # which one is left is not known
+        self.assertIn("forgotten or lost", "".join(done.problems))
+        self.assertIn("damaged", "".join(done.problems))
+
+    def test_saves_counted_under_a_day_since_forgotten_stay_away(self) -> None:
+        self.day_of(OTHER, [save(1, 10), save(2, 15, f"{REPO}/other.py")])
+        self.run_import()                               # both counted there
+        self.sql("DELETE FROM file_days WHERE path LIKE '%app.py'")
+        self.day_file([save(1, 10), save(2, 15, f"{REPO}/other.py"), focus(1)])
+        purged.mark(self.journal, OTHER, unassigned={}, sizes=(0, 0), projects=[])
+        (self.events_dir / f"{OTHER}.jsonl").unlink()
+        done = importer.export(self.setup(), self.dir / "back")
+        self.assertEqual([e["payload"].get("path", "").rsplit("/")[-1] for e in self.lines(done)],
+                         ["", "other.py"])
+        self.assertLeftOut(done, 1)
+
+    def test_a_save_proven_to_share_an_id_is_still_written(self) -> None:
+        self.stored([save(1, 0)])                       # the last one of its file, kept whole
+        self.day_file([save(1, 0, f"{REPO}/other.py"), save(1, 0)])
+        done = importer.export(self.setup(), self.dir / "back")
+        self.assertEqual(sorted((e["payload"]["path"].rsplit("/")[-1], e["payload"]["saves"])
+                                for e in self.lines(done)), [("app.py", 1), ("other.py", 1)])
+        self.assertIn("different event", "".join(done.problems))
+
+    def test_a_deleted_day_whose_old_file_is_still_there_is_named(self) -> None:
+        for n, held in enumerate((False, True)):
+            with self.subTest(held):
+                self.day_file([focus(1)])
+                self.run_import()
+                self.day_of(OTHER, [focus(11, -4 * 86400)])
+                if held:
+                    self.stored([focus(12, -4 * 86400)])
+                purged.mark(self.journal, OTHER, unassigned={}, sizes=(0, 0), projects=[])
+                done = importer.export(self.setup(), self.dir / f"back{n}")
+                self.assertEqual((done.written, done.left_out), ([], [OTHER] * held))
+                self.assertEqual(len(done.problems), 1)
+                for words in ("2026-06-20 was deleted", "still in data/events", "would show"):
+                    self.assertIn(words, done.problems[0])
 
     def test_a_day_that_cannot_be_worked_out_does_not_stop_the_others(self) -> None:
         self.stored([focus(11, -4 * 86400), focus(1)])
