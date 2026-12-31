@@ -615,7 +615,7 @@ def format_plan(plan: ForgetPlan, criteria: Criteria) -> str:
             out.append(f"    includes {d.alongside} file save(s) from the same stretch of "
                        "work as a match. A stretch is removed as a whole.")
     for d in plan.emptied:
-        out.append(f"  note: {d.date} would be emptied completely and its day file removed.")
+        out.append(f"  note: {d.date} would be emptied completely.")
     if plan.reports:
         out.append(f"[tl] would remove {plan.reports} processed agent report(s), kept as "
                    "they were delivered:")
@@ -838,8 +838,8 @@ def _sweep(root: Path, diffs_dir: Path, db: Database | None, out: ForgetOutcome)
         return
     live = _referenced_diffs(root)
     if live is None:
-        out.errors.append("skipped the diff-sidecar sweep: a day file could not "
-                          "be read, so orphans cannot be identified safely.")
+        out.errors.append("skipped the diff-sidecar sweep: the captured events could "
+                          "not all be read, so orphans cannot be identified safely.")
         return
     for patch in patches:
         if patch.stem in live:

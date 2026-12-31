@@ -593,7 +593,7 @@ def build_archive_section(date_label: str, events: list[NormalizedEvent], *,
     # Android work contributes ~2,000 build artifacts, and 2,000 lines nobody will
     # read is how a permanent record stops being readable. The folder and the count
     # are the whole content — "Gradle rebuilt app/build 1,842 times" is the fact,
-    # and the individual paths live in data/events/ for as long as retention keeps
+    # and the individual files are in the captured events for as long as retention keeps
     # them, which is exactly the tier that is allowed to age out.
     if gen_folders:
         total = sum(gen_folders.values())
@@ -1764,7 +1764,7 @@ def _write_day_shapes(journal_dir: Path, evs: Sequence[Any],
                       kept: Iterable[str] = ()) -> list[str]:
     """Fold each day in the batch and park its shape in ``journal/shapes/``.
 
-    ``data/events/`` is purged at ninety days (:mod:`throughlog.retention`) and
+    The captured events are purged at ninety days (:mod:`throughlog.retention`) and
     ``journal/`` never is, so without this the Timeline goes blank exactly as far
     back as the raw store reaches and a year-old day has prose about it but no
     shape at all. A :class:`~throughlog.blocks.DayShape` is a few dozen numbers —
@@ -2370,7 +2370,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
 
 
 def load_events(path: str | Path) -> list[NormalizedEvent]:
-    """Read a persisted thin-log JSONL, reconcile to real order, return events."""
+    """Read one captured day, reconcile to real order, return events."""
     from throughlog.timeline import load_jsonl, reconcile
     return oldtime.mark([NormalizedEvent.from_dict(d) for d in reconcile(load_jsonl(path))],
                         Path(path).parent.parent)

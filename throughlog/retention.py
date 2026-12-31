@@ -401,7 +401,7 @@ def plan_retention(data_dir: Path | str, journal_dir: Path | str,
     diffs_dir = root / "diffs"
     if diffs_dir.is_dir() and not unsure:
         # An orphan is collectable at any age; anything else waits for its window.
-        live = _referenced_diffs(events_dir) if events_dir.is_dir() else None
+        live = _referenced_diffs(events_dir)
         for patch in sorted(diffs_dir.glob("*.patch")):
             try:
                 stat = patch.stat()
@@ -425,7 +425,7 @@ def format_plan(plan: RetentionPlan, policy: RetentionPolicy, *,
     verb = "removed" if purged else "would remove"
     if not policy.is_active:
         return ("[tl] retention is off (retention.enabled=false or raw_days=0) — "
-                "nothing ages out; data/events keeps growing.")
+                "nothing ages out; the captured events keep growing.")
     out = [f"[tl] retention: raw events {policy.raw_days}d, "
            f"diff sidecars {policy.sidecar_days}d. "
            f"journal/ is never purged."]

@@ -97,7 +97,7 @@ def catch_up_days(config: dict[str, Any] | None = None) -> int:
 
 
 def select_window(paths: Sequence[Path], days: int) -> list[Path]:
-    """The most recent ``days`` day-files out of ``paths`` (all of them when ``days``
+    """The most recent ``days`` captured days out of ``paths`` (all of them when ``days``
     is 0 or larger than the corpus).
 
     Windowing is by the ``YYYYMMDD`` *filename*, not by mtime: a day file is

@@ -1,11 +1,11 @@
 """tl — the ThroughLog command-line entry point — the deployable analysis surface.
 
     python -m throughlog.cli synthesize --replay              # the bundled real day
-    python -m throughlog.cli synthesize --date 20260506       # data/events/20260506.jsonl
-    python -m throughlog.cli synthesize --events some.jsonl    # an explicit thin-log file
+    python -m throughlog.cli synthesize --date 20260506       # one captured day
+    python -m throughlog.cli synthesize --events some.jsonl    # an explicit JSONL file
     python -m throughlog.cli synthesize --replay --no-llm      # deterministic only (offline)
 
-Wires the finished pipeline end-to-end: read a persisted thin-log -> reconcile to
+Wires the finished pipeline end-to-end: read the captured events -> reconcile to
 real order -> Phase 1 categorize (deterministic signal stack, LLM only for genuine
 ambiguity) -> Phase 2 synthesize (overview/archive/daily/executive summary). Live
 capture (the source adapters feeding the bus) is a separate concern; this command
@@ -79,7 +79,7 @@ def read_days(paths: list[Path], incomplete: set[str] | None = None
 
 
 def _resolve_sources(args: argparse.Namespace, cfg: dict[str, Any]) -> list[Path]:
-    """The day-files this run covers.
+    """The days this run covers.
 
     The bare, no-flags case is deliberately NOT "every file on disk" any more. Every
     automatic trigger takes this branch, and globbing the whole corpus meant a
@@ -855,8 +855,8 @@ def cmd_suggest(args: argparse.Namespace) -> int:
     if titles.mode_in(cfg):
         print("[tl] no suggestions while privacy mode is on.")
         return 0
-    if not events_dir.is_dir():
-        print(f"[tl] no captured events under {events_dir} — run `tl up` first.")
+    if not store.captured_days(events_dir):
+        print(f"[tl] no captured events under {events_dir.parent} — run `tl up` first.")
         return 0
 
     allow = Allowlist([str(r) for r in cfgmod.allowlist_roots(cfg, projects)])
@@ -870,7 +870,7 @@ def cmd_suggest(args: argparse.Namespace) -> int:
 
 
 def cmd_forget(args: argparse.Namespace) -> int:
-    """Remove already-captured events from the thin log.
+    """Remove already-captured events from every copy.
 
     The gate is prospective; this is the only way to change your mind afterwards, and
     it is the stated mitigation for the fact that a sensitive-app denylist fails open.
@@ -1795,15 +1795,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     syn = sub.add_parser("synthesize", help="categorize + synthesize captured events")
     src = syn.add_mutually_exclusive_group()
-    src.add_argument("--events", help="explicit thin-log JSONL file")
-    src.add_argument("--date", metavar="YYYYMMDD", help="data/events/<date>.jsonl")
+    src.add_argument("--events", help="an explicit JSONL file of events")
+    src.add_argument("--date", metavar="YYYYMMDD", help="one captured day")
     src.add_argument("--replay", action="store_true",
                      help="the bundled real-day corpus in data/events_replay/")
     src.add_argument("--days", type=int, metavar="N",
-                     help="the most recent N day-files (default: config "
+                     help="the most recent N captured days (default: config "
                           "synthesis.run_window_days)")
     src.add_argument("--all", action="store_true",
-                     help="every day-file on disk (the old default; a full backfill)")
+                     help="every captured day (the old default; a full backfill)")
     syn.add_argument("--redo", action="store_true",
                      help="re-write days the watermark already covers (use after "
                           "improving prompts, or to repair a journal)")
@@ -1906,7 +1906,7 @@ def build_parser() -> argparse.ArgumentParser:
                          help="events at or after WHEN (14:00, 2026-08-07, full ISO)")
     fg.add_argument("--until", metavar="WHEN", help="events at or before WHEN")
     fg.add_argument("--date", action="append", metavar="YYYYMMDD",
-                    help="restrict to this day file (repeatable)")
+                    help="restrict to this day (repeatable)")
     fg.add_argument("--app", action="append", metavar="NAME",
                     help="events whose process (or a background window's) matches NAME")
     fg.add_argument("--title", action="append", metavar="TEXT",

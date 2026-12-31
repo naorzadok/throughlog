@@ -132,10 +132,16 @@ def referenced_diffs(events_dir: Path | str) -> set[str] | None:
     That is deliberately *not* an empty set, which would read as "nothing is
     referenced" and delete every sidecar. A damaged line cannot say which key held a
     hash, so anything on it shaped like one counts as a reference: the worst case is a
-    sidecar kept too long, not one deleted while its event still names it.
+    sidecar kept too long, not one deleted while its event still names it. Nothing at all
+    to look in is unknown too: a database that went missing named its diffs until then.
     """
     refs: set[str] = set()
-    for path in sorted(Path(events_dir).glob("*.jsonl")):
+    files = sorted(Path(events_dir).glob("*.jsonl"))
+    database = database_beside(events_dir)
+    if not files and (database is None or not (database.exists()
+                                               or waiting_beside(database).path.exists())):
+        return None
+    for path in files:
         try:
             data = path.read_bytes()
         except OSError:
@@ -147,7 +153,6 @@ def referenced_diffs(events_dir: Path | str) -> set[str] | None:
             ref = (ev.get("payload") or {}).get("diff_ref")
             if isinstance(ref, str) and ref:
                 refs.add(ref)
-    database = database_beside(events_dir)
     if database is not None:                # first, or an event moved meanwhile is missed
         try:
             for raw in waiting_beside(database).lines():

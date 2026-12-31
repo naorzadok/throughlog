@@ -832,7 +832,7 @@ def untracked_work(data_dir_path: Path, cfg: dict[str, Any],
 def capture_inventory(data_dir_path: Path, *, days: int = 7) -> Any:
     """What the store actually holds, for the Settings "what's being captured" card.
 
-    Bounded to the most recent ``days`` day-files for the same reason as
+    Bounded to the most recent ``days`` captured days for the same reason as
     :func:`untracked_work`: this runs on every Settings render, and a busy day is tens
     of thousands of events. A week is the right bound because the card is about the
     *shape* of capture, which saturates after a day or two — scanning the whole corpus

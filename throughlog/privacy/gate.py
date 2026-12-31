@@ -368,12 +368,12 @@ def rescrub(ev: dict[str, Any], app_policy: AppPolicy = DEFAULT_APP_POLICY
 
 
 def _audit_main(argv: list[str] | None = None) -> int:
-    """Audit a persisted v2 events file: re-run the egress check over every event to
+    """Audit one captured day: re-run the egress check over every event to
     prove nothing in the store would leak if sent to a model, and inventory what the
     store actually holds — key names and frequencies, never values.
 
-    The day's records in the database beside the file are checked too, and a day that is
-    only in the database is named by the path its file would have. Nothing captured is
+    A captured day is named by the path of its old day file, whether or not there is one:
+    its records in the database beside that folder are checked as well. Nothing captured is
     printed, leaks included: a finding says where it is, not what it says.
 
         python -m throughlog.privacy.gate --audit data/events_replay/20260506.jsonl
@@ -405,7 +405,8 @@ def _audit_main(argv: list[str] | None = None) -> int:
 
     ap = argparse.ArgumentParser(description=_audit_main.__doc__)
     ap.add_argument("--audit", required=True, metavar="FILE",
-                    help="persisted v2 JSONL events file to audit")
+                    help="a captured day (data/events/YYYYMMDD.jsonl, also when it is "
+                         "only in the database) or a JSONL file of events")
     ap.add_argument("--show", type=int, default=5, help="say where the first N leaks are")
     ap.add_argument("--no-inventory", action="store_true",
                     help="skip the what-is-collected inventory")
