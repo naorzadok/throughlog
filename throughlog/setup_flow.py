@@ -43,7 +43,7 @@ from throughlog import deploy, diskcrypt, hooks
 class SetupState:
     """A read-only snapshot of what is / isn't set up on this machine."""
     platform: str
-    agent_tools: tuple[str, ...]              # present among hooks.TOOLS (~/.claude, ~/.cursor)
+    agent_tools: tuple[str, ...]              # present among hooks.TOOLS (~/.claude)
     hooks_installed: dict[str, bool]          # tool -> our hook already wired in?
     project_count: int                        # real projects.json entries (0 = example fallback)
     key_set: bool
@@ -145,7 +145,7 @@ def plan_steps(state: SetupState) -> list[Step]:
     exactly what ``tl setup --plan`` prints and what ``cmd_setup`` walks."""
     steps: list[Step] = []
 
-    # 1. Agent hooks — one step per detected tool (Claude Code / Cursor).
+    # 1. Agent hooks — one step per detected tool.
     if state.agent_tools:
         for tool in state.agent_tools:
             steps.append(Step(
@@ -160,7 +160,7 @@ def plan_steps(state: SetupState) -> list[Step]:
         steps.append(Step(
             key="hooks",
             label="Install an AI-agent hook",
-            why="No supported agent tool detected (looked for ~/.claude, ~/.cursor).",
+            why="No supported agent tool detected (looked for ~/.claude).",
             command=["tl", "hook", "enable", "claude-code"],
             applicable=False,
         ))

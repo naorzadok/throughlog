@@ -477,17 +477,16 @@ capture` is running (the supervisor watches that folder). A minimal report
 **(b) Use the Agent SDK / drop-in hooks** (`throughlog/agent_sdk.py`, `integrations/`). The SDK's
 `AgentReporter` builds the same report and writes it into that folder. There is no network
 address to post to: only programs on this machine can write a report, and one written while
-capture is off simply waits. The ready-made **Claude Code** and **Cursor**
-hooks (`integrations/claude_code/tl_hook.py`, `integrations/cursor/tl_hook.py`) are the
-highest-leverage integration — add one and that tool writes itself into your work journal.
-Install either with the built-in installer, which safely merges into whatever's already in
+capture is off simply waits. The ready-made **Claude Code**
+hook (`integrations/claude_code/tl_hook.py`) is the
+highest-leverage integration — add it and Claude Code writes itself into your work journal.
+Install it with the built-in installer, which safely merges into whatever's already in
 the settings file instead of overwriting it:
 
 ```powershell
 python -m throughlog.cli hook enable claude-code
-python -m throughlog.cli hook enable cursor
-python -m throughlog.cli hook status claude-code|cursor
-python -m throughlog.cli hook disable claude-code|cursor
+python -m throughlog.cli hook status claude-code
+python -m throughlog.cli hook disable claude-code
 ```
 
 Or install the hooks as part of the **one guided command**, `tl setup` — an approval-gated
@@ -553,7 +552,7 @@ morning, open `journal/` or run `tl serve`.
 | `tl pull --github` | Pull tracked GitHub repos' commits/PRs/CI into the thin-log. Flags: `--token`, `--watch`, `--interval SEC` (default 300). Only `projects.json` `git_remotes` are pulled. |
 | `tl autostart {enable\|disable\|status}` | Capture-on-logon task (Win Task Scheduler / launchd / cron). `--tray`; `--no-agents` / `--no-git` / `--no-shell` pass through. |
 | `tl schedule {enable\|disable\|status}` | Nightly synthesis task. `--time HH:MM` (default 22:30); `--no-llm`. |
-| `tl hook {enable\|disable\|status} {claude-code\|cursor}` | Install/remove the drop-in AI-agent hook in the tool's settings file. `--scope {user\|project}` (default `user`). |
+| `tl hook {enable\|disable\|status} claude-code` | Install/remove the drop-in Claude Code hook in its settings file (`disable cursor` removes a Cursor hook installed by an earlier version). `--scope {user\|project}` (default `user`). |
 
 (`tl ...` works after `pip install -e .`; otherwise use `python -m throughlog.cli ...`. Run live
 capture/tray with `.\venv\Scripts\python.exe` so the capture libraries are present.)
@@ -573,12 +572,12 @@ throughlog/
 │   ├── server.py            #   `tl serve` — the local dashboard
 │   ├── report.py            #   `tl report` — Slack / GitHub / stdout push
 │   ├── agent_sdk.py         #   the agent report builder + AgentReporter client
-│   ├── hooks.py             #   `tl hook` — installer for the Claude Code / Cursor hooks
+│   ├── hooks.py             #   `tl hook` — installer for the Claude Code hook
 │   ├── privacy/             #   the gate: allowlist, redactors, egress check
 │   ├── sources/             #   focus, fs/git, terminal, agent ingest, proc monitor, github_pull
 │   ├── categorize.py        #   Phase 1 (rules + LLM fallback)
 │   └── synthesize.py        #   Phase 2 (overview + exec summary)
-├── integrations/            # drop-in agent hooks (Claude Code + Cursor, contract)
+├── integrations/            # drop-in agent hook (Claude Code) and the contract
 │   ├── _common.py           #   shared hook plumbing (stdin parse, send, drop-folder default)
 │   └── demo.py              #   `tl demo` — the built-in synthetic demo day
 ├── projects.json            # your project registry / allowlist (gitignored; create it, or `tl init`)

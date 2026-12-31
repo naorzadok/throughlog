@@ -1468,7 +1468,7 @@ def cmd_autostart(args: argparse.Namespace) -> int:
 
 
 def cmd_hook(args: argparse.Namespace) -> int:
-    """Install/remove/inspect a drop-in AI-agent hook (Claude Code, Cursor)."""
+    """Install/remove/inspect the drop-in Claude Code hook."""
     from throughlog import hooks
     if args.action == "enable":
         ok, out = hooks.install_hook(args.tool, scope=args.scope)
@@ -1793,7 +1793,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
     print("[tl] ThroughLog setup — turning on the powerhouse, one opt-in step at a time.\n")
     enabled: list[str] = []
 
-    # 1. Agent hooks (Claude Code / Cursor) — record what your agents do.
+    # 1. Agent hooks — record what your agents do.
     if args.hooks is not False:
         from throughlog import hooks
         if state.agent_tools:
@@ -1807,7 +1807,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
                     if ok:
                         enabled.append(f"{tool} hook")
         elif args.hooks:
-            print("[tl] no supported agent tool detected (~/.claude, ~/.cursor) — skipping hooks.")
+            print("[tl] no supported agent tool detected (~/.claude) — skipping hooks.")
 
     # 2. Project discovery — ONLY ever on a folder the user explicitly names, because
     #    a project's paths widen the privacy allowlist (what becomes observable).
@@ -2205,11 +2205,12 @@ def build_parser() -> argparse.ArgumentParser:
     sc.set_defaults(func=cmd_schedule)
 
     hk = sub.add_parser("hook",
-                        help="install/remove a drop-in AI-agent hook (Claude Code, Cursor)")
+                        help="install/remove the Claude Code hook (or remove an old Cursor one)")
     hk.add_argument("action", choices=["enable", "disable", "status"])
-    hk.add_argument("tool", choices=["claude-code", "cursor"])
+    hk.add_argument("tool", choices=["claude-code", "cursor"],
+                    help="cursor: disable/status only")
     hk.add_argument("--scope", choices=["user", "project"], default="user",
-                    help="user settings (~/.claude, ~/.cursor) or this repo's "
+                    help="user settings (in your home folder) or this repo's "
                          "project settings (default: user)")
     hk.set_defaults(func=cmd_hook)
 

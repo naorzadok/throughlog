@@ -57,17 +57,16 @@ report waits there when capture isn't running.
 
 ## Drop-in hooks
 
-The fastest way to install either hook is the built-in installer — it safely
+The fastest way to install the hook is the built-in installer — it safely
 merges into whatever's already in the settings file (never clobbers unrelated
 hooks) and is idempotent (re-running replaces a stale path instead of
 duplicating):
 
 ```bash
 python -m throughlog.cli hook enable claude-code   # -> ~/.claude/settings.json
-python -m throughlog.cli hook enable cursor        # -> ~/.cursor/hooks.json
-python -m throughlog.cli hook status  claude-code|cursor
-python -m throughlog.cli hook disable claude-code|cursor
-# --scope project installs into ./.claude/ or ./.cursor/ instead of the user config
+python -m throughlog.cli hook status  claude-code
+python -m throughlog.cli hook disable claude-code
+# --scope project installs into ./.claude/ instead of the user config
 ```
 
 - **Claude Code** — [`claude_code/tl_hook.py`](claude_code/tl_hook.py). Reads the
@@ -89,22 +88,10 @@ python -m throughlog.cli hook disable claude-code|cursor
     }
   }
   ```
-- **Cursor** — [`cursor/tl_hook.py`](cursor/tl_hook.py). Same contract, adapted to
-  Cursor's [hooks](https://cursor.com/docs/hooks) payload (`afterFileEdit`,
-  `stop`). What `tl hook enable cursor` writes to `hooks.json`:
-  ```json
-  {
-    "version": 1,
-    "hooks": {
-      "afterFileEdit": [
-        { "command": "python /ABS/PATH/throughlog/integrations/cursor/tl_hook.py" }
-      ],
-      "stop": [
-        { "command": "python /ABS/PATH/throughlog/integrations/cursor/tl_hook.py" }
-      ]
-    }
-  }
-  ```
+
+A Cursor hook installed by an earlier version runs a script that no longer exists.
+Remove it with `python -m throughlog.cli hook disable cursor`.
+
 Not covered yet: **Aider** has no hook/webhook mechanism, but its auto-commits
 are already captured by the existing deterministic git-commit watcher; **Antigravity**
 has a hooks system but is new enough that its payload shape isn't build-worthy yet.

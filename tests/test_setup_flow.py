@@ -30,7 +30,7 @@ def _write_json(path: Path, data) -> None:
 
 
 def _make_home(root: Path, *, claude=False, claude_installed=False,
-               cursor=False, cursor_installed=False) -> Path:
+               old_cursor_hook=False) -> Path:
     """Build a fake home dir with (or without) each agent tool's config present, and
     optionally with our hook already merged in."""
     home = root / "home"
@@ -40,11 +40,10 @@ def _make_home(root: Path, *, claude=False, claude_installed=False,
         p.parent.mkdir(parents=True, exist_ok=True)
         if claude_installed:
             _write_json(p, hooks.merge_claude_code({}, 'python "x/claude_code/tl_hook.py"'))
-    if cursor:
-        p = home / hooks._SETTINGS_REL["cursor"]
-        p.parent.mkdir(parents=True, exist_ok=True)
-        if cursor_installed:
-            _write_json(p, hooks.merge_cursor({}, 'python "x/cursor/tl_hook.py"'))
+    if old_cursor_hook:                              # installed by an earlier version
+        _write_json(home / ".cursor" / "hooks.json",
+                    {"version": 1,
+                     "hooks": {"stop": [{"command": 'python "x/cursor/tl_hook.py"'}]}})
     return home
 
 
@@ -71,11 +70,10 @@ class DetectState(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             home = _make_home(root, claude=True, claude_installed=True,
-                              cursor=True, cursor_installed=True)
+                              old_cursor_hook=True)
             state = self._detect(home, root)
-            self.assertEqual(set(state.agent_tools), {"claude-code", "cursor"})
+            self.assertEqual(state.agent_tools, ("claude-code",))   # no offer for Cursor
             self.assertTrue(state.hooks_installed["claude-code"])
-            self.assertTrue(state.hooks_installed["cursor"])
 
     def test_tool_present_but_hook_not_installed(self):
         with tempfile.TemporaryDirectory() as td:
@@ -153,20 +151,20 @@ class PlanSteps(unittest.TestCase):
 
     def test_fully_set_up_all_done(self):
         steps = sf.plan_steps(_state(
-            agent_tools=("claude-code", "cursor"),
-            hooks_installed={"claude-code": True, "cursor": True},
+            agent_tools=("claude-code",),
+            hooks_installed={"claude-code": True},
             project_count=3, key_set=True, nightly_at="22:30",
             autostart_on=True, capture_live=True))
         self.assertTrue(all(s.done for s in steps))
         keys = [s.key for s in steps]
-        self.assertEqual(keys, ["hook:claude-code", "hook:cursor", "projects",
+        self.assertEqual(keys, ["hook:claude-code", "projects",
                                 "llm-key", "nightly", "autostart", "start"])
 
     def test_hook_step_command_per_tool(self):
         steps = sf.plan_steps(_state(
-            agent_tools=("cursor",), hooks_installed={"cursor": False}))
-        hook = next(s for s in steps if s.key == "hook:cursor")
-        self.assertEqual(hook.command, ["tl", "hook", "enable", "cursor"])
+            agent_tools=("claude-code",), hooks_installed={"claude-code": False}))
+        hook = next(s for s in steps if s.key == "hook:claude-code")
+        self.assertEqual(hook.command, ["tl", "hook", "enable", "claude-code"])
         self.assertFalse(hook.done)
 
     def test_only_missing_key_is_todo(self):
