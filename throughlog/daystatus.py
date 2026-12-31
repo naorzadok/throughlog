@@ -57,14 +57,10 @@ TITLES_GONE = ("the titles of windows a model had given to this project were del
 FORGOTTEN = "events it was written from were deleted, and none of that day is left for it"
 KEPT_UNSORTED = "windows a model had given to this project could not be sorted this time"
 STANDS = "no event of that day belongs to it any more"
-NEEDS_REVIEW = ("the model gave no usable answer on 3 nights, so some windows stay without a "
-                "project")
 # Problems the command line spells out.
-SAID = (PARTLY_READ, LOST, NOT_SAVED, TITLES_GONE, FORGOTTEN, STANDS, KEPT_UNSORTED,
-        NEEDS_REVIEW)
+SAID = (PARTLY_READ, LOST, NOT_SAVED, TITLES_GONE, FORGOTTEN, STANDS, KEPT_UNSORTED)
 
 NOT_SORTED = "the model did not say which project some windows belong to"
-NIGHTS = 3                  # so often a model that answers without an answer is asked
 
 MAX_REASON_CHARS = 200
 
@@ -281,11 +277,9 @@ def project_status(record: dict[str, Any] | None, pid: str) -> dict[str, Any]:
 
 def updated(prior: dict[str, Any] | None, outcomes: dict[str, tuple[str, str]], *,
             tried: bool, size: int | None = None, now: str | None = None,
-            database: str | None = None,
-            unanswered: dict[str, Any] | None = None) -> dict[str, Any]:
+            database: str | None = None) -> dict[str, Any]:
     """The day's new record, from this run's ``{project: (status, reason)}``. ``database``
-    is its mark (``before_writing``): None keeps the one it has, "" leaves it out. The same
-    holds for ``unanswered`` (``count_night``) and {}.
+    is its mark (``before_writing``): None keeps the one it has, "" leaves it out.
 
     Attempts count runs that asked the model for this day since it was last settled, so
     the number answers "how long has this been failing?"."""
@@ -296,8 +290,7 @@ def updated(prior: dict[str, Any] | None, outcomes: dict[str, tuple[str, str]], 
     for candidate in _WORST_FIRST:
         hits = [p["reason"] for p in projects.values() if p["status"] == candidate]
         if hits:
-            # What another project still waits for must not hide behind a settled reason.
-            status, reason = candidate, min(hits, key=lambda r: r == NEEDS_REVIEW)
+            status, reason = candidate, hits[0]
             break
     attempts = prior.get("attempts")
     attempts = attempts if isinstance(attempts, int) else 0
@@ -313,27 +306,7 @@ def updated(prior: dict[str, Any] | None, outcomes: dict[str, tuple[str, str]], 
     database = prior.get("database") if database is None else database
     if database:
         record["database"] = database
-    unanswered = prior.get("unanswered") if unanswered is None else unanswered
-    if unanswered:
-        record["unanswered"] = unanswered
     return record
-
-
-def given_up(record: dict[str, Any] | None, size: int | None) -> bool:
-    """The model has had its ``NIGHTS`` for the windows of this day, and nothing was
-    captured for it since."""
-    return project_status(record, "").get("reason") == NEEDS_REVIEW and (
-        size is None or (record or {}).get("size") == size)
-
-
-def count_night(record: dict[str, Any] | None, today: str) -> dict[str, Any]:
-    """Count one more night on which the model replied without a usable answer. Runs on one
-    date are one night. What comes after giving up, new events or ``--redo``, starts again."""
-    old = (record or {}).get("unanswered")
-    if not isinstance(old, dict) or not isinstance(old.get("nights"), int) \
-            or project_status(record, "").get("reason") == NEEDS_REVIEW:
-        return {"nights": 1, "last": today}
-    return {"nights": old["nights"] + (old.get("last") != today), "last": today}
 
 
 def current_status(record: dict[str, Any] | None, size: int | None = None) -> str:

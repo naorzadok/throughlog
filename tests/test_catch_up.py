@@ -338,7 +338,7 @@ class SummariesThatIncludeTheDay(_Home):
             None, {"logger": status}, tried=bool(client), size=sizes[path.stem]))
         return SimpleNamespace(days_written=1, days_skipped=0, days_failed=0,
                                days_facts_only=0, problems=[], partial=[],
-                               projects=["logger"])
+                               projects=["logger"], changed=True)
 
     def existing(self):
         self.capture(OLD[0])
@@ -355,6 +355,29 @@ class SummariesThatIncludeTheDay(_Home):
         self.assertIn("Rebuilt by the model.", self.summary.read_text(encoding="utf-8"))
         self.rebuild(_Model())
         self.assertEqual(self.calls, [(self.PERIOD, True)])
+
+    def test_are_left_alone_when_the_visit_wrote_nothing(self):
+        self.capture(OLD[0], LAST)
+        real = synthesize.run
+
+        def unsorted(events, *a, **how):        # one window the model never sorts
+            return real(events, *a, **{**how, "unsorted": {
+                e.event_id for e in events if e.ts_wall.startswith("2026-06-01")}})
+        built = []
+        with mock.patch.object(synthesize, "run", side_effect=unsorted), \
+                mock.patch.object(synthesize, "summarize_period", side_effect=lambda *a, **k:
+                                  built.append(a[1]) or ("Written by the model.", None)):
+            self.synthesize(_Model())
+            self.assertEqual(self.statuses()[OLD[0]], "failed")
+            first, text = len(built), self.entries()
+            self.synthesize(_Model())
+            self.assertEqual(daystatus.load(self.journal)[OLD[0]]["attempts"], 2)
+            self.assertEqual((self.entries(), self.owed()), (text, {}))
+            quiet = len(built) - first
+            self.capture(OLD[0], n=2)
+            self.synthesize(_Model())
+        self.assertEqual((first > 1, quiet), (True, 0))
+        self.assertGreater(len(built), first)
 
     def test_keep_their_text_until_a_model_can_rewrite_them(self):
         self.existing()

@@ -795,11 +795,6 @@ def _result_of(error: str) -> str:
     return "failed"
 
 
-def bad_reply(exc: LLMError) -> bool:
-    """The model was reached and what it sent cannot be used. Anything else is an outage."""
-    return _result_of(str(exc)) in ("empty reply", "reply cut off")
-
-
 def from_config(config: dict[str, Any], *, opener: Callable[..., Any] | None = None,
                 sleep: Callable[[float], None] = time.sleep) -> LLMClient:
     return LLMClient(LLMConfig.from_config(config), opener=opener, sleep=sleep)

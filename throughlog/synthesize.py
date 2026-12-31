@@ -151,6 +151,8 @@ class SynthesisRun:
     days_failed: int = 0
     days_facts_only: int = 0
     problems: list[str] = field(default_factory=list)
+    # An archive section or an entry reads differently now, so a summary of it is out of date.
+    changed: bool = False
     # Days (YYYYMMDD) that could not be read completely; each has a line in `problems`.
     partial: list[str] = field(default_factory=list)
 
@@ -1956,8 +1958,7 @@ def _record_day_statuses(journal_dir: Path, prior: dict[str, dict[str, Any]],
                          sizes: dict[str, int] | None, result: "SynthesisRun",
                          deleted: Iterable[str] = (), unsure: Iterable[str] = (),
                          partial: Iterable[str] = (), rebuild: Iterable[str] = (),
-                         marks: dict[str, str] | None = None,
-                         unanswered: dict[str, dict[str, Any]] | None = None) -> None:
+                         marks: dict[str, str] | None = None) -> None:
     """Save what became of each day, and count the run from those records.
 
     With ``sizes`` (a run over real day files) only those days are recorded: a stray
@@ -1995,8 +1996,7 @@ def _record_day_statuses(journal_dir: Path, prior: dict[str, dict[str, Any]],
             got = {**{pid: _after_deletion(rec) for pid, rec in before.items()}, **got} \
                 or {"": (daystatus.FACTS_ONLY, daystatus.DELETED_RAW)}
         rec = daystatus.updated(old, got, tried=day in tried,
-                                size=(sizes or {}).get(day), database=(marks or {}).get(day),
-                                unanswered=(unanswered or {}).get(day))
+                                size=(sizes or {}).get(day), database=(marks or {}).get(day))
         if old and all(old.get(k) == rec.get(k) for k in {*old, *rec} if k != "updated"):
             continue
         records[day] = rec
@@ -2352,8 +2352,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         rebuild: set[str] | None = None,
         marks: dict[str, str] | None = None, lost: set[str] | None = None,
         untitled: set[str] | None = None,
-        unsorted: set[str] | None = None, unparsed: set[str] | None = None,
-        given_up: set[str] | None = None, unasked: set[str] | None = None) -> SynthesisRun:
+        unsorted: set[str] | None = None, unasked: set[str] | None = None) -> SynthesisRun:
     """Synthesize a batch of CATEGORIZED events into overview/archive/entries/daily/exec
     files.
 
@@ -2377,8 +2376,6 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     ``untitled`` are the ids of windows whose title is no longer stored. When that is all
     that changed about a project's day, what the journal has of it stays. ``unsorted`` are
     the ids of events the model was asked about without a usable answer: their day is owed.
-    ``unparsed`` are those of them it did reply about, which counts as a night
-    (``daystatus.count_night``), and ``given_up`` the days it was not asked about any more.
     ``unasked`` are the ids of events without a project that no model was asked about. A
     project's day that was written with such a window, or an ``unsorted`` one, stays as it is.
 
@@ -2489,6 +2486,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
                                                      str(record.get("reason") or ""))
             continue
         _take_out(journal_dir, pid, day)
+        result.changed = True
         placed_now.setdefault(pid, {})[day] = None
         # Its daily paragraph would be shown again, and may be about what is gone.
         entry = {k: v for k, v in entry.items() if k not in ("synth_days", "daily")} | {
@@ -2527,7 +2525,9 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
             said + "What the journal has of it was kept as "
             + ("written" if unsorted_ids else "it is")
             + (", and may name what was deleted" if gone else "")
-            + (". What came since is not in it yet" if new else ""))
+            + (". What came since is not in it yet" if new else "")
+            + (f". That needs a model: once there is one, run tl synthesize --date {day}"
+               if new and client is None else ""))
         outcomes.setdefault(day, {})[pid] = (
             (record["status"], str(record.get("reason") or "")) if record.get("status")
             else (daystatus.WRITTEN, ""))
@@ -2563,6 +2563,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         _save_synth_state(journal_dir, stored_state)     # their section is about to go
         new_state = dict(stored_state) if use_state else {}
     _empty_sections(journal_dir, rebuild, groups)
+    result.changed |= bool(rebuild)
 
     for pid in sorted(groups):
         project = by_id.get(pid, {"id": pid, "name": pid})
@@ -2614,8 +2615,9 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
             [e for e in groups[pid]
              if _date_key(e.ts_wall) not in archive_stays.get(pid, ())], project)
         late = {_date_label(d): _LATE_TITLE + _late_mark(deleted, d) for d in kept}
-        archive_path.write_text(
-            _merge_archive(existing_archive, archive_section, late), encoding="utf-8")
+        merged = _merge_archive(existing_archive, archive_section, late)
+        archive_path.write_text(merged, encoding="utf-8")
+        result.changed |= merged != existing_archive
         for d in set(day_fps) - kept - partial - archive_stays.get(pid, set()):
             windows, others = _placed([e for e in groups[pid]
                                        if _date_key(e.ts_wall) == d], untitled)
@@ -2702,8 +2704,9 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
                 existing_entries = epath.read_text(encoding="utf-8") \
                     if epath.exists() else ""
                 section = _keep_written_prose(existing_entries, section, pd.day_errors)
-                epath.write_text(
-                    _merge_dated_sections(existing_entries, section), encoding="utf-8")
+                merged = _merge_dated_sections(existing_entries, section)
+                epath.write_text(merged, encoding="utf-8")
+                result.changed |= merged != existing_entries
 
         if pd.daily_paragraph:
             paragraphs[pid] = pd.daily_paragraph
@@ -2769,27 +2772,10 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
 
     # A day some windows of which the model did not sort may be missing work, whatever else
     # was written of it. Without a model that stays as it is.
-    given_up = {_date_key(e.ts_wall) for e in evs} & set(given_up or ())
-    waiting |= {d for d in unplaced - given_up
-                if daystatus.project_status(statuses.get(d), "").get("reason") in (
-                    daystatus.NOT_SORTED, daystatus.NEEDS_REVIEW)}
-    for d in given_up - partial - unsure - set(deleted or ()):
-        outcomes.setdefault(d, {})[""] = (daystatus.FACTS_ONLY, daystatus.NEEDS_REVIEW)
-    # A model that replies without an answer is asked on a few nights and then left alone. An
-    # outage says nothing about the day, so it counts for nothing.
-    replied = {_date_key(e.ts_wall) for e in evs if e.event_id in (unparsed or ())}
-    unanswered = {d: daystatus.count_night(statuses.get(d), today) for d in replied}
-    if client is not None:
-        unanswered.update({_date_key(e.ts_wall): {} for e in evs
-                           if _date_key(e.ts_wall) not in waiting | given_up})
+    waiting |= {d for d in unplaced
+                if daystatus.project_status(statuses.get(d), "").get("reason")
+                == daystatus.NOT_SORTED}
     for d in sorted(waiting - partial - unsure - set(deleted or ())):
-        if (unanswered.get(d) or {}).get("nights", 0) >= daystatus.NIGHTS:
-            outcomes.setdefault(d, {})[""] = (daystatus.FACTS_ONLY, daystatus.NEEDS_REVIEW)
-            worked.add(d)
-            tried.add(d)
-            result.problems.append(f"{_date_label(d)}: {daystatus.NEEDS_REVIEW}. To ask it "
-                                   f"again: tl synthesize --date {d} --redo")
-            continue
         outcomes.setdefault(d, {})[""] = (daystatus.FAILED, daystatus.NOT_SORTED)
         if client is not None:
             worked.add(d)
@@ -2797,7 +2783,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
             result.problems.append(f"{_date_label(d)}: {daystatus.NOT_SORTED}")
     _record_day_statuses(journal_dir, statuses, outcomes, worked, tried,
                          {_date_key(e.ts_wall) for e in evs}, day_sizes, result,
-                         deleted or (), unsure, partial, rebuild, marks, unanswered)
+                         deleted or (), unsure, partial, rebuild, marks)
 
     # Nothing changed this run (all projects reused/not-due): the daily/exec/period files
     # on disk are still correct, so don't re-bill the model rebuilding them (and don't

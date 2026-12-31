@@ -169,8 +169,9 @@ def run(files: dict[str, Path], *, journal_dir: Path, client: Any, options: Any,
         if not got.projects and not got.days_failed:
             continue                          # nothing tracked that day: costs no slot
         used += 1
-        _add_period(periods, day, options)
-        _save_periods(journal_dir, periods)
+        if got.changed:                       # else its summary would be paid for again
+            _add_period(periods, day, options)
+            _save_periods(journal_dir, periods)
         if has_model and not asking:
             _mark_waiting(journal_dir, day)
         failures = failures + 1 if got.days_failed else 0

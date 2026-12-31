@@ -374,53 +374,27 @@ class NotSorted(Nights):
         self.assertIn("girder sketch", self.archive())
         self.assertEqual((self.owed(), self.record()["status"]), ([], daystatus.WRITTEN))
 
-    def test_a_model_that_never_answers_is_left_alone_after_three_nights(self) -> None:
+    def test_a_model_that_never_answers_is_asked_every_night(self) -> None:
+        self.stored([OWN, SKETCH])
+        for n in range(1, 7):
+            model = NoAnswer()
+            self.assertIn(daystatus.NOT_SORTED, self.night(n, model, catch_up=n % 2 == 0))
+            self.assertGreater(model.asked, 0)
+            self.assertEqual(self.owed(), [DAY])
+        self.night(7, Local())
+        self.assertIn("girder sketch", self.archive())
+        self.assertEqual(self.owed(), [])
+
+    def test_a_leftover_count_of_nights_is_ignored(self) -> None:
         self.stored([OWN, SKETCH])
         self.night(1, NoAnswer())
-        self.night(1, NoAnswer())                       # the same night counts once
-        self.night(2, Local(sorts=False))               # an outage says nothing about the day
-        self.night(3, NoAnswer())
+        daystatus.save(self.journal, {DAY: {
+            **self.record(), "unanswered": {"nights": 9, "last": "2026-06-24"}}})
+        model = NoAnswer()
+        self.night(2, model)
+        self.assertGreater(model.asked, 0)
         self.assertEqual(self.owed(), [DAY])
-        said = self.night(4, NoAnswer())
-        self.assertIn(daystatus.NEEDS_REVIEW, said)
-        self.assertEqual(self.owed(), [])
-        plan = retention.plan_retention(
-            self.dir, self.journal, retention.RetentionPolicy(raw_days=30),
-            today=date(2026, 12, 1), projects=PROJECTS, automatic=True, writes_entries=True,
-            has_model=True)
-        self.assertEqual(([d.date for d in plan.days], plan.held), ([DAY], []))
-        for how in ({}, {"catch_up": True}):
-            model = NoAnswer()
-            self.assertNotIn(daystatus.NEEDS_REVIEW, self.night(5, model, **how))
-            self.assertEqual((model.asked, self.owed()), (0, []))
-        self.go(client=None, **ENTRIES)
-        self.assertEqual(self.owed(), [])
-        self.night(6, Local(), redo=True)
-        self.assertIn("girder sketch", self.archive())
-        self.assertNotIn(daystatus.NEEDS_REVIEW, json.dumps(self.record()))
-
-    def test_what_arrives_after_that_is_asked_about(self) -> None:
-        self.stored([OWN, SKETCH])
-        for n in (1, 2, 3):
-            self.night(n, NoAnswer())
-        self.assertEqual(self.owed(), [])
-        self.stored([OTHER_SKETCH])
-        self.assertEqual(self.owed(), [DAY])
-        self.night(4, Local())
-        self.assertIn("girder plan", self.archive())
-        self.assertEqual(self.owed(), [])
-
-    def test_an_empty_or_cut_off_reply_counts_as_one(self) -> None:
-        self.stored([OWN, SKETCH])
-
-        class Cut(Local):
-            def chat(self, system, user, **kw):
-                if system == CATEGORIZE_SYSTEM:
-                    raise LLMError("exhausted 3 retries: empty completion")
-                return super().chat(system, user, **kw)
-        for n in (1, 2, 3):
-            self.night(n, Cut())
-        self.assertEqual(self.owed(), [])
+        self.assertNotIn("unanswered", self.record())
 
     def test_an_answer_that_names_no_project_is_an_answer(self) -> None:
         self.stored([OWN, OUTSIDE])
@@ -469,48 +443,38 @@ class PlacedBefore(Nights):
         self.assertEqual(self.sections(), self.before)
         self.assertEqual((self.owed(), self.record()["status"]), ([], daystatus.WRITTEN))
 
-    def test_giving_up_loses_nothing(self) -> None:
-        for n in (1, 2, 3):
-            said = self.night(n, NoAnswer())
-            self.assert_kept(said)
-        self.assertIn(daystatus.NEEDS_REVIEW, said)
-        self.assertEqual(self.owed(), [])
-        for how in ({}, {"catch_up": True}):
+    def test_many_bad_nights_change_no_text(self) -> None:
+        for n in range(1, 7):
             model = NoAnswer()
-            self.assert_kept(self.night(4, model, **how))
-            self.assertEqual((model.asked, self.owed()), (0, []))
-        self.assert_kept(self.night(5, None))
-        self.assert_kept(self.night(6, NoAnswer(), redo=True))
+            self.assert_kept(self.night(n, model, catch_up=n % 2 == 0))
+            self.assertGreater(model.asked, 0)
+            self.assertEqual(self.owed(), [DAY])
+        self.assert_kept(self.night(7, NoAnswer(), redo=True))
         plan = self.plan()
         self.assertEqual(([d.date for d in plan.days], len(plan.held)), ([], 1))
-        self.night(7, Local(), redo=True)
-        self.assertEqual({k: v for k, v in self.sections().items() if "archive" in k},
-                         {k: v for k, v in self.before.items() if "archive" in k})
 
-    def test_and_the_events_may_go_after_that(self) -> None:
-        for n in (1, 2, 3):
-            self.night(n, NoAnswer())
-        plan = self.plan()
-        self.assertEqual(([d.date for d in plan.days], plan.held), ([DAY], []))
-        self.assertEqual(retention.apply_retention(plan).errors, [])
-        self.night(4, Local())
-        self.assertEqual(self.sections(), self.before)
-
-    def test_what_came_since_is_named_and_keeps_the_day_owed(self) -> None:
+    def test_what_came_since_is_in_there_after_a_good_answer(self) -> None:
         self.stored([LATE])
-        for n in (1, 2, 3, 4):
-            said = self.night(n, NoAnswer())
+        for n in range(1, 6):
+            model = NoAnswer()
+            said = self.night(n, model, catch_up=n % 2 == 0)
             self.assert_kept(said)
             self.assertIn("came since", said)
+            self.assertGreater(model.asked, 0)
             self.assertEqual(self.owed(), [DAY])
-        model = NoAnswer()
-        self.night(5, model, catch_up=True)
-        self.assertEqual((model.asked, self.owed()), (0, [DAY]))    # given up, not lost
         self.assertEqual(self.plan().days, [])
-        self.night(6, Local(), redo=True)
-        self.assertIn("throughlog late work", self.archive())
-        self.assertIn("girder sketch", self.archive())
-        self.assertEqual(self.owed(), [])
+        self.night(6, Local(), catch_up=True)
+        for title in ("throughlog parser", "girder sketch", "throughlog late work"):
+            self.assertIn(title, self.archive())
+        self.assertEqual((self.owed(), self.record()["status"]), ([], daystatus.WRITTEN))
+
+    def test_without_a_model_it_says_how_to_get_what_came_since_in(self) -> None:
+        self.stored([LATE])
+        said = self.night(1, None)
+        self.assert_kept(said)
+        self.assertIn(f"tl synthesize --date {DAY}", said)
+        self.assertIn("needs a model", said)
+        self.assertNotIn("needs a model", self.night(2, NoAnswer()))
 
     def test_what_was_forgotten_since_is_said(self) -> None:
         self.stored([LATE])
