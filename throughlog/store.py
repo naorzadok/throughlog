@@ -1711,6 +1711,11 @@ def told_day(raw: bytes) -> str:
         return ""
 
 
+def last_day(raw: bytes) -> str:
+    """The last day a damaged line may be of; no real day when that cannot be told."""
+    return told_day(raw) or _spoiled_line(raw)[0]
+
+
 def without_text(raw: bytes) -> bytes:
     """A damaged line with nothing left but its day, so the loss stays known."""
     until, _ = _spoiled_line(raw)

@@ -545,7 +545,7 @@ def retention_notice(plan: RetentionPlan, policy: RetentionPolicy) -> str | None
     if plan.left_reports:
         bits.append(f"{plan.left_reports} agent report(s)")
     if not bits:
-        return None
+        return held_notice(plan)
     out = [f"[tl] retention: {' and '.join(bits)} are past the {policy.raw_days}d "
            f"window and could be purged (nothing was deleted).",
            "     review with `python -m throughlog.cli retention --status`, "
@@ -559,6 +559,18 @@ def retention_notice(plan: RetentionPlan, policy: RetentionPolicy) -> str | None
         out.append(f"     {len(plan.held)} old day(s) are held back: they are not "
                    f"safely in the journal.")
     return "\n".join(out)
+
+
+def held_notice(plan: RetentionPlan) -> str | None:
+    """One line when old days stay although nobody asked for that. One damaged line can
+    hold back every old day, and without this the nightly run would never say so. Days that
+    wait for their entry are left to :func:`missing_entries_notice`."""
+    kept = [d for d in plan.held if not d.owed]
+    if not kept:
+        return None
+    more = "" if len({d.reason for d in kept}) == 1 else ", and other reasons"
+    return (f"[tl] retention: {len(kept)} old day(s) are held back: {kept[0].reason}{more}. "
+            "See `python -m throughlog.cli retention --status`.")
 
 
 def missing_entries_notice(plan: RetentionPlan) -> str | None:

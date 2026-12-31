@@ -640,6 +640,9 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
             say(waiting)
         if by_itself and not rplan.is_empty:
             say(retmod.format_outcome(retmod.apply_retention(rplan)))
+            held = retmod.held_notice(rplan)
+            if held:
+                say(held)
         else:
             notice = retmod.retention_notice(rplan, rpolicy)
             if notice:
@@ -1108,7 +1111,9 @@ def _import_old_files(setup: Any, args: argparse.Namespace) -> int:
     for paths, what in ((found.days, "old day files"), (found.backups, "other old copies")):
         if not paths:
             continue
-        if not _agreed(f"Delete these {len(paths)} {what}? This cannot be undone.", False):
+        unsure = " They were not compared with the database." if paths is found.backups else ""
+        if not _agreed(f"Delete these {len(paths)} {what}?{unsure} This cannot be undone.",
+                       False):
             print(f"[tl] The {what} were kept.")
             continue
         gone, problems = importer.delete_old(setup, paths)

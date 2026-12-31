@@ -234,6 +234,11 @@ class _Cleaner:
         kept = titles.trim(ev["type"], payload, self.inside)
         return None if kept is payload else {**ev, "payload": kept}
 
+    def _over(self, day: str) -> bool:
+        """Whether no title of that day may still be kept."""
+        end = _day_end(day)
+        return self.cutoff is None or (end is not None and end <= self.cutoff)
+
     # -- day files ---------------------------------------------------------- #
     def file(self, path: Path) -> None:
         for _ in range(_ROUNDS):
@@ -289,7 +294,7 @@ class _Cleaner:
             ev = store.parse_line(raw)
             if ev is None:                  # what it holds cannot be judged
                 empty = store.without_text(raw)
-                if self.cutoff is None and raw != empty:
+                if raw != empty and self._over(store.last_day(raw)):
                     return empty
                 self.out.unreadable += 1
                 return None

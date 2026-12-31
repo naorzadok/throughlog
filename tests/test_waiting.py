@@ -576,9 +576,9 @@ class Titles(Waits):
             db.add_event(focus(1))
             db.add_event(focus(2, 9 * 86400))
 
-    def clean(self, **kw) -> None:
+    def clean(self, day: int = 9, **kw) -> None:
         titles.clean(self.dir, self.dir / "journal",
-                     now=datetime.fromisoformat(at(9 * 86400 + 60)), **kw)
+                     now=datetime.fromisoformat(at(day * 86400 + 60)), **kw)
 
     def test_a_title_is_gone_after_a_week_while_the_database_fails(self) -> None:
         size = self.file.stat().st_size
@@ -596,7 +596,7 @@ class Titles(Waits):
     def test_privacy_mode_reaches_what_nobody_can_read(self) -> None:
         text = self.file.read_text("utf-8")
         self.file.write_bytes(text.encode("utf-16") + b'\n{"event_id":"half')
-        self.clean(everything=False)
+        self.clean(day=3, everything=False)     # its text may stay for a week
         self.assertIn("window 1", self.file.read_bytes().replace(b"\0", b"").decode("utf-8", "replace"))
         self.assertEqual(titles.read_status(self.dir)["unreadable_lines_kept"], 3)
         for moved in (False, True):

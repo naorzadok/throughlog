@@ -1335,13 +1335,32 @@ def sentences(result: Result, *, done: bool) -> list[str]:
 # --------------------------------------------------------------------------- #
 def unrecorded_deleted_days(setup: Setup) -> list[str]:
     """Days in the journal with no captured events left and no note that they were deleted.
-    ``tl retention --purge`` used to delete without leaving one."""
+    ``tl retention --purge`` used to delete without leaving one.
+
+    Refused while the database is missing or is not the one the journal was written from:
+    a lost day would look like a deleted one, and noting it would keep its copies out."""
     deleted = _ask_deleted(setup)
     held = {p.stem for p in day_files(setup.events)[0]}
     db = _reader(setup)
-    if db is not None:
-        with db:
-            held |= set(db.days())
+    if db is None:
+        raise Refused(f"There is no database at {setup.database}, so days that were lost "
+                      "cannot be told from days you deleted. Nothing was done. If you have "
+                      "not imported your old files yet, run `tl import` first.")
+    with db:
+        held |= set(db.days())
+    try:
+        records = safejson.read_object(setup.journal / daystatus.STATUS_FILE) or {}
+    except (OSError, ValueError) as exc:
+        raise Refused(f"{daystatus.STATUS_FILE} in the journal could not be read, so days "
+                      "that were lost cannot be told from days you deleted. Nothing was "
+                      "done.") from exc
+    if lost := sorted(daystatus.lost_days(records, records, setup.database) - deleted):
+        more = f" and {len(lost) - 6} more" if len(lost) > 6 else ""
+        raise Refused(
+            "The journal was written from another database for "
+            + ", ".join(f"{d[:4]}-{d[4:6]}-{d[6:]}" for d in lost[:6]) + more
+            + ", so days that were lost cannot be told from days you deleted. Nothing was "
+              "done.")
     return sorted(retention.archived_days(setup.journal) - held - deleted)
 
 
@@ -1456,23 +1475,24 @@ def old_files(setup: Setup) -> OldFiles:
     finally:
         if db is not None:
             db.close()
-    out.backups = _backups(setup)
+    out.backups = old_copies(setup.data)
     return out
 
 
-def _backups(setup: Setup) -> list[Path]:
+def old_copies(data: Path) -> list[Path]:
+    """Copies of captured events in the data folder that nothing reads."""
     out: list[Path] = []
-    for folder, below, names in os.walk(setup.data):
+    for folder, below, names in os.walk(data):
         here = Path(folder)
-        if here == setup.data:
+        if here == data:
             below[:] = [d for d in below if d not in _NOT_BACKUPS]
         inside_backup = any(_BACKUP_NAME.search(p)
-                            for p in here.relative_to(setup.data).parts)
+                            for p in here.relative_to(data).parts)
         for name in sorted(names):
             path = here / name
             if name.startswith(store.DB_NAME) and not _BACKUP_NAME.search(name):
                 continue
-            if here == setup.events and _DAY_FILE.fullmatch(name):
+            if here == data / "events" and _DAY_FILE.fullmatch(name):
                 continue
             copy = ".jsonl" in name and re.match(r"\d{8}", name)
             if inside_backup or copy or _BACKUP_NAME.search(name):
@@ -1484,7 +1504,7 @@ def delete_old(setup: Setup, paths: Iterable[Path]) -> tuple[list[Path], list[st
     """Delete files ``old_files`` listed and the owner agreed to. ``(deleted, problems)``.
     Each is compared with the database again right before it goes, because either may have
     changed since the question."""
-    days, backups = set(day_files(setup.events)[0]), set(_backups(setup))
+    days, backups = set(day_files(setup.events)[0]), set(old_copies(setup.data))
     today = datetime.now().strftime("%Y%m%d")
     record = _record(setup)
     done, problems = [], []

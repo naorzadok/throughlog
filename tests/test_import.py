@@ -628,6 +628,7 @@ class OldCopies(Importing):
         page.parent.mkdir()
         page.write_text("## 2026-05-01\nx\n\n## 2026-06-24\ny\n", "utf-8")
         self.day_file([focus(1)])
+        self.run_import()
         self.assertEqual(importer.unrecorded_deleted_days(self.setup()), ["20260501"])
         self.assertEqual(purged.days(self.journal), {})
         importer.record_deleted_days(self.setup(), ["20260501"])

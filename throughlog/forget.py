@@ -569,9 +569,13 @@ def plan_forget(events_dir: Path | str, criteria: Criteria, *,
 
 def _not_searched(root: Path) -> list[Path]:
     """Files that may hold the same text and that this command never opens: report files
-    that could not be read."""
+    that could not be read, and old copies of events in the data folder."""
+    if store.database_beside(root) is None:     # a folder of its own, with nothing beside it
+        return []
+    from throughlog import importer     # only needed for this
     aside = root.parent / "agent_drop" / ASIDE
-    return sorted(p for p in aside.glob("*") if p.is_file())
+    return sorted({p for p in aside.glob("*") if p.is_file()}
+                  | set(importer.old_copies(root.parent)))
 
 
 def _describe_report(report: dict[str, Any]) -> str:
