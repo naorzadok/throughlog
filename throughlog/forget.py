@@ -404,8 +404,10 @@ def _decide(day: str, lines: list[_Line], rows: DayRows, known: Known,
             out.alongside += len(part) - len(direct)
             dropped = [s for s in (row.spans if row else []) if _inside(s[0], span)]
             removed += dropped
-            # An export writes a stretch as one line, and that copy may be put back.
+            # An export writes a stretch as one line, and that copy may be put back. It is
+            # numbered by where the stretch starts, in the database or over both places.
             out.marks |= {store.fingerprint(ev) for ev in stored}
+            out.marks.add(store.stretch_mark(day, path, span[0]))
             only_stored = sum(sum(s[2].values()) for s in dropped) - len(
                 [ev for ev in counted if _inside(ev["ts_wall"], span)])
             if only_stored > 0:
@@ -434,9 +436,9 @@ def _decide(day: str, lines: list[_Line], rows: DayRows, known: Known,
         for line in here:
             take(line)
         out.alongside += len(here) - len(direct)
+        out.marks.add(store.stretch_mark(day, folder, "folder"))
         if count:
             out.folders.append(folder)
-            out.marks.add(store.fingerprint(summary))
             out.types["FILE_CHANGE"] += only_stored
             if not here:
                 out.shown.append(summary)

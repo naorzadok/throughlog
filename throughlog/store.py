@@ -1519,6 +1519,12 @@ def _summary_id(*parts: str) -> str:
                                       digest_size=8).hexdigest()
 
 
+def stretch_mark(day: str, name: str, start: str) -> bytes:
+    """The ``fingerprint`` of the line an export writes for one stretch of saves, or with
+    ``"folder"`` as its start for a folder of build output."""
+    return fingerprint({"event_id": _summary_id(day, name, start)})
+
+
 def _combine(day: str, lines: list[dict[str, Any]], rows: DayRows,
              known: Known) -> tuple[list[dict[str, Any]], int, bool]:
     """``(events, damaged records nothing made up for, whether counts of saves did not

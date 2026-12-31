@@ -695,6 +695,36 @@ class GoingBack(Faults):
                     self.assertEqual((len(rows.events), rows.files, rows.folders), (1, {}, {}))
                     self.start_over()
 
+    def test_so_it_does_when_the_day_was_in_both_places_and_never_imported(self) -> None:
+        saves = [save(n, 60 * n) for n in (1, 2, 3)]
+        built = [save(n, 20 + n, f"{REPO}/build/{n}.o", generated=True) for n in (6, 7)]
+        for name, old, new, text in (
+                ("the file has the start", saves, saves[1:], "app.py"),
+                ("one save each", saves[:1], saves[2:], "app.py"),
+                ("one save each, the file's is later", saves[2:], saves[:1], "app.py"),
+                ("only the file has them", saves, [], "app.py"),
+                ("a folder only the file has", built, [], "build")):
+            for how in ("read", "import", "export"):
+                with self.subTest(name, how=how):
+                    for folder in ("copy", "back"):
+                        shutil.rmtree(self.dir / folder, ignore_errors=True)
+                    self.day_file(old)
+                    self.stored([focus(1, 9100), *new])
+                    done = importer.export(self.setup(), self.dir / "copy")
+                    self.assertEqual(forget.apply_forget(
+                        self.events_dir, forget.Criteria(texts=(text,))).errors, [])
+                    shutil.copy(done.written[0], self.file)
+                    if how == "read":
+                        self.assertEqual([e["event_id"] for e in self.read()[0]], ["focus-1"])
+                    elif how == "export":
+                        self.back([focus(1, 9100)], written=[DAY])
+                    else:
+                        self.assertEqual(self.one(self.run_import()).problem, "")
+                    with self.db() as db:
+                        rows = db.day_rows(DAY)
+                    self.assertEqual((len(rows.events), rows.files, rows.folders), (1, {}, {}))
+                    self.start_over()
+
     def lines_of(self, events: list[dict]) -> list[int]:
         return [1, 2] if events is self.TWO else [1]
 
