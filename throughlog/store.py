@@ -587,6 +587,15 @@ def _transaction(conn: sqlite3.Connection) -> Iterator[None]:
         raise
 
 
+def _size(path: Path) -> int:
+    """0 when there is no such file. Asked once: a side file goes when the last program
+    using the database closes, which can be right after someone saw it there."""
+    try:
+        return path.stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
 class Database:
     """The one connection a program holds to ``data/throughlog.db``.
 
@@ -646,8 +655,10 @@ class Database:
         if self._conn is not None:
             return self._conn
         side = [Path(f"{self.path}{end}") for end in ("-wal", "-shm")]
-        wal_size = side[0].stat().st_size if side[0].exists() else 0
-        size = self.path.stat().st_size if self.path.exists() else 0
+        try:
+            wal_size, size = _size(side[0]), _size(self.path)
+        except OSError as exc:
+            raise StoreError(f"the database cannot be opened ({type(exc).__name__})") from exc
         if wal_size and not size:
             # SQLite would treat this as a new database and delete the side file, with
             # whatever a crash left in it.

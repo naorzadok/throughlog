@@ -502,6 +502,14 @@ with store.Database(sys.argv[2], busy_sec=60) as db:
         self.assertEqual(self.reader().day_counts(),
                          {DAY: {FOCUS_SESSION: 400, FILE_CHANGE: 400}})
 
+    def test_a_side_file_may_go_while_the_database_is_being_opened(self) -> None:
+        """The last program to close removes it, between two looks of the next."""
+        with self.db() as db:
+            db.add_event(focus(1))
+        there = Path.exists
+        with mock.patch.object(Path, "exists", lambda p: p.name.endswith("-wal") or there(p)):
+            self.assertEqual(len(list(self.reader().events())), 1)
+
     def test_waiting_for_another_writer_is_bounded_and_nothing_is_lost(self) -> None:
         db = self.db(busy_sec=0.05, retry_sec=3600)
         db.add_event(focus(1))
