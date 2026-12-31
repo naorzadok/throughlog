@@ -879,20 +879,100 @@ def _one_day(setup: Setup, db: Database, path: Path, record: dict[str, Any],
 # --------------------------------------------------------------------------- #
 # Going back
 # --------------------------------------------------------------------------- #
-def export(setup: Setup, folder: Path) -> list[Path]:
-    """Write the days recorded since the switch as day files, for a version that has no
-    database. File saves are one line per stretch: single saves are no longer known. Never
-    writes over a file. All days when nothing was imported."""
+@dataclass
+class Exported:
+    written: list[Path] = field(default_factory=list)
+    left_out: list[str] = field(default_factory=list)   # deleted days with something left
+    problems: list[str] = field(default_factory=list)   # days to look at, in words
+
+
+def _in_old_files(files: Iterable[Path]) -> tuple[set[str], Counter[str]]:
+    """What the old files still hold: the id of every event (the one an import gives to those
+    without, and their text), and how many saves each day has. A file that cannot be read
+    holds nothing."""
+    ids: set[str] = set()
+    saves: Counter[str] = Counter()
+    for path in files:
+        try:
+            events, _ = store.read_day(path)
+        except OSError:
+            continue
+        nth: Counter[str] = Counter()
+        marks: set[bytes] = set()
+        for ev in events:
+            if (summary := store.summary_of(ev)) is not None:
+                saves[path.stem] += store._saves_in(summary.span)
+            elif store.is_countable_save(ev):
+                marks.add(store.fingerprint(ev))
+            elif ev.get("event_id"):
+                ids.add(store._text(ev["event_id"]))
+            else:
+                first = store.line_id(path.stem, ev, 0)
+                ids |= {store._dump(ev), store.line_id(path.stem, ev, nth[first])}
+                nth[first] += 1
+        saves[path.stem] += len(marks)
+    return ids, saves
+
+
+def export(setup: Setup, folder: Path) -> Exported:
+    """Write day files for a version that has no database: every day since the switch, and
+    every older one that ``data/events`` cannot give back, because its file is gone or lacks
+    something the database has. All days when nothing was imported, or nobody knows. File
+    saves are one line per stretch: single saves are no longer known. Never writes over a
+    file. A day the owner deleted is left out; one that cannot be written in full is named."""
     folder = Path(folder)
     if _inside(folder, setup.events):
         raise Refused("Choose a folder outside data/events: the old files stay as they are.")
     if not setup.database.exists():
         raise Refused(f"There is no database in {setup.data}.")
-    since = oldtime.until(setup.data)
+    deleted = _ask_deleted(setup)
+    home = setup.data if oldtime.until(setup.data) else setup.journal
+    since = oldtime.until(home)
     first = since.strftime("%Y%m%d") if since else ""
-    written = []
+    record = oldtime.read_record(home) if since else {}
+    entries, unverified = _days(record), record.get("unverified") or {}
+    today = datetime.now().strftime("%Y%m%d")
+    files = {p.stem: p for p in day_files(setup.events)[0]}
+    out = Exported()
     with _reader(setup) as db:
-        days = [d for d in db.days() if d >= first and _DAY_FILE.fullmatch(f"{d}.jsonl")]
+        held = {d for d in db.days() if _DAY_FILE.fullmatch(f"{d}.jsonl")}
+        out.left_out = sorted(held & deleted)
+        ids, saves = _in_old_files(p for d, p in files.items() if d not in deleted)
+        days = []
+        for day in sorted(held - deleted):
+            rows = db.day_rows(day)
+            lacks = day in files and day != today and (
+                sum(r.saves for r in (*rows.files.values(), *rows.folders.values())) > saves[day]
+                or any((eid or (store._dump(ev) if ev else "")) not in ids
+                       for _, eid, ev in rows.events))
+            if day >= first or day not in files or lacks:
+                days.append(day)
+            else:
+                continue
+            why = []
+            if rows.damaged or any(sum(map(store._saves_in, r.spans or [])) != r.saves
+                                   for r in rows.files.values()):
+                why.append("some of its records in the database are damaged")
+            if day in files:
+                if day in unverified:
+                    why.append("it was not imported, so its old file has more")
+            elif day in entries:
+                if not db.is_imported(day):
+                    why.append("its old file is gone, and the database no longer has what was "
+                               "imported from it")
+                elif (entries[day].get("differences") or {}).get("clashes"):
+                    why.append("an event that shared its id with another one was only in its "
+                               "old file, which is gone")
+            if why:
+                out.problems.append(f"{_label(day)} is not complete: {'; '.join(why)}.")
+            if lacks:
+                out.problems.append(f"{_label(day)}: its file in data/events lacks something "
+                                    "the database has. Use the one written here, and keep "
+                                    "the other.")
+        for day in sorted(entries.keys() - held - deleted - files.keys()):
+            if entries[day].get("lines") and not db.is_imported(day):
+                out.problems.append(f"{_label(day)} could not be written: its old file is gone "
+                                    "and the database no longer has it.")
         there = [d for d in days if (folder / f"{d}.jsonl").exists()]
         if there:
             raise Refused(f"{folder} already has {there[0]}.jsonl. Nothing was written; "
@@ -911,8 +991,12 @@ def export(setup: Setup, folder: Path) -> list[Path]:
                 for ev in events:
                     f.write(json.dumps(ev, ensure_ascii=False, separators=(",", ":"))
                             .encode("utf-8", "replace") + b"\n")
-            written.append(target)
-    return written
+            out.written.append(target)
+    return out
+
+
+def _label(day: str) -> str:
+    return f"{day[:4]}-{day[4:6]}-{day[6:]}"
 
 
 def _inside(path: Path, folder: Path) -> bool:

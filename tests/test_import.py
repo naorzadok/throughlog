@@ -5,6 +5,9 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import shutil
+import sqlite3
+import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -469,12 +472,126 @@ class WayBack(Importing):
         expected = plain(self.read()[0])
         self.run_import(now=datetime.fromisoformat(at(0)))
         out = self.dir / "back"
-        self.assertEqual(importer.export(self.setup(), out), [out / f"{DAY}.jsonl"])
+        done = importer.export(self.setup(), out)
+        self.assertEqual((done.written, done.problems), ([out / f"{DAY}.jsonl"], []))
         self.assertEqual(plain(store.read_day(out / f"{DAY}.jsonl")[0]), expected)
         with self.assertRaises(Refused):                    # never over a file
             importer.export(self.setup(), out)
         with self.assertRaises(Refused):
             importer.export(self.setup(), self.events_dir)
+
+    OLD = "20260620"
+
+    def two_days(self, now: str = "2026-07-20T12:00:00+03:00") -> Path:
+        """Two imported days from before the switch. The path of the older one."""
+        early = self.events_dir / f"{self.OLD}.jsonl"
+        back = -4 * 86400
+        early.write_text("".join(json.dumps(e) + "\n" for e in captured(
+            [window(77, back, "throughlog early"), no_id(window(78, back + 5, "throughlog x")),
+             save(79, back + 9), save(80, back + 4000), save(81, back + 12, REPO + "/other.py"),
+             save(82, back + 20, REPO + "/build/a.o", generated=True)])), "utf-8")
+        self.day_file(self.sample())
+        self.assertEqual(self.run_import(now=datetime.fromisoformat(now)).failed, [])
+        return early
+
+    def delete_old(self) -> None:
+        found = importer.old_files(self.setup()).days
+        self.assertEqual(len(found), 2)
+        self.assertEqual(importer.delete_old(self.setup(), found), (found, []))
+
+    def test_days_whose_old_file_was_deleted_come_back_in_full(self) -> None:
+        self.two_days()
+        with self.db() as db:
+            counts = db.day_counts()
+            rows = {d: (db.file_days(d), db.folder_counts(d)) for d in db.days()}
+        self.delete_old()
+        out = self.dir / "back"
+        done = importer.export(self.setup(), out)
+        self.assertEqual([p.stem for p in done.written], [self.OLD, DAY])
+        self.assertEqual(done.problems, [])
+        with tempfile.TemporaryDirectory() as tmp:          # an empty store
+            new = Setup(Path(tmp) / "data", Path(tmp) / "journal", PROJECTS)
+            new.events.mkdir(parents=True)
+            new.journal.mkdir()
+            for p in done.written:
+                shutil.copy(p, new.events)
+            self.assertEqual(importer.run(new).failed, [])
+            with contextlib.closing(store.open_reader(new.database)) as db:
+                self.assertEqual(db.day_counts(), counts)
+                for day, (files, folders) in rows.items():
+                    self.assertEqual([(f["path"], f["saves"], f["spans"]) for f in files],
+                                     [(f["path"], f["saves"], f["spans"])
+                                      for f in db.file_days(day)])
+                    self.assertEqual(folders, db.folder_counts(day))
+
+    def test_a_file_deleted_by_hand_counts_too_and_a_whole_one_is_not_written(self) -> None:
+        early = self.two_days()
+        early.unlink()
+        done = importer.export(self.setup(), self.dir / "back")
+        self.assertEqual([p.stem for p in done.written], [self.OLD])
+
+    def test_an_old_file_that_lost_lines_is_written_and_named(self) -> None:
+        early = self.two_days()
+        for n, keep in enumerate((lambda x: x[1:], lambda x: x[:1] + x[2:], lambda x: x[:2] + x[3:],
+                                  lambda x: x[:5])):
+            with self.subTest(n):
+                whole = early.read_bytes()
+                early.write_bytes(b"".join(keep(whole.splitlines(True))))
+                done = importer.export(self.setup(), self.dir / f"back{n}")
+                self.assertEqual([p.stem for p in done.written], [self.OLD])
+                self.assertIn("2026-06-20", "\n".join(done.problems))
+                early.write_bytes(whole)
+
+    def test_a_deleted_day_does_not_come_back(self) -> None:
+        self.two_days()
+        self.delete_old()
+        purged.mark(self.journal, self.OLD, unassigned={}, sizes=(0, 0), projects=[])
+        done = importer.export(self.setup(), self.dir / "back")     # its events are still there
+        self.assertEqual([p.stem for p in done.written], [DAY])
+        self.assertEqual((done.left_out, done.problems), ([self.OLD], []))
+        for name in purged.FILES:
+            (self.journal / name).write_text("{broken", "utf-8")
+        with self.assertRaises(Refused):
+            importer.export(self.setup(), self.dir / "again")
+        self.assertFalse((self.dir / "again").exists())
+
+    def test_a_forgotten_event_does_not_come_back(self) -> None:
+        self.two_days()
+        self.delete_old()
+        forget.apply_forget(self.events_dir, forget.Criteria(texts=("early",)))
+        done = importer.export(self.setup(), self.dir / "back")
+        text = "".join(p.read_text("utf-8") for p in done.written)
+        self.assertNotIn("throughlog early", text)
+        self.assertIn("throughlog x", text)
+
+    def test_a_day_that_cannot_be_written_in_full_is_named(self) -> None:
+        def damage(text: str) -> None:
+            with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:
+                conn.execute(text, (self.OLD,))
+        self.two_days()
+        self.delete_old()
+        for n, text in enumerate((
+                "UPDATE events SET body = '{' WHERE day = ?",
+                "UPDATE file_days SET spans = '[' WHERE day = ?",
+                "UPDATE file_days SET spans = '[]' WHERE day = ?",
+                "DELETE FROM save_ids WHERE day = ?",           # a new database, some of it
+                "DELETE FROM events WHERE day = ?")):
+            with self.subTest(text):
+                damage(text)
+                if n == 4:
+                    damage("DELETE FROM file_days WHERE day = ?")
+                    damage("DELETE FROM folder_counts WHERE day = ?")
+                done = importer.export(self.setup(), self.dir / f"back{n}")
+                self.assertEqual([p.stem for p in done.written], [self.OLD, DAY][n == 4:])
+                self.assertEqual(len(done.problems), 1)
+                self.assertIn("2026-06-20", done.problems[0])
+
+    def test_all_days_are_written_when_nobody_knows_what_was_imported(self) -> None:
+        self.two_days()
+        self.delete_old()
+        for p in self.dir.rglob(store.IMPORT_RECORD):
+            p.write_text("{broken", "utf-8")
+        self.assertEqual(len(importer.export(self.setup(), self.dir / "back").written), 2)
 
 
 class OldCopies(Importing):
@@ -546,6 +663,17 @@ class Command(Importing):
         self.tl("--delete-old-files", answer="y")
         self.assertFalse(self.file.exists())
         self.assertEqual(len(self.read()[0]), 1)
+
+    def test_going_back_says_which_day_is_not_complete(self) -> None:
+        self.day_file([focus(1), focus(2, 5)])
+        self.tl("--yes")
+        self.tl("--delete-old-files", answer="y")
+        code, text = self.tl("--export", str(self.dir / "back"))
+        self.assertEqual((code, "1 days written" in text), (0, True), text)
+        with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("UPDATE events SET body = '{' WHERE event_id = 'focus-1'")
+        code, text = self.tl("--export", str(self.dir / "again"))
+        self.assertEqual((code, "2026-06-24" in text), (1, True), text)
 
 
 if __name__ == "__main__":

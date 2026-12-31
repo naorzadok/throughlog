@@ -63,7 +63,7 @@ python -m throughlog.cli forget --app whatsapp --yes       # --title TEXT / --pr
 # Old day files into the database. Previews and asks; deletes nothing
 python -m throughlog.cli import --preview                  # writes nothing
 python -m throughlog.cli import                            # safe to stop and to repeat
-python -m throughlog.cli import --export FOLDER            # the way back: days since the switch as day files
+python -m throughlog.cli import --export FOLDER            # the way back: day files for the days data/events cannot give back; exit 1 if one is incomplete
 python -m throughlog.cli import --old-files                # old copies still on disk; --delete-old-files asks first
 python -m throughlog.cli import --purged-days              # days an older version deleted without noting it
 python -m throughlog.cli import --data D --journal J --projects P [--config C]   # a named copy, not the live store
