@@ -29,7 +29,7 @@ from throughlog import catchup, daystatus, diskcrypt, oldtime, store, synthesize
 from throughlog.safejson import UnreadableFile
 from throughlog.schema import GIT_COMMIT, NormalizedEvent
 from throughlog.categorize import categorize_events, title_rule
-from throughlog.privacy.titles import trim
+from throughlog.privacy.titles import WINDOW_TYPES, nothing_inside, trim
 from throughlog.config import (
     load_config, load_projects, data_dir, diff_policy_from, synthesis_options_from, BASE_DIR,
 )
@@ -272,12 +272,19 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
     written from, the day is treated as one read in part.
     """
     lost, marks = daystatus.before_writing(journal_dir, sources or [], rebuild or ())
-    attribute(events, projects, client=client, use_commit_bodies=use_commit_bodies)
+    # Before the titles outside projects are taken out of this run: a window that is bare
+    # already lost its title in the database.
+    untitled = {ev.event_id for ev in events if ev.type in WINDOW_TYPES
+                and trim(ev.type, ev.payload, nothing_inside) is ev.payload}
+    failed: set[str] = set()
+    attribute(events, projects, client=client, use_commit_bodies=use_commit_bodies,
+              failed=failed)
     result = synthesize.run(events, projects, journal_dir=journal_dir,
                             client=client, today=today, options=options,
                             day_sizes=day_sizes, catch_up=catch_up,
                             incomplete={*(incomplete or ()), *lost}, rebuild=rebuild,
-                            marks=marks, lost=lost)
+                            marks=marks, lost=lost, untitled=untitled,
+                            unsorted=failed - untitled)
     for day in sorted(lost.intersection(result.partial)):
         said = f"{_label(day)}: {daystatus.PARTLY_READ}"
         at = next((i for i, p in enumerate(result.problems) if p.startswith(said)), None)
@@ -294,7 +301,8 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
 
 
 def attribute(events: list[NormalizedEvent], projects: list[dict[str, Any]], *,
-              client: Any, use_commit_bodies: bool = True) -> None:
+              client: Any, use_commit_bodies: bool = True,
+              failed: set[str] | None = None) -> None:
     """Everything ``run_pipeline`` does to the events before they are written up. The
     import asks for it too, to tell whether a day's entry is up to date."""
     from throughlog import generated
@@ -303,7 +311,7 @@ def attribute(events: list[NormalizedEvent], projects: list[dict[str, Any]], *,
             if ev.type == GIT_COMMIT:
                 ev.payload.pop("body", None)
     generated.mark_generated(events)
-    categorize_events(events, projects, client=client)
+    categorize_events(events, projects, client=client, failed=failed)
     _drop_outside_titles(events, projects)
 
 
@@ -558,6 +566,9 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
                            use_commit_bodies=diff_policy_from(cfg, projects).commit_body,
                            day_sizes=sizes or None, incomplete=partial,
                            rebuild=rebuild, catch_up=bool(rebuild), sources=sources)
+    except synthesize.RebuildRefused as exc:
+        say(f"[tl] {exc}")
+        return finish(1, str(exc))
     except Exception as exc:                    # noqa: BLE001 — must not vanish silently
         import traceback
         say(f"[tl] FAILED: {exc.__class__.__name__}: {exc}")

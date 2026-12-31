@@ -166,7 +166,7 @@ def run(files: dict[str, Path], *, journal_dir: Path, client: Any, options: Any,
         total.problems.extend(p for p in got.problems   # it is about the file, not the day
                               if p != daystatus.NOT_SAVED or p not in total.problems)
         total.partial.extend(got.partial)
-        if not got.projects:
+        if not got.projects and not got.days_failed:
             continue                          # nothing tracked that day: costs no slot
         used += 1
         _add_period(periods, day, options)

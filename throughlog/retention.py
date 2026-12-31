@@ -336,6 +336,7 @@ def _entry_owed(statuses: dict[str, Any], worked: set[tuple[str, str]], day: str
         got = (daystatus.project_status(record, pid)
                if isinstance(record.get("projects"), dict) else record)
         status, reason = got.get("status"), str(got.get("reason") or "")
+        pid = pid or "some of its windows"
         if not status:
             # An event stamped another day is not recorded there by the run that read it.
             if own == day:

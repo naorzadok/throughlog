@@ -36,7 +36,7 @@ from throughlog.schema import (
     NARRATION, CLIPBOARD, IDLE_START, IDLE_END, AGENT_REPORT, SHELL_COMMAND,
 )
 from throughlog.llm.client import LLMError, leaves_computer
-from throughlog.privacy.titles import for_cloud
+from throughlog.privacy.titles import WINDOW_TYPES, for_cloud
 from throughlog.timeline import save_count
 from throughlog.llm.prompts import (
     DAILY_SEP, build_overview_prompt, build_chunk_summary_prompt,
@@ -2060,6 +2060,24 @@ def _save_synth_state(journal_dir: Path, state: dict[str, dict[str, Any]]) -> No
         pass
 
 
+def _note_placed(state: dict[str, dict[str, Any]], now: dict[str, dict[str, Any]],
+                 drop: set[str]) -> bool:
+    """Put into ``state`` which windows the archive has because a model placed them (see
+    ``_titles_removed``), and take out the days in ``drop``. True when that changed it."""
+    changed = False
+    for pid in {*state, *now}:
+        entry = state.get(pid) or {}
+        old = entry.get("placed") if isinstance(entry.get("placed"), dict) else {}
+        new = {d: rec for d, rec in {**old, **now.get(pid, {})}.items() if rec and d not in drop}
+        if new == old:
+            continue
+        changed = True
+        state[pid] = {k: v for k, v in entry.items() if k != "placed"}
+        if new:
+            state[pid]["placed"] = new
+    return changed
+
+
 def _project_archive(events: list[NormalizedEvent],
                      project: dict[str, Any] | None = None) -> str:
     """The deterministic archive markdown for a project's whole batch (all its dates).
@@ -2133,6 +2151,67 @@ _NOTHING_LEFT = ("*Written again from a part of the day, as the owner asked. Not
                  "could be read belongs to this project.*")
 
 
+class RebuildRefused(RuntimeError):
+    """The day the owner asked to have written again could not be recorded as unfinished."""
+
+
+def _event_mark(event_id: str) -> str:
+    return hashlib.sha256(event_id.encode("utf-8")).hexdigest()[:12]
+
+
+def _placed(day_events: list[NormalizedEvent], untitled: set[str]
+            ) -> tuple[set[str], set[str]]:
+    """Marks of the windows a model gave to this project by their title, and of the
+    project's other events. A window without a title that a model placed all the same is in
+    neither: it says nothing in the journal, and a model may not place it twice."""
+    windows, others = set(), set()
+    for ev in day_events:
+        by_model = ev.type in WINDOW_TYPES and ev.attribution is not None \
+            and ev.attribution.method == "llm"
+        if not by_model:
+            others.add(_event_mark(ev.event_id))
+        elif ev.event_id not in untitled:
+            windows.add(_event_mark(ev.event_id))
+    return windows, others
+
+
+def _others_hash(marks: Iterable[str]) -> str:
+    return hashlib.sha256("".join(sorted(marks)).encode("ascii")).hexdigest()
+
+
+def _titles_removed(state: dict[str, dict[str, Any]], evs: Sequence[NormalizedEvent],
+                    groups: dict[str, list[NormalizedEvent]], untitled: set[str],
+                    skip: set[str]) -> dict[tuple[str, str], tuple[set[str], bool]]:
+    """``{(project, day): (event ids, only that)}``: windows the journal has for the project
+    because a model knew them by a title that has been deleted since. ``only that`` is
+    True when nothing else about the project's day changed.
+
+    The record this compares with holds hashes of event ids. It never decides whose an event
+    is: that is worked out again on every run."""
+    out: dict[tuple[str, str], tuple[set[str], bool]] = {}
+    if not untitled:
+        return out
+    bare: dict[str, dict[str, str]] = {}
+    for ev in evs:
+        if ev.event_id in untitled:
+            bare.setdefault(_date_key(ev.ts_wall), {})[_event_mark(ev.event_id)] = ev.event_id
+    for pid, entry in state.items():
+        placed = entry.get("placed") if isinstance(entry, dict) else None
+        for day, record in (placed if isinstance(placed, dict) else {}).items():
+            if day in skip or day not in bare or not isinstance(record, dict):
+                continue
+            had = set(record.get("windows") or ())
+            gone = had & bare[day].keys()
+            if not gone:
+                continue
+            windows, others = _placed([e for e in groups.get(pid, [])
+                                       if _date_key(e.ts_wall) == day], untitled)
+            out[pid, day] = ({bare[day][m] for m in gone},
+                             windows == had - gone
+                             and _others_hash(others) == record.get("others"))
+    return out
+
+
 def _empty_sections(journal_dir: Path, days: set[str],
                     groups: dict[str, list[NormalizedEvent]]) -> None:
     """In the archives of projects without a readable event on ``days``, put a note where
@@ -2155,7 +2234,9 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         day_sizes: dict[str, int] | None = None,
         catch_up: bool = False, incomplete: set[str] | None = None,
         rebuild: set[str] | None = None,
-        marks: dict[str, str] | None = None, lost: set[str] | None = None) -> SynthesisRun:
+        marks: dict[str, str] | None = None, lost: set[str] | None = None,
+        untitled: set[str] | None = None,
+        unsorted: set[str] | None = None) -> SynthesisRun:
     """Synthesize a batch of CATEGORIZED events into overview/archive/entries/daily/exec
     files.
 
@@ -2175,6 +2256,13 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
 
     ``marks`` says which database each day was written from, and ``lost`` names the days
     whose journal came from another one (``daystatus.before_writing``).
+
+    ``untitled`` are the ids of windows whose title is no longer stored. When that is all
+    that changed about a project's day, what the journal has of it stays. ``unsorted`` are
+    the ids of events the model was asked about without a usable answer: their day is owed.
+
+    Raises ``RebuildRefused``, with the journal unchanged, when a ``rebuild`` could not be
+    recorded first: killed halfway, nothing would show that the day is not finished.
     """
     options = options or DEFAULT_SYNTHESIS
     today = today or date.today().isoformat()
@@ -2234,6 +2322,42 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
             groups.pop(pid, None)
             if daily := (stored_state.get(pid) or {}).get("daily"):
                 paragraphs[pid] = daily
+    # Titles go after 7 days, and with them what a model on this computer knew a window by.
+    untitled = set(untitled or ())
+    removed = _titles_removed(stored_state, evs, groups, untitled,
+                              partial | set(deleted or ()))
+    held_days = {key for key, (_, only) in removed.items() if only}
+    archive_stays: dict[str, set[str]] = {}     # an entry is still to come, but no section
+    for pid, day in sorted(removed):
+        ids, only = removed[pid, day]
+        said = f"{_date_label(day)}, {(by_id.get(pid) or {}).get('name', pid)}: " \
+               f"{daystatus.TITLES_GONE}. "
+        if not only:
+            result.problems.append(said + "It was written again because its events changed, "
+                                   f"and {len(ids)} such window(s) are no longer in it")
+            continue
+        record = daystatus.project_status(statuses.get(day), pid)
+        entered_before = _entered(stored_state.get(pid) or {})
+        if writes_entries and (day not in entered_before
+                               or record.get("reason") == daystatus.ENTRIES_OFF):
+            archive_stays.setdefault(pid, set()).add(day)
+            result.problems.append(said + "Its section in archive.md was kept as it is, and "
+                                   "its entry can only be written from what is left")
+            if not any(_date_key(e.ts_wall) == day for e in groups.get(pid, [])):
+                outcomes.setdefault(day, {})[pid] = (daystatus.FACTS_ONLY,
+                                                     daystatus.TITLES_GONE)
+            continue
+        result.problems.append(said + "What the journal has of it was kept as it is")
+        outcomes.setdefault(day, {})[pid] = (
+            (record["status"], str(record.get("reason") or "")) if record.get("status")
+            else (daystatus.WRITTEN, ""))
+        if pid in groups:
+            groups[pid] = [e for e in groups[pid] if _date_key(e.ts_wall) != day]
+            if not groups[pid]:
+                del groups[pid]
+        if pid not in groups and (daily := (stored_state.get(pid) or {}).get("daily")):
+            paragraphs[pid] = daily
+    placed_now: dict[str, dict[str, Any]] = {}
     # Before the first archive: a run killed from here on leaves a journal whose days say
     # which database they came from. A rebuilt day from another database keeps its old mark
     # until the end: it holds the day back, and only the owner may finish what they began.
@@ -2242,9 +2366,18 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     new_marks = {d: marks[d] for d in being_written - (rebuild & set(lost or ()))
                  if (marks or {}).get(d)
                  and marks[d] != (statuses.get(d) or {}).get("database")}
-    if (new_marks or rebuild) and daystatus.change(
-            journal_dir, lambda there: daystatus.begin(there, new_marks, rebuild)):
-        daystatus.begin(statuses, new_marks, rebuild)
+    if new_marks or rebuild:
+        if daystatus.change(journal_dir,
+                            lambda there: daystatus.begin(there, new_marks, rebuild)):
+            daystatus.begin(statuses, new_marks, rebuild)
+        elif rebuild:
+            raise RebuildRefused(
+                f"{', '.join(map(_date_label, sorted(rebuild)))} was not written again: "
+                "day_status.json could not be saved, and it has to say first that the day "
+                "is not finished. The journal was not changed. Try again")
+    if rebuild and _note_placed(stored_state, {}, rebuild):
+        _save_synth_state(journal_dir, stored_state)     # their section is about to go
+        new_state = dict(stored_state) if use_state else {}
     _empty_sections(journal_dir, rebuild, groups)
 
     for pid in sorted(groups):
@@ -2293,10 +2426,18 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         # is byte-identical to the one `synthesize_project` derives, so this is purely a
         # question of when it reaches disk. Merged idempotently, so re-synthesizing a day
         # replaces its section rather than appending a second copy.
-        archive_section = _project_archive(groups[pid], project)
+        archive_section = _project_archive(
+            [e for e in groups[pid]
+             if _date_key(e.ts_wall) not in archive_stays.get(pid, ())], project)
         late = {_date_label(d): _LATE_TITLE + _late_mark(deleted, d) for d in kept}
         archive_path.write_text(
             _merge_archive(existing_archive, archive_section, late), encoding="utf-8")
+        for d in set(day_fps) - kept - partial - archive_stays.get(pid, set()):
+            windows, others = _placed([e for e in groups[pid]
+                                       if _date_key(e.ts_wall) == d], untitled)
+            placed_now.setdefault(pid, {})[d] = {
+                "windows": sorted(windows), "others": _others_hash(others)} \
+                if windows else None
 
         # Reuse (no LLM) when there is nothing new to say. Three ways that happens:
         #   * every day in this batch is already at its recorded hash (the default —
@@ -2366,8 +2507,9 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
             if rebuild and use_state:
                 # Killed from here on, the entry is of a part, but the hash of the whole day
                 # would still call it done when the day can be read again.
-                new_state[pid] = {**prior, "entered_days": {
-                    d: sha for d, sha in _entered(prior).items() if d not in rebuild}}
+                new_state[pid] = {k: v for k, v in prior.items() if k != "synth_days"}
+                new_state[pid]["entered_days"] = {
+                    d: sha for d, sha in _entered(prior).items() if d not in rebuild}
                 _save_synth_state(journal_dir, new_state)
             entries_dir = project_dir / "entries"
             entries_dir.mkdir(parents=True, exist_ok=True)
@@ -2393,21 +2535,27 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
             # and the day can never be written properly without `--redo`. Which is
             # exactly what a keyless sweep, or a night against a spent free-tier quota,
             # would have quietly done to a month of history.
-            entered = _entered(prior)
+            entered = {d: sha for d, sha in _entered(prior).items()
+                       if not (writes_entries and d in rebuild)}
             for day in entry_only & pd.entered_days:
                 entered[day] = day_fps[day]
             # A caught-up day is not the batch the fingerprint and paragraph describe.
             new_state[pid] = {
                 "fingerprint": prior.get("fingerprint") if catch_up else fp,
                 "daily": prior.get("daily", "") if catch_up else pd.daily_paragraph,
-                "entered_days": entered}
+                "entered_days": entered,
+                **({"placed": prior["placed"]} if prior.get("placed") else {})}
         result.projects.append(pd)
 
     # The day's shape, before anything that can fail. Deliberately outside the
     # per-project loop and above the reuse short-circuit below: a shape is
     # cross-project by nature (its blocks carry the attribution), it is cheap and
     # deterministic, and it must land on a run that re-bills nothing.
-    result.shapes = _write_day_shapes(journal_dir, evs, unsure | set(deleted or ())
+    faded = {event_id: pid for (pid, day) in held_days
+             for event_id in removed[pid, day][0]}
+    shaped = [replace(e, attribution=replace(e.attribution, project_id=faded[e.event_id]))
+              if e.event_id in faded and e.attribution else e for e in evs]
+    result.shapes = _write_day_shapes(journal_dir, shaped, unsure | set(deleted or ())
                                       | (set(incomplete or ()) - rebuild))
     result.partial = sorted(partial)
     kept_days = set().union(*not_written.values())
@@ -2419,8 +2567,26 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
             else "Nothing was written of it")
         for d in result.partial]
 
-    if use_state:
-        _save_synth_state(journal_dir, new_state)
+    # With `--redo` as well, which has just written these windows into the archive.
+    state = new_state if use_state else stored_state
+    if _note_placed(state, placed_now, set(deleted or ()) | rebuild) or use_state:
+        _save_synth_state(journal_dir, state)
+
+    # A day some windows of which the model did not sort may be missing work, whatever else
+    # was written of it. Without a model that stays as it is.
+    waiting = {_date_key(e.ts_wall) for e in evs if e.event_id in (unsorted or ())}
+    if client is None:
+        waiting |= {_date_key(e.ts_wall) for e in evs
+                    if e.event_id not in untitled and e.attribution is not None
+                    and e.attribution.method == "needs_review"
+                    and daystatus.project_status(statuses.get(_date_key(e.ts_wall)), "").get(
+                        "reason") == daystatus.NOT_SORTED}
+    for d in sorted(waiting - partial - unsure - set(deleted or ())):
+        outcomes.setdefault(d, {})[""] = (daystatus.FAILED, daystatus.NOT_SORTED)
+        if client is not None:
+            worked.add(d)
+            tried.add(d)
+            result.problems.append(f"{_date_label(d)}: {daystatus.NOT_SORTED}")
     _record_day_statuses(journal_dir, statuses, outcomes, worked, tried,
                          {_date_key(e.ts_wall) for e in evs}, day_sizes, result,
                          deleted or (), unsure, partial, rebuild, marks)
@@ -2428,7 +2594,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     # Nothing changed this run (all projects reused/not-due): the daily/exec/period files
     # on disk are still correct, so don't re-bill the model rebuilding them (and don't
     # prepend a duplicate daily).
-    if catch_up or (not any_changed and (use_state or partial)):
+    if catch_up or (not any_changed and (use_state or partial or held_days)):
         return result
 
     _prepend_daily(journal_dir, today, paragraphs)

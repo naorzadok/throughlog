@@ -52,7 +52,11 @@ UNKNOWN_MARK = "?"          # in no database: what the day was written from is n
 
 NOT_SAVED = ("what became of the days written now could not be saved in day_status.json, so "
              "a database that is lost before the next run would not be noticed")
-SAID = (PARTLY_READ, LOST, NOT_SAVED)       # problems the command line spells out
+TITLES_GONE = ("the titles of windows a model had given to this project were deleted after "
+               "7 days")
+SAID = (PARTLY_READ, LOST, NOT_SAVED, TITLES_GONE)      # problems the command line spells out
+
+NOT_SORTED = "the model did not say which project some windows belong to"
 
 MAX_REASON_CHARS = 200
 

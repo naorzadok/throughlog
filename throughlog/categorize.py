@@ -360,9 +360,11 @@ def _parse_assignments(raw: str, valid_ids: set[str]) -> dict[int, dict[str, Any
 
 def _llm_categorize(batch: list[tuple[int, NormalizedEvent]],
                     projects: list[dict[str, Any]], client: Any,
-                    *, parse_retries: int = 1) -> dict[int, dict[str, Any]]:
+                    *, parse_retries: int = 1,
+                    failed: set[str] | None = None) -> dict[int, dict[str, Any]]:
     """One batched call (plus a stricter re-ask on unparseable output). Returns
-    {} on any terminal failure so the caller routes the residue to needs_review."""
+    {} on any terminal failure so the caller routes the residue to needs_review, and adds
+    the ids of the events to ``failed``: an answer that names no project is no failure."""
     valid_ids = {p["id"] for p in projects}
     summaries = [event_summary(ev, idx) for idx, ev in batch]
     system, user = build_categorize_prompt(summaries, projects)
@@ -377,12 +379,14 @@ def _llm_categorize(batch: list[tuple[int, NormalizedEvent]],
         try:
             raw = client.chat(system, user, max_tokens=max_tokens, label="categorize")
         except LLMError:
-            return {}                              # C5: transport gave up
+            break                                  # C5: transport gave up
         parsed = _parse_assignments(raw, valid_ids)
         if parsed is not None:
             return parsed
         user += "\n\nREMINDER: output ONLY the JSON object, no other text."
-    return {}                                      # C5: never produced valid JSON
+    if failed is not None:                         # C5: no answer, or never valid JSON
+        failed.update(ev.event_id for _, ev in batch)
+    return {}
 
 
 def _mark_needs_review(ev: NormalizedEvent, hint: dict[str, Any] | None = None) -> None:
@@ -397,8 +401,10 @@ def _mark_needs_review(ev: NormalizedEvent, hint: dict[str, Any] | None = None) 
 # --------------------------------------------------------------------------- #
 def categorize_events(events: list[NormalizedEvent],
                       projects: list[dict[str, Any]],
-                      *, client: Any | None = None) -> list[NormalizedEvent]:
-    """Fill `attribution` on every event in place; return the same list.
+                      *, client: Any | None = None,
+                      failed: set[str] | None = None) -> list[NormalizedEvent]:
+    """Fill `attribution` on every event in place; return the same list. ``failed``
+    collects the ids of events the model was asked about and gave no usable answer for.
 
     Deterministic first; ambiguous text-bearing residue batched to `client` (when
     given). With no client, or on any LLM failure, the residue is needs_review.
@@ -446,7 +452,7 @@ def categorize_events(events: list[NormalizedEvent],
         inside = title_rule(active)
         sent = [(i, replace(ev, payload=trim(ev.type, ev.payload, inside)))
                 for i, ev in llm_batch]
-    assignments = _llm_categorize(sent, active, client)
+    assignments = _llm_categorize(sent, active, client, failed=failed)
     valid_ids = {p["id"] for p in active}
     for idx, ev in llm_batch:
         a = assignments.get(idx)
