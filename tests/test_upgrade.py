@@ -112,7 +112,8 @@ class SettingsFile(unittest.TestCase):
         self.tmp = Path(tmp.name)
         self.path = self.tmp / "config.json"
         for target, value in (("CONFIG_PATH", self.path),
-                              ("PROJECTS_PATH", self.tmp / "projects.json")):
+                              ("PROJECTS_PATH", self.tmp / "projects.json"),
+                              ("data_dir", lambda cfg=None: self.tmp / "data")):
             patch = mock.patch.object(cfgmod, target, value)
             patch.start()
             self.addCleanup(patch.stop)

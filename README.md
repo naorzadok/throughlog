@@ -4,7 +4,7 @@
 
 **The self-writing interactive journal for your work — and your AI agents. Private by construction, local by default.**
 
-A self-writing interactive journal that silently observes your day — *and records what your AI agents did* — and distills it into per-project narrative journals using a local (or cloud) LLM. Zero manual logging. Nothing leaves your machine unless it has passed the privacy gate, and the optional cloud relay is self-hostable.
+A self-writing interactive journal that silently observes your day — *and records what your AI agents did* — and distills it into per-project narrative journals using a local (or cloud) LLM. Zero manual logging. Nothing leaves your machine unless it has passed the privacy gate, and there is no ThroughLog server: text goes only to the model you choose, and to where you send a report yourself.
 
 ## Quickstart (30 seconds, no key)
 
@@ -90,6 +90,7 @@ sources/ (adapters) ─► privacy/gate ─► data/throughlog.db ─► timelin
 | `tl retention` | Report what raw capture data has aged past the 90-day window (and what it would free). Reports by default; deleting needs `--purge --yes`, or one consent with `--allow-auto`. `journal/` is never purged. |
 | `tl forget` | **Change your mind after the fact**: permanently remove already-captured events by time window (`--last 1h`, `--since 14:00`, `--date`), by app, by any text in the payload, or by project. Always previews what it will delete and asks before touching anything. |
 | `tl defaults` | After an upgrade: list new defaults your settings file does not use yet, and apply only the ones you name. |
+| `tl import` | Coming from a version that kept day files in `data/events`: bring them into the database (`--preview` shows it first). The steps, and the way back, are in [`instructions.md`](instructions.md#16-switching-and-going-back). |
 | `tl serve` | A stdlib local **dashboard** over the journal: overview, per-project pages, reconciled timeline, live-capture status. (`tl up` = this + capture + write access.) |
 | `tl shortcut create` | Create a double-clickable desktop + Start-menu launcher for `tl up` (Windows). |
 | `tl capture` / `tray` | Live capture supervisor (Windows/macOS/Linux), optionally behind a tray icon. |
@@ -97,7 +98,7 @@ sources/ (adapters) ─► privacy/gate ─► data/throughlog.db ─► timelin
 | `tl report [--slack\|--github OWNER/REPO#N]` | Push the daily standup / weekly summary to stdout, a Slack webhook, or a GitHub issue/PR comment. |
 | `tl autostart` / `schedule` | Capture at login (no admin — Startup folder on Windows; launchd/cron elsewhere) + nightly synthesis (`schedule enable` needs admin rights on Windows; the timer inside `tl up` does not). |
 
-**Agent-native.** Any AI agent — local or in the cloud — writes itself into your journal with one POST. See [`integrations/`](integrations/) for the documented report contract, a Python/JS SDK (`throughlog.agent_sdk`), and a drop-in **Claude Code hook**: "add one hook and Claude Code writes itself into your work journal," trust-classified and attributed to the right project.
+**Agent-native.** Any AI agent on your computer writes itself into your journal with one small file. See [`integrations/`](integrations/) for the documented report contract, a Python helper (`throughlog.agent_sdk`), and a drop-in **Claude Code hook**: "add one hook and Claude Code writes itself into your work journal," trust-classified and attributed to the right project.
 
 ### Run the analysis pipeline
 

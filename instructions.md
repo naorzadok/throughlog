@@ -428,9 +428,10 @@ Autonomous agents are a first-class source. There are two ways to feed an agent'
 both end up validated, trust-classified, reconciled by the agent's own timestamp, and
 folded into the journal.
 
-**(a) Drop a JSON file** into `data/agent_drop/` — this works out of the box while `tl
+**(a) Drop a JSON file** into `agent_drop/` inside the data folder (`data/agent_drop/`
+unless you changed `paths.data_dir`) — this works out of the box while `tl
 capture` is running (the supervisor watches that folder). A minimal report
-(`data/agent_drop/run-42.json`):
+(`run-42.json`):
 
 ```json
 {
@@ -515,15 +516,27 @@ morning, open `journal/` or run `tl serve`.
 |---|---|
 | `tl demo` | Zero-config guided tour: generate a synthetic demo day (no key) and open the dashboard on it. Flags: `--no-serve`, `--no-browser`, `--port`. |
 | `tl setup` | Guided, approval-gated onboarding: hooks → project discovery → LLM key → nightly → capture-at-logon → launch, each step opt-in. Flags: `--plan` (read-only preview), `--yes`, `--hooks/--no-hooks`, `--init ROOT`/`--no-init`, `--key/--no-key`, `--nightly [HH:MM]`/`--no-nightly`, `--autostart/--no-autostart`, `--start/--no-start`, `--scope`. |
-| `tl init [root]` | Auto-discover git repos under `root` (default `~/projects`) into `projects.json`. Merge-only. Flags: `--dry-run`, `--depth N` (default 4), `--out PATH`. |
+| `tl init [root]` | Auto-discover git repos under `root` (default `~/projects`) into `projects.json`. Merge-only. Flags: `--dry-run`, `--depth N` (default 4), `--out PATH`, `--llm`. |
+| `tl suggest` | Name folders you worked in that no project covers. Flags: `--min-minutes M`, `--limit N`. |
+| `tl adopt` | Track a folder and bring back its earlier commits (`--path FOLDER`), or do that for a project you already have (`--project ID`). Flags: `--since-days N`, `--since WHEN`, `--llm`, `--no-resynth`. |
+| `tl up` | The app: live capture, the dashboard and the nightly run in one. Flags: `--host`, `--port`, `--no-capture`, `--no-browser`, and the source flags of `tl capture`. |
+| `tl shortcut {create\|remove}` | Desktop and Start-menu launcher for `tl up` (Windows). |
 | `tl capture` | Record live in the console (`Ctrl+C` to stop). Flags: `--no-agents`, `--no-git`, `--no-shell`, `--no-hotkeys`, `--heartbeat SEC`. |
 | `tl tray` | Record live behind a tray icon. Same source flags. |
-| `tl synthesize` | Build journal from captured events. Sources: `--date YYYYMMDD`, `--events FILE`, `--replay` (default: the last few captured days; `--all` for every day). `--no-llm` = deterministic only. `--journal-dir DIR` to override output. |
+| `tl synthesize` | Build journal from captured events. Sources: `--date YYYYMMDD`, `--events FILE`, `--replay` (default: the last few captured days; `--all` for every day). `--no-llm` = deterministic only. `--redo` writes covered days again; `--rebuild-partial` (with `--date`) writes a day again that can only be read in part, and asks first. `--journal-dir DIR` to override output. |
+| `tl summarize` | Write the summary of one week or month across all projects: `--week` or `--month`, `--date YYYYMMDD`, `--no-llm`. |
+| `tl ask QUESTION` | Answer a question from your journal. Flags: `--project ID`, `--top N`, `--no-llm`, `--show-sources`. |
 | `tl serve` | Local read-only dashboard over the journal. Flags: `--host`, `--port` (default 8799), `--journal-dir`, `--data`, `--no-browser`. |
 | `tl report` | Push the daily/weekly standup. Target: `--stdout` (default), `--slack` (`--slack-webhook URL`), `--github OWNER/REPO#N` (`--github-token TOKEN`). Scope: `--date YYYY-MM-DD`, `--weekly`. |
 | `tl autostart {enable\|disable\|status}` | Capture on logon (Windows Startup folder / launchd / cron). `--tray`; `--no-agents` / `--no-git` / `--no-shell` pass through. |
 | `tl schedule {enable\|disable\|status}` | Nightly synthesis task. `--time HH:MM` (default 22:30); `--no-llm`. |
 | `tl hook {enable\|disable\|status} claude-code` | Install/remove the drop-in Claude Code hook in its settings file (`disable cursor` removes a Cursor hook installed by an earlier version). `--scope {user\|project}` (default `user`). |
+| `tl key {status\|move\|remove}` | Where the model key is kept (never shows it). `move`: from `config.json` to Windows Credential Manager. |
+| `tl local status` | Whether the local model server answers, and which model it has. |
+| `tl defaults {status\|apply NAME…\|dismiss}` | New defaults your settings file does not use yet. |
+| `tl forget` | Permanently delete captured events; shows them and asks first. By time (`--last 1h`, `--since`, `--until`, `--date`), `--app`, `--title` or `--project`. |
+| `tl retention` | Report old captured days. `--purge --yes` deletes them, `--days N` uses another window once, `--allow-auto` / `--stop-auto` agree to automatic deletion or take that back. The journal is never deleted. |
+| `tl import` | Bring the day files of an older version into the database; shows it and asks first. `--preview`, `--purged-days`, `--old-files`, `--delete-old-files`, `--export FOLDER` (the way back). See [section 16](#16-switching-and-going-back). |
 
 (`tl ...` works after `pip install -e .`; otherwise use `python -m throughlog.cli ...`. Run live
 capture/tray with `.\venv\Scripts\python.exe` so the capture libraries are present.)
@@ -542,6 +555,7 @@ throughlog/
 │   ├── onboard.py           #   `tl init` — repo discovery → projects.json
 │   ├── server.py            #   `tl serve` — the local dashboard
 │   ├── report.py            #   `tl report` — Slack / GitHub / stdout push
+│   ├── demo.py              #   `tl demo` — the built-in synthetic demo day
 │   ├── agent_sdk.py         #   the agent report builder + AgentReporter client
 │   ├── hooks.py             #   `tl hook` — installer for the Claude Code hook
 │   ├── privacy/             #   the gate: allowlist, redactors, egress check
@@ -549,15 +563,14 @@ throughlog/
 │   ├── categorize.py        #   Phase 1 (rules + LLM fallback)
 │   └── synthesize.py        #   Phase 2 (overview + exec summary)
 ├── integrations/            # drop-in agent hook (Claude Code) and the contract
-│   ├── _common.py           #   shared hook plumbing (stdin parse, send, drop-folder default)
-│   └── demo.py              #   `tl demo` — the built-in synthetic demo day
+│   └── _common.py           #   shared hook plumbing (stdin parse, send, drop-folder default)
 ├── projects.json            # your project registry / allowlist (gitignored; create it, or `tl init`)
 ├── projects.example.json    # template for the above (the demo's two sample projects)
 ├── config.json              # your settings + keys (gitignored; you create it)
 ├── config.example.json      # template for the above
 ├── instructions.md          # this file
 ├── sim/scenarios/           # declarative end-to-end cases replayed through the real bus
-├── data/                    # captured output (gitignored — nothing here is committed)
+├── data/                    # captured output, unless `paths.data_dir` names another folder (gitignored)
 │   ├── throughlog.db        #   the gated, thin event log (older versions: events/YYYYMMDD.jsonl)
 │   ├── demo/                #   `tl demo` regenerates its store + journal here
 │   ├── agent_drop/          #   drop agent reports here
@@ -616,3 +629,37 @@ Then it writes that up into per-project journal and an executive summary (`synth
 that you read in a browser (`serve`) and push to your team (`report`) — using AI only to sort the
 ambiguous cases and phrase the prose, and even with the AI switched off you still get a
 complete factual archive.
+
+---
+
+## 16. Switching and going back
+
+Older versions kept captured events in day files, `data/events/YYYYMMDD.jsonl`. This version
+keeps them in one database, `data/throughlog.db`. Until the old files are imported, a notice
+says so on the dashboard, in the tray and in every command.
+
+**Switching.** Do steps 1 to 4 before this version starts for the first time, and before any
+`tl synthesize`. As soon as it records or writes the journal, window titles outside your
+projects that are older than 7 days are deleted, from the old day files too. Only a backup
+brings them back.
+
+1. Quit the app and the tray, and make sure no nightly run starts in the meantime.
+2. Back up `config.json`, `projects.json`, `data/` and `journal/`.
+3. Update the code.
+4. Run `tl import --preview`, then `tl import`, then `tl import --purged-days`.
+5. Run `tl defaults` and choose what you want. If it names an old Cursor hook, run
+   `tl hook disable cursor`.
+6. If you like, run `tl key move` to take the model key out of `config.json`. An older version
+   cannot read it from Windows Credential Manager.
+7. Start the app and check that your days are there.
+8. Later: `tl retention` shows what is old, `tl import --old-files` lists the files the database
+   has replaced, and `tl import --delete-old-files` deletes them after asking.
+
+**Going back.**
+
+1. Quit the app and the tray.
+2. Run `tl import --export FOLDER`. It writes complete day files into a new folder, or says that
+   none are needed.
+3. In `data/events`, set aside the files that have the same names, and copy the exported ones in.
+4. Restore the older code.
+5. If you moved the model key, put it back into `config.json`.

@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -1027,12 +1028,19 @@ def cmd_import(args: argparse.Namespace) -> int:
             return _import_old_files(setup, args)
         plan = importer.preview(setup)
         print("\n".join(importer.sentences(plan, done=False)))
+        nothing = all(d.skipped for d in plan.days)
+        if not nothing:
+            print("The import itself changes neither the old files nor the journal. But as soon "
+                  "as ThroughLog records or writes the journal, window titles outside your "
+                  "projects that are older than 7 days are deleted from the old files too (in "
+                  "privacy mode, all of them), and going back does not bring them back. Back up "
+                  "data/ and journal/ before the first start.")
         if args.preview:
             return 1 if plan.failed else 0
-        if all(d.skipped for d in plan.days):
+        if nothing:
             print("[tl] Nothing to import.")
             return 0
-        print("The old files stay where they are, and the journal is not changed. Hours from "
+        print("Hours from "
               "before the import are left out of totals: the old recorder also counted the "
               "lock screen and system programs.")
         if not _agreed("Import now?", args.yes):
@@ -1050,15 +1058,23 @@ def _import_export(setup: Any, args: argparse.Namespace) -> int:
     from throughlog import importer
     done = importer.export(setup, Path(args.export))
     count = len(done.written)
-    print(f"[tl] {count} day{'' if count == 1 else 's'} written to {args.export}. To go back to an older "
-          "version, quit ThroughLog and put these files in data/events in place of the ones "
-          "with the same name. Keep the old ones aside.")
-    print("[tl] A day not written is complete in data/events already, unless it is named here. "
-          "What is recorded from now on is not in this copy, so quit ThroughLog before the "
-          "export you use. ThroughLog does not remove old window titles from the copy or delete "
-          "it: that is up to you.")
-    print("[tl] A copy you make before a 'tl forget' still holds what you forget. Make a new "
-          "one afterwards, and delete the earlier one.")
+    if count:
+        print(f"[tl] {count} day{'' if count == 1 else 's'} written to {args.export}. To go back "
+              "to an older version, quit ThroughLog and put these files in data/events in place "
+              "of the ones with the same name. Keep the old ones aside.")
+        print("[tl] A day not written is complete in data/events already, unless it is named "
+              "here. What is recorded from now on is not in this copy, so quit ThroughLog before "
+              "the export you use. ThroughLog does not remove old window titles from the copy or "
+              "delete it: that is up to you.")
+        print("[tl] A copy you make before a 'tl forget' still holds what you forget. Make a new "
+              "one afterwards, and delete the earlier one.")
+    elif done.problems:
+        print("[tl] No day was written.")
+    else:
+        print("[tl] No day file is needed: data/events already has everything the database has. "
+              "What is recorded from now on is not in it, so quit ThroughLog and run this again "
+              "right before you go back.")
+    print(f"[tl] {OLD_VERSION_KEY}")
     if done.left_out:
         print(f"[tl] Left out, because you deleted them: "
               f"{', '.join(_label(d) for d in done.left_out)}.")
@@ -1281,7 +1297,8 @@ def cmd_up(args: argparse.Namespace) -> int:
             rt = None
         except Exception as exc:
             print(f"[tl] capture unavailable ({exc}). Serving read-only.")
-            print("[tl] install capture extras with:  pip install -e .[capture]")
+            if isinstance(exc, ImportError):
+                print("[tl] install capture extras with:  pip install -e .[capture]")
             rt = None
 
     # In-app nightly synthesis (no-admin): runs while this process is alive.
@@ -1443,6 +1460,13 @@ def cmd_capture(args: argparse.Namespace) -> int:
     from throughlog.capture import run_capture
     from throughlog.lock import AlreadyRecording
     try:
+        load_projects()
+    except UnreadableFile as exc:       # recording goes on, but the user must know what is missing
+        print(f"[tl] {exc}\n[tl] No project folder is watched until it is repaired.",
+              file=sys.stderr)
+    except OSError:
+        pass                            # no list yet is a normal first run
+    try:
         run_capture(enable_agents=not args.no_agents,
                     enable_git=not args.no_git,
                     enable_shell=not args.no_shell,
@@ -1600,6 +1624,10 @@ def _setup_run_init(root: Path) -> list[str]:
     return [f"{len(discovered)} project(s)"]
 
 
+OLD_VERSION_KEY = ("An older version cannot read a key from Windows Credential Manager. If yours "
+                   "is there, put it back in config.json when you go back to one.")
+
+
 def cmd_key(args: argparse.Namespace) -> int:
     """Say where the model key is kept, move an old one out of config.json, or delete the
     saved one. Moving is a command because nothing rewrites config.json unasked."""
@@ -1608,7 +1636,8 @@ def cmd_key(args: argparse.Namespace) -> int:
     if args.action == "move":
         problem = appconfig.move_key()
         print(f"[tl] key not moved: {problem}." if problem else
-              f"[tl] key moved to {keystore.CREDENTIALS} and erased from config.json.")
+              f"[tl] key moved to {keystore.CREDENTIALS} and erased from config.json. "
+              f"{OLD_VERSION_KEY}")
         return 1 if problem else 0
     if args.action == "remove":
         keys = keystore.system_store()
@@ -1830,11 +1859,12 @@ def _accept_removed_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-clipboard", action="store_true", help=argparse.SUPPRESS)
 
 
-def _name_new_defaults() -> None:
-    """Name new defaults that are not active, and settings of removed features, until the
-    user has answered."""
+def _name_new_defaults(*, importing: bool = False) -> None:
+    """Name new defaults that are not active, settings of removed features and old day files,
+    until the user has answered. ``importing``: that command speaks of the files itself."""
     from throughlog import upgrade
-    for line in upgrade.start_lines(upgrade.current()):
+    n = upgrade.current()
+    for line in upgrade.start_lines(replace(n, old_days=0) if importing else n):
         print(f"[tl] {line}", file=sys.stderr)
 
 
@@ -1971,7 +2001,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="report (or purge) raw events + diff sidecars past the "
                              "retention window; journal/ is never touched")
     rt.add_argument("--status", action="store_true",
-                    help="report only — the default, and what the nightly path runs")
+                    help="only report, delete nothing (the default)")
     rt.add_argument("--purge", action="store_true",
                     help="actually delete the reported files (also needs --yes)")
     rt.add_argument("--yes", action="store_true",
@@ -2177,7 +2207,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     # `defaults` says it itself; an import of a named folder leaves the live settings alone.
     if args.func is not cmd_defaults and not (args.func is cmd_import and args.data):
-        _name_new_defaults()
+        _name_new_defaults(importing=args.func is cmd_import)
     try:
         return args.func(args)
     except UnreadableFile as exc:      # a damaged settings file is a message, not a traceback

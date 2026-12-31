@@ -7,7 +7,7 @@ capture badge read from ``data/daemon_status.json``.
 
 Why this exists: the journal prose is already good; it just had no face. A local
 dashboard is what makes the project screenshot-able and is the surface every later
-phase (agent reports, cloud sync) renders into.
+phase (agent reports, questions about your work) renders into.
 
 Design follows the repo's "pure core + thin driver" rule: the HTML is built by
 **pure functions** (``md_to_html``, ``render_page``, ``overview_html`` …) that are
@@ -1189,9 +1189,12 @@ def _reasoning_select(current: Any) -> str:
     models that support reasoning (e.g. gpt-oss / o-series) and is ignored otherwise,
     so no per-model capability detection is needed."""
     cur = str(current or "").strip().lower()
+    levels = list(_REASONING_LEVELS)
+    if cur not in {val for val, _ in levels}:   # kept until the user picks another
+        levels.append((cur, f"{cur} (from config.json, works as Default)"))
     opts = "".join(
-        f'<option value="{val}"{" selected" if val == cur else ""}>{label}</option>'
-        for val, label in _REASONING_LEVELS)
+        f'<option value="{html.escape(val, quote=True)}"{" selected" if val == cur else ""}>'
+        f'{html.escape(label)}</option>' for val, label in levels)
     return ('<span class="fld"><label for="reasoning_effort">Reasoning effort</label>'
             f'<select id="reasoning_effort" name="reasoning_effort">{opts}</select>'
             '<span class="hint">Only affects models that support thinking '
@@ -1543,8 +1546,9 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         'by default, and so is the change summary — it is derived <i>after</i> '
         'scrubbing, so it can only ever describe text that already survived the '
         'secret filters. The text of a change is never stored. '
-        'Everything here is scrubbed and size-capped, and none of it leaves your '
-        'machine.</p>' + _disk_notice(disk_encryption) +
+        'Everything here is scrubbed and size-capped. With a cloud model, commit messages '
+        'and change summaries of your projects are part of what is sent to it. With only a '
+        'local model, they stay on your computer.</p>' + _disk_notice(disk_encryption) +
         '<form method="post" action="/settings/privacy">' + _hidden_token(token) +
         _checkbox("deny_sensitive_apps",
                   "Record banking, messaging and password apps as an anonymous time "
@@ -1614,8 +1618,9 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
                       ("200000", "Maximum — feed everything raw (big-context models)"),
                       ("0", "Legacy — condense very large days")]
     budget_cur = str(syn.get("max_input_tokens", 0)).strip().lower()
-    if budget_cur not in {v for v, _ in budget_presets}:
-        budget_cur = "auto"
+    if budget_cur not in {v for v, _ in budget_presets}:    # kept until the user picks another
+        budget_presets.append((budget_cur, f"{budget_cur} tokens (your own value)"
+                               if budget_cur.isdigit() else f"{budget_cur} (from config.json)"))
     # Every preset above "auto" is larger than a typical local window, and picking one that
     # the server cannot accept doesn't produce a bigger prompt — it produces a 400 and a day
     # of raw archive. The budget is capped for you; this is where you find that out.
@@ -1742,7 +1747,10 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         '<p class="empty" style="font-size:13px">A project\'s folder is what makes it '
         'observable. Adding one widens the privacy allowlist — you\'ll confirm first. '
         '"Synthesize on" spreads projects\' LLM calls across the week — the deterministic '
-        'archive still updates every night.</p>' + proj_list +
+        'archive still updates every night. To stop tracking a project, take it out of '
+        '<code>projects.json</code>. Its window titles older than '
+        f'{titles.KEEP_DAYS} days are then deleted, like those of everything outside your '
+        'projects.</p>' + proj_list +
         untracked_card_html(untracked or [], token) +
         '<form method="post" action="/settings/init" style="margin-top:14px">'
         + _hidden_token(token) +
@@ -2255,7 +2263,7 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                         else:
                             patch["provider"] = "local"
                     effort = field("reasoning_effort").strip().lower()
-                    if effort in ("", "low", "medium", "high"):
+                    if effort in {val for val, _ in _REASONING_LEVELS}:   # else it stays
                         patch["reasoning_effort"] = effort     # "" clears -> default
                     rpm = field("max_requests_per_min").strip()
                     if rpm.isdigit():                          # 0 = no limit

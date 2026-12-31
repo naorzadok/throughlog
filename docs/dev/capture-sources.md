@@ -22,7 +22,7 @@ Without this, adding a project from the dashboard changed nothing until a restar
 - Each `SourceSpec` holds its *own* stop `Event` beside the shared one, so `Supervisor.cycle_source` can restart one adapter alone.
 - On each heartbeat a `RegistryWatcher` compares `(mtime_ns, size)` of `config.json`/`projects.json`. On change, `_reload_registry` recomputes `allowlist_roots`, swaps `bus.allowlist`, `bus.diff_policy` and `bus.app_policy`, and cycles `fs_git`, **`git` and `shell`** onto the new roots.
 - The commit and terminal watchers are cycled on whether they are *enabled*, not on whether they are running. The first adopted project is exactly the case where they are enabled and idle (no roots at startup meant `git_spec` returned `None`).
-- `Allowlist` is rebuilt, never mutated, so "the allowlist is exactly `projects.json`" is true at every instant.
+- `Allowlist` is rebuilt, never mutated, so "the allowlist is exactly `projects.json`" is true at every instant. With a damaged `projects.json` recording starts without project folders, and `tl capture` and `tl up` say so.
 - Privacy mode does not wait for the heartbeat: `bus.title_rule` is a `titles.Guard`, asked for every event. The `titles` source cleans old titles; see [privacy-and-deletion.md](privacy-and-deletion.md).
 - A reload failure is logged and swallowed: a config edit must never stop capture.
 

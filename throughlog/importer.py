@@ -38,7 +38,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from throughlog import daystatus, ownerfile, purged, retention, safejson, store, synthrun, titles
+from throughlog import (daystatus, oldtime, ownerfile, purged, retention, safejson, store, synthrun,
+                        titles)
 from throughlog.lock import AlreadyRecording, CaptureLock
 from throughlog.privacy import gate
 from throughlog.privacy.app_policy import AppPolicy, DEFAULT_APP_POLICY
@@ -156,6 +157,24 @@ def day_files(events_dir: Path) -> tuple[list[Path], list[str]]:
     found = sorted(p for p in events_dir.iterdir() if p.is_file())
     days = [p for p in found if _DAY_FILE.fullmatch(p.name)]
     return days, [p.name for p in found if p not in days]
+
+
+def waiting_days(data: Path, journal: Path) -> list[str]:
+    """Days whose old file was never imported, or has more in it than when it was. For the
+    notice, so it reads no day file and no database. A day the owner deleted is not waiting.
+    Compared with the size of the file then, not with the part that was read: a torn last
+    line is never read and would be waited for without end."""
+    files = day_files(data / "events")[0]
+    if not files:
+        return []
+    record = _days(oldtime.read_record(data))
+    try:
+        deleted = set(purged.days(journal))
+    except purged.Unknown:
+        deleted = set()             # the import itself says what is wrong
+    return [p.stem for p in files if p.stem not in deleted and (
+        not isinstance(entry := record.get(p.stem), dict)
+        or p.stat().st_size > entry.get("size", 0))]
 
 
 def _prepare(path: Path, setup: Setup) -> _Prepared:

@@ -126,9 +126,10 @@ class Notice:
     offers: tuple[Default, ...] = ()
     removed: str = ""               # settings in the file that no longer do anything
     cursor: str = ""                # how to remove a hook that now fails
+    old_days: int = 0               # day files of an older version not imported yet
 
     def __bool__(self) -> bool:
-        return bool(self.offers or self.removed or self.cursor)
+        return bool(self.offers or self.removed or self.cursor or self.old_days)
 
     @property
     def line(self) -> str:
@@ -139,7 +140,22 @@ class Notice:
             parts.append("Some of your settings no longer do anything.")
         if self.cursor:
             parts.append("A Cursor hook needs removing.")
+        if self.old_days:
+            parts.append(self._old_days)
         return " ".join(parts)
+
+    @property
+    def _old_days(self) -> str:
+        n = self.old_days
+        return f"{n} old day file{'s are' if n != 1 else ' is'} not in the database yet."
+
+    @property
+    def switching(self) -> str:
+        """What to do about the old day files, or ``""``."""
+        return (f"{self._old_days} Until then, hours from before this version may be counted "
+                "too high. Quit ThroughLog, back up data/ and journal/, then run `tl import "
+                "--preview` and `tl import`. See \"Switching and going back\" in "
+                "instructions.md.") if self.old_days else ""
 
 
 # --------------------------------------------------------------------------- #
@@ -202,15 +218,28 @@ def _old_cursor_hook() -> str:
             "not recorded. Run " + " and ".join(commands) + ".")
 
 
+def _old_day_files() -> int:
+    """How many day files of an older version are not in the database. Like the Cursor hook,
+    this comes from the files themselves: it goes when they are imported, not when the
+    notice is dismissed."""
+    try:
+        from throughlog import importer
+        config = cfgmod.load_config() if cfgmod.CONFIG_PATH.exists() else {}
+        journal = cfgmod.BASE_DIR / (config.get("paths") or {}).get("journal_dir", "journal")
+        return len(importer.waiting_days(cfgmod.data_dir(config), journal))
+    except Exception:                                  # noqa: BLE001
+        return 0
+
+
 def current() -> Notice:
-    """The notice for ``config.json`` and Cursor's hooks. A missing or unreadable file
-    adds nothing: whoever needs it reports that, and a notice must never break a page or
-    a tray."""
+    """The notice for ``config.json``, Cursor's hooks and old day files. A missing or
+    unreadable file adds nothing: whoever needs it reports that, and a notice must never
+    break a page or a tray."""
     try:
         found = notice(cfgmod.load_config())
     except Exception:                                  # noqa: BLE001
         found = Notice()
-    return replace(found, cursor=_old_cursor_hook())
+    return replace(found, cursor=_old_cursor_hook(), old_days=_old_day_files())
 
 
 def current_value(d: Default, config: dict[str, Any]) -> str:
@@ -296,12 +325,12 @@ def card_html(n: Notice, config: dict[str, Any], token_field: str) -> str:
              'settings file, so they are not active. Nothing changes unless you choose '
              'it.</p>' if rows else "")
     removed = "".join(f'<p class="note">{html.escape(text)}</p>'
-                      for text in (n.removed, n.cursor) if text)
+                      for text in (n.removed, n.cursor, n.switching) if text)
     use = ('<button class="btn primary" name="action" value="apply">Use the ticked '
            'defaults</button> ' if rows else "")
     keep = "Keep my settings as they are" if rows else "Hide this notice"
     body = "".join(rows) + removed
-    if n.offers or n.removed:       # the Cursor line has nothing to answer
+    if n.offers or n.removed:       # the other lines have nothing to answer
         body = ('<form method="post" action="/settings/defaults">' + token_field + body + use +
                 f'<button class="btn" name="action" value="dismiss">{keep}</button></form>')
     return ('<section class="card" id="new-defaults"><h2 class="sech" '
@@ -318,8 +347,7 @@ def text_lines(n: Notice, config: dict[str, Any]) -> list[str]:
             out.append(f"    {d.warning}")
     if n.removed:
         out.append(n.removed)
-    if n.cursor:
-        out.append(n.cursor)
+    out += [text for text in (n.cursor, n.switching) if text]
     return out
 
 
@@ -331,6 +359,5 @@ def start_lines(n: Notice) -> list[str]:
                    "See `tl defaults`: " + ", ".join(d.name for d in n.offers) + ".")
     if n.removed:
         out.append(n.removed + " `tl defaults dismiss` hides this.")
-    if n.cursor:
-        out.append(n.cursor)
+    out += [text for text in (n.cursor, n.switching) if text]
     return out

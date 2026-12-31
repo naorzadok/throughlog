@@ -997,6 +997,7 @@ def format_outcome(outcome: ForgetOutcome, plan: ForgetPlan,
         out.append("[tl] journal/ is not rewritten by this command. Re-synthesize the "
                    "affected day(s) to rebuild their deterministic archive sections:")
         out += [f"       python -m throughlog.cli synthesize --date {d}" for d in days]
+    if days or still:
         out.append("[tl] LLM prose already written (overview.md, entries/) is not "
                    "regenerated without a key — check it if it may mention this.")
     if outcome.damaged_kept:
