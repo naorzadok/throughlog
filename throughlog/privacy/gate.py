@@ -18,7 +18,8 @@ Deterministic. Runs:
       read to derive the structural ``diff_digest`` (names + counts, never a code
       line); its text is never stored,
   3. content-field stripping (metadata-by-default) for everything not kept above,
-  4. recursive redaction of every remaining string value (secrets + home paths),
+  4. recursive redaction of every remaining string (secrets + home paths): the payload's
+     values and key names, and the source fields,
   4b. (privacy mode, default OFF) windows outside the tracked projects keep only their
       app and time (``privacy/titles.py``),
   5. privacy audit stamp.
@@ -40,7 +41,7 @@ from dataclasses import dataclass
 from pathlib import PureWindowsPath
 from typing import Any
 
-from throughlog.schema import (NormalizedEvent, Privacy, now_iso, AGENT_REPORT, CLIPBOARD,
+from throughlog.schema import (NormalizedEvent, Privacy, Source, now_iso, AGENT_REPORT, CLIPBOARD,
                                DEEP_WORK, FILE_CHANGE, FOCUS_SESSION, GIT_COMMIT,
                                LONG_RUN, SHELL_COMMAND)
 from throughlog.privacy.allowlist import Allowlist
@@ -111,18 +112,42 @@ class Dropped:
 
 
 def _redact_walk(obj: Any, found: set[str]) -> Any:
-    """Recursively scrub every string value in a JSON-like structure."""
+    """Recursively scrub every string in a JSON-like structure, key names included: an
+    agent chooses the keys of its report."""
     if isinstance(obj, str):
         cleaned, reds = redactors.scrub(obj)
         found.update(reds)
         return cleaned
     if isinstance(obj, dict):
-        # A commit id is as random as a key; the field name is what says it isn't one.
-        return {k: v if k == "sha" and isinstance(v, str) and redactors.is_commit_id(v)
-                else _redact_walk(v, found) for k, v in obj.items()}
+        out: dict[Any, Any] = {}
+        for k, v in obj.items():
+            # A commit id is as random as a key; the field name is what says it isn't one.
+            plain = k == "sha" and isinstance(v, str) and redactors.is_commit_id(v)
+            name = base = _redact_walk(k, found) if isinstance(k, str) else k
+            n = 1
+            while name != k and (name in out or name in obj):
+                n += 1                      # two keys that now read the same are still two
+                name = f"{base} {n}"
+            out[name] = v if plain else _redact_walk(v, found)
+        return out
     if isinstance(obj, list):
         return [_redact_walk(v, found) for v in obj]
     return obj
+
+
+def _scrub_source(source: dict[str, Any], found: set[str]) -> dict[str, Any]:
+    """The fields that say who sent an event. A session id is random by design, and two
+    sessions must stay two, so there only the known kinds of secret are removed."""
+    out = _redact_walk({k: v for k, v in source.items() if k != "session_id"}, found)
+    if "session_id" in source:
+        session = source["session_id"]
+        if isinstance(session, str):
+            session, reds = redactors.scrub(session, unknown=False)
+            found.update(reds)
+        else:
+            session = _redact_walk(session, found)
+        out["session_id"] = session
+    return out
 
 
 def _capture_diff(event: NormalizedEvent, policy: DiffPolicy,
@@ -304,8 +329,9 @@ def gate(event: NormalizedEvent, allowlist: Allowlist,
             del event.payload[k]
             redactions.add("content_stripped")
 
-    # 4. Redact every remaining string value (secrets + home paths).
+    # 4. Redact every remaining string (secrets + home paths), and who sent it.
     event.payload = _redact_walk(event.payload, redactions)
+    event.source = Source.from_dict(_scrub_source(event.source.to_dict(), redactions))
 
     # 4b. Privacy mode: outside the tracked projects only the app and the time stay.
     #     After the scrub, so the title is judged as it would be stored.
@@ -360,11 +386,37 @@ def rescrub(ev: dict[str, Any], app_policy: AppPolicy = DEFAULT_APP_POLICY
             del new[k]
             found.add("content_stripped")
     new = _redact_walk(new, found)
-    if new == payload:
+    source = ev.get("source")
+    sender = _scrub_source(source, found) if isinstance(source, dict) else source
+    if new == payload and sender == source:
         return ev
-    return {**ev, "payload": new,
-            "privacy": {**privacy, "gate_version": GATE_VERSION,
-                        "redactions": sorted(before | found), "passed_at": now_iso()}}
+    out = {**ev, "payload": new,
+           "privacy": {**privacy, "gate_version": GATE_VERSION,
+                       "redactions": sorted(before | found), "passed_at": now_iso()}}
+    if "source" in ev:
+        out["source"] = sender
+    return out
+
+
+def clean_report(report: Any) -> Any:
+    """A kept copy of an agent report under today's rules, whatever its shape: copies kept
+    by an older version are as the agent sent them. The same object when nothing had to
+    change. Its id stays, because that is how ``forget`` and retention find it."""
+    if not isinstance(report, dict):
+        new = _redact_walk(report, set())
+        return report if new == report else new
+    out = report
+    if isinstance(report.get("payload"), dict):
+        out = rescrub(report)
+        if out is None:                     # a clipboard event, which is no longer kept
+            out = {**report, "payload": {}}
+    done = ("event_id", "payload", "source", "privacy")
+    rest = {k: v for k, v in out.items()
+            if k not in done or not isinstance(v, (dict, str))}
+    clean = _redact_walk(rest, set())
+    if clean == rest:
+        return out
+    return {**{k: v for k, v in out.items() if k not in rest}, **clean}
 
 
 def _audit_main(argv: list[str] | None = None) -> int:

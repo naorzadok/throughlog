@@ -185,8 +185,9 @@ def _shannon_entropy(s: str) -> float:
     return -sum((c / n) * math.log2(c / n) for c in counts.values())
 
 
-def redact_secrets(text: str) -> tuple[str, list[str]]:
-    """Return (scrubbed_text, sorted list of secret-type names found)."""
+def redact_secrets(text: str, *, unknown: bool = True) -> tuple[str, list[str]]:
+    """Return (scrubbed_text, sorted list of secret-type names found). ``unknown`` also
+    removes what only looks random; a field that is random by design goes without."""
     if not text:
         return text, []
     found: set[str] = set()
@@ -229,7 +230,8 @@ def redact_secrets(text: str) -> tuple[str, list[str]]:
             found.add("high_entropy_token")
         return "/".join(out)
 
-    text = _TOKEN_CANDIDATE.sub(_maybe_token, text)
+    if unknown:
+        text = _TOKEN_CANDIDATE.sub(_maybe_token, text)
     return text, sorted(found)
 
 
@@ -250,7 +252,7 @@ def normalize_home_paths(text: str) -> str:
     return text
 
 
-def scrub(text: str) -> tuple[str, list[str]]:
+def scrub(text: str, *, unknown: bool = True) -> tuple[str, list[str]]:
     """Full scrub: home-path normalization + secret redaction.
 
     Returns (clean_text, redaction_types). 'path' is included in the redaction
@@ -262,6 +264,6 @@ def scrub(text: str) -> tuple[str, list[str]]:
     reds: list[str] = []
     if normalized != text:
         reds.append("path")
-    cleaned, secrets = redact_secrets(normalized)
+    cleaned, secrets = redact_secrets(normalized, unknown=unknown)
     reds.extend(secrets)
     return cleaned, reds

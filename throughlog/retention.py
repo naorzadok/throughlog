@@ -22,6 +22,10 @@ smaller form. The rules:
   journal was written, it has damaged records, or a file, the database or the project
   list could not be read.
 * **A day that changed after it was planned is left alone.**
+* **A kept copy of an agent report goes with its day.** It is found by its event's id, and
+  otherwise by its own time: a copy of a day deleted earlier is removed by the next run that
+  may delete. One whose day cannot be told stays, and so do all of them when the list of
+  deleted days cannot be read.
 * **A missing entry stops automatic deletion.** While daily entries are on, a day whose
   model-written entry failed or is still owed, for any project that worked that day, is
   kept and named. The command may delete such a day, but its report says first that the
@@ -147,6 +151,7 @@ class RetentionPlan:
     sidecars: list[Path] = field(default_factory=list)
     sidecar_bytes: int = 0
     kept_days: int = 0
+    left_reports: int = 0                   # kept copies whose day was deleted earlier
     events_dir: Path | None = None
     journal_dir: Path | None = None
 
@@ -164,7 +169,7 @@ class RetentionPlan:
 
     @property
     def is_empty(self) -> bool:
-        return not self.days and not self.sidecars
+        return not self.days and not self.sidecars and not self.left_reports
 
 
 def parse_day(stem: str) -> date | None:
@@ -348,6 +353,34 @@ def _referenced_diffs(events_dir: Path) -> set[str] | None:
     return referenced_diffs(events_dir)
 
 
+def _reports_folder(events_dir: Path) -> Path:
+    return events_dir.parent / "agent_drop" / "_processed"
+
+
+def _day_is_gone(events_dir: Path, journal_dir: Path) -> Callable[[Any], bool]:
+    """Whether a kept report belongs to a day that was deleted and holds nothing now. An
+    event that arrived later brings its day back, and then its report stays with it."""
+    try:
+        gone = set(purged.days(journal_dir))
+        with store.Captured(events_dir) as captured:
+            gone -= {path.stem for path in captured.paths()}
+            if captured.problem:
+                gone = set()
+    except (purged.Unknown, OSError, store.StoreError):
+        gone = set()
+
+    def goes(report: Any) -> bool:
+        if not gone or not isinstance(report, dict):
+            return False
+        stamp = report.get("ts_wall")
+        try:
+            datetime.fromisoformat(stamp)
+        except (TypeError, ValueError):
+            return False
+        return store.day_of(stamp) in gone
+    return goes
+
+
 def plan_retention(data_dir: Path | str, journal_dir: Path | str,
                    policy: RetentionPolicy, *, today: date,
                    projects: Sequence[dict[str, Any]] | None,
@@ -406,6 +439,11 @@ def plan_retention(data_dir: Path | str, journal_dir: Path | str,
             else:
                 (plan.days if cand.archived else plan.held).append(cand)
 
+    from throughlog.forget import _report_files
+    goes = _day_is_gone(events_dir, plan.journal_dir)
+    plan.left_reports = sum(goes(r) for _, reports in _report_files(
+        _reports_folder(events_dir), []) for r in reports)
+
     unsure = any(d.diffs is None for d in plan.held)
     held_diffs = set().union(*(d.diffs or () for d in plan.held))
     diffs_dir = root / "diffs"
@@ -462,6 +500,9 @@ def format_plan(plan: RetentionPlan, policy: RetentionPolicy, *,
         if plan.sidecars:
             out.append(f"[tl] {verb} {len(plan.sidecars)} diff sidecar(s), "
                        f"{_mb(plan.sidecar_bytes)}.")
+        if plan.left_reports:
+            out.append(f"[tl] {verb} {plan.left_reports} agent report(s) kept from days that "
+                       "were deleted earlier.")
     if plan.held:
         # Naming these is the point: a silent hold-back looks identical to a bug.
         out.append(f"[tl] holding back {len(plan.held)} old day(s) that are not safely "
@@ -500,6 +541,8 @@ def retention_notice(plan: RetentionPlan, policy: RetentionPolicy) -> str | None
                     f"({_mb(plan.day_bytes)})")
     if plan.sidecars:
         bits.append(f"{len(plan.sidecars)} diff sidecar(s) ({_mb(plan.sidecar_bytes)})")
+    if plan.left_reports:
+        bits.append(f"{plan.left_reports} agent report(s)")
     if not bits:
         return None
     out = [f"[tl] retention: {' and '.join(bits)} are past the {policy.raw_days}d "
@@ -642,11 +685,13 @@ def apply_retention(plan: RetentionPlan) -> PurgeOutcome:
     finally:
         if db is not None:
             db.close()
-    if reports:
+    if plan.events_dir is not None and plan.journal_dir is not None:
         from throughlog.forget import remove_reports
+        gone = _day_is_gone(plan.events_dir, plan.journal_dir)      # after the deletions
         out.reports_removed = remove_reports(
-            plan.events_dir.parent / "agent_drop" / "_processed",
-            lambda r: isinstance(r, dict) and str(r.get("event_id") or "") in reports,
+            _reports_folder(plan.events_dir),
+            lambda r: gone(r) or (isinstance(r, dict)
+                                  and str(r.get("event_id") or "") in reports),
             out.errors)
     for patch in plan.sidecars:
         try:

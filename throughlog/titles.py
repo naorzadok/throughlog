@@ -7,12 +7,13 @@ Two rules, both about windows that belong to no project in ``projects.json``:
 - In privacy mode they are never stored, and what was already stored is cleaned at once.
 
 ``clean`` covers every copy: the day files, the database with its temporary files, and
-the agent reports kept after reading. It changes events and never removes one, so hours
+the agent reports kept after reading, which are also taken through today's gate again,
+because older versions kept them as the agent sent them. It changes events and never removes one, so hours
 still add up, and it keeps every record at its old length: a day whose size changes counts
 as changed and would be written into the journal again. Journals already written are not
 changed, so a title in one of them stays; the controls say so.
 
-**When the project list cannot be read, or the file holds no list, nothing is cleaned**, because every title would
+**When the project list cannot be read, or the file holds no list, no title is cleaned**, because every title would
 look like one outside a project. The reason is kept in ``titles_status.json``, which the
 dashboard and the tray show. In privacy mode, though, new titles are then not stored at
 all: that mode promises less is kept, and a title once written cannot be unwritten.
@@ -33,6 +34,7 @@ from throughlog import config as cfgmod
 from throughlog import safejson, store
 from throughlog.categorize import title_rule
 from throughlog.privacy import titles
+from throughlog.privacy.gate import clean_report
 from throughlog.store import Database, StoreError
 from throughlog.waiting import Waiting
 
@@ -195,9 +197,14 @@ def _day_end(day: str) -> float | None:
         return None
 
 
+def _everything_inside(event_type: str, payload: Any) -> bool:
+    return True
+
+
 class _Cleaner:
-    def __init__(self, projects: list[dict[str, Any]], cutoff: float | None) -> None:
-        self.inside = title_rule(projects)
+    def __init__(self, projects: list[dict[str, Any]] | None, cutoff: float | None) -> None:
+        # Without a project list no title can be judged, so none is taken out.
+        self.inside = _everything_inside if projects is None else title_rule(projects)
         self.cutoff = cutoff        # None: every title, however new
         self.out = Outcome()
         self._seen: set[str] = set()
@@ -322,22 +329,30 @@ class _Cleaner:
     def reports(self, folder: Path) -> None:
         for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
             try:
-                arrived = path.stat().st_mtime
-                data = json.loads(path.read_text(encoding="utf-8"))
-                many = data if isinstance(data, list) else [data]
-                new = [(self.cleaned(r, arrived) if isinstance(r, dict) else None) or r
-                       for r in many]
-                if all(a is b for a, b in zip(new, many)):
-                    continue
-                tmp = path.with_suffix(".tmp")
-                tmp.write_text(json.dumps(new if isinstance(data, list) else new[0],
-                                          ensure_ascii=False), encoding="utf-8")
-                tmp.replace(path)
-                for a, b in zip(new, many):
-                    if a is not b:
-                        self._count(a)
-            except (OSError, ValueError):
-                self.out.problems.append("an agent report could not be read or changed")
+                self._report(path)
+            except FileNotFoundError:
+                pass
+            except Exception:           # noqa: BLE001 - one file, not the others
+                self.out.problems.append(
+                    f"the agent report {path.name} could not be read or changed")
+
+    def _report(self, path: Path) -> None:
+        seen = path.stat()
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        many = data if isinstance(data, list) else [data]
+        bare = [(self.cleaned(r, seen.st_mtime) if isinstance(r, dict) else None) or r
+                for r in many]
+        new = [clean_report(r) for r in bare]
+        if all(a is b for a, b in zip(new, many)):
+            return
+        tmp = path.with_suffix(".tmp")
+        tmp.write_bytes(json.dumps(new if isinstance(data, list) else new[0],
+                                   ensure_ascii=False).encode("utf-8", "replace"))
+        os.utime(tmp, ns=(seen.st_atime_ns, seen.st_mtime_ns))   # still when it arrived
+        tmp.replace(path)
+        for a, b in zip(bare, many):
+            if a is not b:
+                self._count(a)
 
 
 def _drop_leftovers(folder: Path, pattern: str) -> None:
@@ -388,8 +403,12 @@ def _clean(data_dir: Path, journal_dir: Path, now: datetime, everything: bool) -
         return Outcome()
     status = read_status(data_dir)
     projects = _tracked(status, journal_dir)
+    kept_reports = data_dir / "agent_drop" / "_processed"
     if projects is None:
-        out = Outcome(problems=["the project list (projects.json) could not be read"])
+        worker = _Cleaner(None, None)
+        worker.reports(kept_reports)        # a secret goes whatever the project list says
+        out = worker.out
+        out.problems.insert(0, "the project list (projects.json) could not be read")
         _save(data_dir, now, everything, out, unfinished=bool(status.get("unfinished")))
         return out
     seen = bool(projects)
@@ -407,9 +426,9 @@ def _clean(data_dir: Path, journal_dir: Path, now: datetime, everything: bool) -
     for path in sorted(events_dir.glob("*.jsonl")):
         if wanted(path.stem):
             worker.file(path)
-    worker.reports(data_dir / "agent_drop" / "_processed")
+    worker.reports(kept_reports)
     _drop_leftovers(events_dir, "*.jsonl.tmp")
-    _drop_leftovers(data_dir / "agent_drop" / "_processed", "*.tmp")
+    _drop_leftovers(kept_reports, "*.tmp")
 
     unfinished = False
     beside = store.database_beside(events_dir)

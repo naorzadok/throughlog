@@ -60,6 +60,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from throughlog import safejson, store
+from throughlog.sources.agent_ingest import ASIDE
 from throughlog.store import Database, DayRows, FileRow, Known, StoreError, referenced_diffs
 from throughlog.timeline import effective_dt
 from throughlog.waiting import Waiting
@@ -469,9 +470,10 @@ class ForgetPlan:
     # part of the day could not be searched.
     damaged: dict[str, int] = field(default_factory=dict)
     problem: str = ""               # why the database could not be searched
-    reports: int = 0                # agent reports kept as they were delivered
+    reports: int = 0                # agent reports kept after they were read
     report_samples: list[str] = field(default_factory=list)
     report_errors: list[str] = field(default_factory=list)
+    not_searched: list[Path] = field(default_factory=list)      # copies nobody looks into
 
     @property
     def is_empty(self) -> bool:
@@ -556,12 +558,20 @@ def plan_forget(events_dir: Path | str, criteria: Criteria, *,
         goes = _report_test(folder, criteria, ids, db)
         picked = [r for _, reports in _report_files(folder, plan.report_errors)
                   for r in reports if goes(r)]
+        plan.not_searched = _not_searched(root)
         plan.reports = len(picked)
         plan.report_samples = [_describe_report(r) for r in picked[:samples_per_day]]
     finally:
         if db is not None:
             db.close()
     return plan
+
+
+def _not_searched(root: Path) -> list[Path]:
+    """Files that may hold the same text and that this command never opens: report files
+    that could not be read."""
+    aside = root.parent / "agent_drop" / ASIDE
+    return sorted(p for p in aside.glob("*") if p.is_file())
 
 
 def _describe_report(report: dict[str, Any]) -> str:
@@ -614,6 +624,12 @@ def _unchecked_lines(plan: ForgetPlan) -> list[str]:
     out.extend(f"  warning: could not read {bad} — left untouched."
                for bad in plan.unreadable)
     out.extend(f"  warning: agent report {bad}" for bad in plan.report_errors)
+    if plan.not_searched:
+        out.append("  warning: these files are not searched. If one may hold the text, delete "
+                   "it yourself:")
+        out.extend(f"    {path}" for path in plan.not_searched[:20])
+        if len(plan.not_searched) > 20:
+            out.append(f"    and {len(plan.not_searched) - 20} more")
     if plan.problem:
         out.append(f"  warning: the database could not be searched: {plan.problem}")
     return out
@@ -639,8 +655,8 @@ def format_plan(plan: ForgetPlan, criteria: Criteria) -> str:
     for d in plan.emptied:
         out.append(f"  note: {d.date} would be emptied completely.")
     if plan.reports:
-        out.append(f"[tl] would remove {plan.reports} processed agent report(s), kept as "
-                   "they were delivered:")
+        out.append(f"[tl] would remove {plan.reports} processed agent report(s), kept after they "
+                   "were read:")
         out.extend(plan.report_samples)
         if plan.reports > len(plan.report_samples):
             out.append(f"    … and {plan.reports - len(plan.report_samples)} more")
@@ -730,12 +746,12 @@ def _reports_folder(events_dir: Path) -> Path:
 
 
 def _report_files(folder: Path, errors: list[str]) -> Iterator[tuple[Path, list[Any]]]:
-    """Agent reports are kept as they were delivered after they are read in, which is one
-    more copy of the same text."""
+    """Agent reports are kept after they are read in, which is one more copy of the same
+    text."""
     for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, RecursionError):
             errors.append(f"{path}: could not be checked; it is kept.")
             continue
         yield path, data if isinstance(data, list) else [data]

@@ -148,7 +148,9 @@ class NothingLeft(unittest.TestCase):
         ingest_drop_folder(self.bus, self.drop, archive=self.done)
         self.bus.close()
         self.assertEqual(bytes_holding(self.data, SECRET), [])
-        self.assertEqual(json.loads((self.done / "r.json").read_text("utf-8")), [good])
+        [kept] = json.loads((self.done / "r.json").read_text("utf-8"))   # as the gate left it
+        self.assertEqual((kept["payload"]["summary"], kept["ts_wall"], kept["source"]["identity"]),
+                         ("fine", good["ts_wall"], "agent:claude-code"))
 
     def test_text_that_names_no_folder_leaves_only_a_stub(self):
         self.drop_file(f"loose text about {SECRET}")

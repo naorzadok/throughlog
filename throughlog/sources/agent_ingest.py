@@ -24,16 +24,21 @@ get a vote. Before this split, a local hook was treated identically to a strange
 on the network, which quietly defeated the product's own agent-oversight goal.
 
 Nothing here calls an LLM. The live driver (the drop folder)
-lazily uses only the standard library.
+uses only the standard library.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 
+from throughlog.privacy import redactors
 from throughlog.privacy.gate import (FIRST_PARTY_KEY, REPORT_FOLDER_KEYS,
-                                     REPORTED_KEY)
+                                     REPORTED_KEY, clean_report)
 from throughlog.schema import (
     NormalizedEvent, Source, validate, now_iso,
     AGENT_REPORT, SCHEMA_VERSION,
@@ -113,6 +118,7 @@ def ingest_report(raw: dict, *, now: str | None = None,
     rec = dict(raw)
     rec.setdefault("schema_version", SCHEMA_VERSION)
     rec.pop("privacy", None)          # the gate stamps this; an agent cannot self-certify
+    rec.pop("attribution", None)      # worked out from the project list, never claimed
     rec["trust"] = "validated"        # provisional; we decide trust here, not the sender
 
     errors = validate(rec)
@@ -141,14 +147,115 @@ def ingest_report(raw: dict, *, now: str | None = None,
 
 # --------------------------------------------------------------------------- #
 # Live driver — the drop folder (no third-party deps).
+#
+# A file goes through three steps: it is claimed (renamed), its reports are stored, and a
+# gated copy of what was stored is kept in ``archive``. A stop between any two leaves the
+# claimed file, and the next pass reads it again. Nothing is stored twice then, because a
+# report without an id gets one that depends only on the file.
 # --------------------------------------------------------------------------- #
+CLAIMED = ".reading"                # added to the name of a file while it is being read
+ASIDE = "_unreadable"               # below the drop folder: files nobody could read
+GIVE_UP_SEC = 60.0                  # a file still being written is finished long before
+_ID_MAX = 200
+_clock = time.monotonic
+_failing: dict[str, float] = {}     # claimed files that could not be read, and since when
+
+
+def _own_id(raw: dict) -> bool:
+    """Whether the report's own id can be used. It is stored as it is, so it must not be
+    a place for a secret."""
+    eid = raw.get("event_id")
+    return isinstance(eid, str) and 0 < len(eid) <= _ID_MAX and not redactors.scrub(
+        eid, unknown=False)[1]
+
+
+def _ingest_file(emitter, path: Path, name: str, *, cfg: AgentIngestConfig | None,
+                 first_party: bool) -> tuple[int, list[dict], bool]:
+    """Offer every report in one file. Returns how many, the stored ones as the gate left
+    them, and whether the file held a list. Raises when the file, or a report in it, could
+    not be read; its other reports are stored all the same."""
+    stamp = path.stat().st_mtime_ns         # a claim does not change it
+    body = path.read_bytes()
+    # Some programs put a byte order mark first, Windows PowerShell among them.
+    data = json.loads(body.decode("utf-8-sig"))
+    reports = data if isinstance(data, list) else [data]
+    kept: list[dict] = []
+    failed: Exception | None = None
+    for n, raw in enumerate(reports):
+        raw = raw if isinstance(raw, dict) else {}
+        try:
+            ev = ingest_report(raw, cfg=cfg, first_party=first_party)
+            if ev.trust == "rejected" or not _own_id(raw):
+                ev.event_id = hashlib.sha256(
+                    f"{name}|{stamp}|{n}|".encode("utf-8", "replace") + body).hexdigest()[:32]
+            # A malformed report that names no folder leaves only its stub.
+            placed = ev.payload.get(REPORTED_KEY)
+            if emitter.emit(ev) is not False and placed:
+                kept.append(clean_report(ev.to_dict()))
+        except Exception as exc:            # noqa: BLE001 - one report, not the others
+            failed = exc
+    if failed is not None:
+        raise failed
+    return len(reports), kept, isinstance(data, list)
+
+
+def _keep(archive: Path, name: str, kept: list[dict], many: bool) -> None:
+    tmp = archive / f"{name}.tmp"
+    tmp.write_bytes(json.dumps(kept if many else kept[0],
+                               ensure_ascii=False).encode("utf-8", "replace"))
+    tmp.replace(archive / name)
+
+
+def _unreadable(emitter, name: str) -> None:
+    emitter.emit(_rejected_stub({"source": {"identity": name}},
+                                ["unreadable_report_file"], now_iso()))
+
+
+def _set_aside(folder: Path, path: Path, name: str) -> bool:
+    """Move a file nobody could read out of the way. It is kept, because it may be the
+    only copy of a report."""
+    aside = folder / ASIDE
+    try:
+        aside.mkdir(exist_ok=True)
+        target, n = aside / name, 1
+        while target.exists():
+            n += 1
+            target = aside / f"{Path(name).stem} {n}.json"
+        path.rename(target)
+    except OSError:
+        return False                        # in use: the next pass tries again
+    return True
+
+
+def _take(emitter, folder: Path, path: Path, name: str, archive: Path, *,
+          cfg: AgentIngestConfig | None, first_party: bool) -> int:
+    """Read one claimed file and put it where it belongs."""
+    try:
+        count, kept, many = _ingest_file(emitter, path, name, cfg=cfg, first_party=first_party)
+        if kept:
+            _keep(archive, name, kept, many)
+        path.unlink()
+        _failing.pop(str(path), None)
+        return count
+    except Exception:                       # noqa: BLE001 - the other files go on
+        since = _failing.setdefault(str(path), _clock())
+        if _clock() - since < GIVE_UP_SEC or not _set_aside(folder, path, name):
+            return 0
+        del _failing[str(path)]
+        _unreadable(emitter, name)
+        return 1
+
+
 def ingest_drop_folder(emitter, folder, *, cfg: AgentIngestConfig | None = None,
                        archive=None, first_party: bool = True) -> int:
     """Ingest every *.json report file in ``folder`` through the gate/bus. Each
     file may hold one report object or a list of them. Returns the count offered.
 
     The delivered file holds text that never went through the gate, so ``archive``
-    receives only the reports that were stored. The rest is deleted with the file.
+    receives only the reports that were stored, in the form the gate gave them. The
+    delivered file is then deleted. A file that is locked, or not finished yet, is tried
+    again on each pass and never holds up the others; one that stays unreadable for
+    ``GIVE_UP_SEC`` is recorded once and moved to ``_unreadable/``.
 
     ``first_party`` defaults to True because that is what this function *is*: a
     local filesystem folder, writable only by processes already running as this
@@ -156,40 +263,29 @@ def ingest_drop_folder(emitter, folder, *, cfg: AgentIngestConfig | None = None,
     a parameter, not a constant, because the drop folder is configurable and a user
     who points it at a network share has changed the transport; pass False there.
     """
-    import json
-    from pathlib import Path
-
     folder = Path(folder)
     count = 0
-    for f in sorted(folder.glob("*.json")):
+    if archive is None:
+        for f in sorted(folder.glob("*.json")):
+            try:
+                count += _ingest_file(emitter, f, f.name, cfg=cfg, first_party=first_party)[0]
+            except Exception:               # noqa: BLE001 - the other files go on
+                _unreadable(emitter, f.name)
+                count += 1
+        return count
+    todo = [(f, f.name.removesuffix(CLAIMED)) for f in folder.glob("*.json" + CLAIMED)]
+    for f in folder.glob("*.json"):
+        claimed = f.with_name(f.name + CLAIMED)
         try:
-            data = json.loads(f.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
-            emitter.emit(_rejected_stub({"source": {"identity": f.name}},
-                                        ["unreadable_report_file"], now_iso()))
-            count += 1
+            if claimed.exists():            # an earlier one of that name comes first
+                continue
+            f.rename(claimed)
+        except OSError:                     # in use, or its writer has not finished
             continue
-        reports = data if isinstance(data, list) else [data]
-        kept = []
-        for raw in reports:
-            ev = ingest_report(raw if isinstance(raw, dict) else {}, cfg=cfg,
-                               first_party=first_party)
-            # A malformed report that names no folder leaves only its stub.
-            placed = ev.payload.get(REPORTED_KEY)
-            if emitter.emit(ev) is not False and placed:
-                kept.append(raw)
-            count += 1
-        if archive is None:
-            continue
-        if not kept:
-            f.unlink()
-        elif len(kept) == len(reports):
-            f.replace(Path(archive) / f.name)
-        else:
-            tmp = Path(archive) / f"{f.name}.tmp"
-            tmp.write_text(json.dumps(kept, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(Path(archive) / f.name)
-            f.unlink()
+        todo.append((claimed, f.name))
+    for f, name in sorted(todo, key=lambda item: item[1]):
+        count += _take(emitter, folder, f, name, Path(archive), cfg=cfg,
+                       first_party=first_party)
     return count
 
 
@@ -200,13 +296,12 @@ def watch_drop_folder_live(emitter, folder, *, stop=None, interval_sec: float = 
     is set or KeyboardInterrupt. Each pass ingests and (if ``archive`` is given)
     moves processed report files. A single bad pass never kills the loop."""
     import threading
-    from pathlib import Path as _P
 
     stop = stop or threading.Event()
-    folder = _P(folder)
+    folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     if archive is not None:
-        _P(archive).mkdir(parents=True, exist_ok=True)
+        Path(archive).mkdir(parents=True, exist_ok=True)
     try:
         while not stop.is_set():
             try:
