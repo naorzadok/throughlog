@@ -1,9 +1,9 @@
-"""``tl hook`` — safe, idempotent installer for AI-agent drop-in hooks.
+"""``tl hook`` — safe, idempotent installer for the Claude Code drop-in hook.
 
-Wires ``integrations/claude_code/tl_hook.py`` / ``integrations/cursor/tl_hook.py``
-into the host tool's own settings file, without disturbing any hooks the user
-already has configured for something else. Same pure-builder / thin-driver split
-as :mod:`throughlog.deploy` (used there for autostart/schedule):
+Wires ``integrations/claude_code/tl_hook.py`` into Claude Code's own settings file,
+without disturbing any hooks the user already has configured for something else.
+Same pure-builder / thin-driver split as :mod:`throughlog.deploy` (used there for
+autostart/schedule):
 
   * ``merge_*`` / ``strip_*`` are pure functions over a settings dict — install or
     remove *only* the entries whose ``command`` mentions ``tl_hook.py`` (our
@@ -11,17 +11,14 @@ as :mod:`throughlog.deploy` (used there for autostart/schedule):
     Re-running install after the repo moves replaces the stale command instead of
     duplicating it (idempotent).
   * ``install_hook`` / ``uninstall_hook`` / ``hook_status`` are the thin drivers:
-    resolve the settings path for ``scope`` (``user`` -> ``~/.claude/settings.json``
-    / ``~/.cursor/hooks.json``, ``project`` -> the repo's ``.claude/``/``.cursor/``),
-    read (missing -> ``{}``, unreadable -> refuse and leave it alone), call the pure
-    function, write atomically (both through ``safejson``).
+    resolve the settings path for ``scope`` (``user`` -> under ``~``, ``project``
+    -> under the repo), read (missing -> ``{}``, unreadable -> refuse and leave it
+    alone), call the pure function, write atomically (both through ``safejson``).
 
-Claude Code's shape is nested (``{"hooks": {EVENT: [{"matcher"?, "hooks": [...]}]}}``);
-Cursor's is flat (``{"version": 1, "hooks": {EVENT: [{"command", "matcher"?}]}}``) —
-genuinely different enough that each tool gets its own merge/strip pair, dispatched
-through a small registry.
+A Cursor hook is no longer installed. One installed by an earlier version runs a
+script that is gone, so finding and removing it (``status`` / ``disable``) stays.
 
-    python -m throughlog.cli hook enable  claude-code|cursor [--scope user|project]
+    python -m throughlog.cli hook enable  claude-code [--scope user|project]
     python -m throughlog.cli hook disable claude-code|cursor [--scope user|project]
     python -m throughlog.cli hook status  claude-code|cursor [--scope user|project]
 """
@@ -39,11 +36,11 @@ from throughlog import deploy, safejson
 # a stale prior path instead of duplicating, and strip only ever touches ours.
 _MARKER = "tl_hook.py"
 
-TOOLS = ("claude-code", "cursor")
+TOOLS = ("claude-code",)           # a hook can be installed for these
+RETIRED_TOOLS = ("cursor",)        # an old hook can only be found and removed
 
 _SCRIPT_REL = {
     "claude-code": Path("claude_code") / "tl_hook.py",
-    "cursor": Path("cursor") / "tl_hook.py",
 }
 
 _SETTINGS_REL = {
@@ -119,26 +116,10 @@ def _cc_installed(settings: dict[str, Any]) -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# Cursor — flat shape
+# Cursor — flat shape, removal only
 # --------------------------------------------------------------------------- #
 def _cur_is_ours(entry: dict[str, Any]) -> bool:
     return _MARKER in (entry.get("command") or "")
-
-
-def merge_cursor(settings: dict[str, Any], command: str) -> dict[str, Any]:
-    """Install afterFileEdit + stop entries running ``command`` (no matcher
-    needed — afterFileEdit already only fires for file edits)."""
-    out = dict(settings)
-    out.setdefault("version", 1)
-    hooks: dict[str, Any] = dict(out.get("hooks") or {})
-
-    for event in ("afterFileEdit", "stop"):
-        kept = [e for e in (hooks.get(event) or []) if not _cur_is_ours(e)]
-        kept.append({"command": command})
-        hooks[event] = kept
-
-    out["hooks"] = hooks
-    return out
 
 
 def strip_cursor(settings: dict[str, Any]) -> dict[str, Any]:
@@ -168,7 +149,7 @@ def _cur_installed(settings: dict[str, Any]) -> bool:
 # --------------------------------------------------------------------------- #
 # Registry + thin drivers
 # --------------------------------------------------------------------------- #
-_MERGE = {"claude-code": merge_claude_code, "cursor": merge_cursor}
+_MERGE = {"claude-code": merge_claude_code}
 _STRIP = {"claude-code": strip_claude_code, "cursor": strip_cursor}
 _INSTALLED = {"claude-code": _cc_installed, "cursor": _cur_installed}
 
@@ -206,10 +187,17 @@ def is_installed(tool: str, path: Path) -> bool:
         return False
 
 
+def _unknown(tool: str, choices: Any) -> str:
+    return f"unknown tool {tool!r} — choose one of {', '.join(choices)}"
+
+
 def install_hook(tool: str, *, scope: str = "user",
                  python: str | None = None) -> tuple[bool, str]:
+    if tool in RETIRED_TOOLS:
+        return False, (f"{tool} hooks are no longer installed. "
+                       f"`tl hook disable {tool}` removes one installed earlier.")
     if tool not in TOOLS:
-        return False, f"unknown tool {tool!r} — choose one of {', '.join(TOOLS)}"
+        return False, _unknown(tool, TOOLS)
     path = settings_path(tool, scope=scope)
     refused = _rewrite(path, lambda cur: _MERGE[tool](cur, hook_command(tool, python=python)))
     if refused:
@@ -218,8 +206,8 @@ def install_hook(tool: str, *, scope: str = "user",
 
 
 def uninstall_hook(tool: str, *, scope: str = "user") -> tuple[bool, str]:
-    if tool not in TOOLS:
-        return False, f"unknown tool {tool!r} — choose one of {', '.join(TOOLS)}"
+    if tool not in _STRIP:
+        return False, _unknown(tool, _STRIP)
     path = settings_path(tool, scope=scope)
     if not path.exists():
         return True, f"{tool} hook was not installed ({path} not found)."
@@ -230,8 +218,8 @@ def uninstall_hook(tool: str, *, scope: str = "user") -> tuple[bool, str]:
 
 
 def hook_status(tool: str, *, scope: str = "user") -> tuple[bool, str]:
-    if tool not in TOOLS:
-        return False, f"unknown tool {tool!r} — choose one of {', '.join(TOOLS)}"
+    if tool not in _INSTALLED:
+        return False, _unknown(tool, _INSTALLED)
     path = settings_path(tool, scope=scope)
     if not path.exists():
         return False, f"not installed ({path} not found)."
@@ -240,5 +228,8 @@ def hook_status(tool: str, *, scope: str = "user") -> tuple[bool, str]:
     except safejson.UnreadableFile as exc:
         return False, str(exc)
     installed = is_installed(tool, path)
-    return installed, (f"installed at {path}" if installed
-                       else f"not installed ({path} has no {tool} hook entry)")
+    if not installed:
+        return False, f"not installed ({path} has no {tool} hook entry)"
+    stale = (f" — no longer used; `tl hook disable {tool}` removes it"
+             if tool in RETIRED_TOOLS else "")
+    return True, f"installed at {path}{stale}"

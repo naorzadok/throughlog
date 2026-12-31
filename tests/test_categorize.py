@@ -107,7 +107,10 @@ class SignalStack(unittest.TestCase):
 
 # --------------------------------------------------------------------------- #
 class FakeClient:
-    """Stands in for LLMClient: returns a canned reply or raises."""
+    """Stands in for LLMClient: returns a canned reply or raises. On this computer, so it
+    may get events of no project (``test_cloud_limits`` has the cloud side)."""
+    leaves_computer = False
+
     def __init__(self, reply):
         self.reply = reply
         self.calls = 0

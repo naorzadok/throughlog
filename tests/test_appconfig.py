@@ -45,10 +45,10 @@ class UpdateConfig(unittest.TestCase):
     def test_privacy_booleans_and_ints(self):
         with tempfile.TemporaryDirectory() as d:
             cfgp = Path(d) / "config.json"
-            appconfig.update_privacy({"capture_diffs": True, "diff_max_lines": 200},
+            appconfig.update_privacy({"diff_digest": True, "diff_max_lines": 200},
                                      config_path=cfgp)
             out = json.loads(cfgp.read_text(encoding="utf-8"))
-            self.assertIs(out["privacy"]["capture_diffs"], True)
+            self.assertIs(out["privacy"]["diff_digest"], True)
             self.assertEqual(out["privacy"]["diff_max_lines"], 200)
 
     def test_privacy_writes_the_denylist_knobs(self):
@@ -305,6 +305,25 @@ class AllowlistDelta(unittest.TestCase):
             pjson.write_text(json.dumps({"projects": [
                 {"id": "r", "signals": {"paths": [str(repo)]}}]}), encoding="utf-8")
             self.assertEqual(appconfig.allowlist_delta(repo, projects_path=pjson), [])
+
+    def test_folder_tracked_under_another_name_is_the_same_folder(self):
+        # A junction here; a Windows short name (RUNNER~1) resolves the same way.
+        with tempfile.TemporaryDirectory() as d:
+            real, other = Path(d) / "real", Path(d) / "other"
+            (real / "repo").mkdir(parents=True)
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(real), str(other))
+            else:
+                other.symlink_to(real, target_is_directory=True)
+            pjson = Path(d) / "projects.json"
+            for tracked, asked in ((other, real), (real, other)):
+                pjson.write_text(json.dumps({"projects": [
+                    {"id": "r", "signals": {"paths": [str(tracked / "repo")]}}]}), encoding="utf-8")
+                self.assertEqual(
+                    appconfig.allowlist_delta(asked / "repo", projects_path=pjson), [])
+                with self.assertRaises(ValueError):
+                    appconfig.add_project(asked / "repo", projects_path=pjson)
 
 
 if __name__ == "__main__":

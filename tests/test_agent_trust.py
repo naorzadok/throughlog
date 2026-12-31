@@ -17,6 +17,7 @@ import os
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -26,6 +27,7 @@ from throughlog.privacy.allowlist import Allowlist
 from throughlog.privacy.gate import FIRST_PARTY_KEY, gate
 from throughlog.schema import AGENT_REPORT, NormalizedEvent, SCHEMA_VERSION
 from throughlog.sources.agent_ingest import ingest_drop_folder, ingest_report
+from throughlog.store import DB_NAME, Database
 
 NOW = "2026-06-21T12:00:00+03:00"
 
@@ -40,11 +42,12 @@ DIFF = (
     "+    return True\n"
 )
 
+REPO = os.path.join(os.sep, "repo")
 CAPTURE_ON = dp.DiffPolicy(diff_digest=True, commit_body=True)
 
 
 def _report(**payload_extra) -> dict:
-    payload = {"summary": "tightened the local-endpoint check",
+    payload = {"summary": "tightened the local-endpoint check", "repo": REPO,
                "body": "Reject a non-loopback local_endpoint at resolution time.",
                "diff": DIFF}
     payload.update(payload_extra)
@@ -58,7 +61,7 @@ def _report(**payload_extra) -> dict:
 
 
 def _gated(raw: dict, *, first_party: bool, policy=CAPTURE_ON) -> NormalizedEvent:
-    out = gate(ingest_report(raw, now=NOW, first_party=first_party), Allowlist([]), policy)
+    out = gate(ingest_report(raw, now=NOW, first_party=first_party), Allowlist([REPO]), policy)
     assert isinstance(out, NormalizedEvent), out
     return out
 
@@ -132,15 +135,15 @@ class SendersCannotPromoteThemselves(unittest.TestCase):
         })
         self.assertEqual(ev.payload, {"summary": "ok"})
 
-    def test_an_injected_diff_clean_cannot_mint_a_sidecar(self):
-        # The same barrier, at the consequence that made it worth adding: the bus
-        # writes `_diff_clean` to disk verbatim, having trusted the gate to scrub it.
+    def test_an_injected_transient_never_reaches_disk(self):
         d = tempfile.mkdtemp()
-        diffs = os.path.join(d, "diffs")
-        bus = EventBus(os.path.join(d, "events"), Allowlist([]), diffs_dir=diffs)
+        bus = EventBus(Allowlist([REPO]),
+                       store=Database(os.path.join(d, DB_NAME)))
         bus.emit(ingest_report(_report(_diff_clean="AKIA1234567890ABCDEF"), now=NOW))
         bus.close()
-        self.assertFalse(os.path.isdir(diffs) and os.listdir(diffs))
+        written = b"".join(p.read_bytes() for p in Path(d).rglob("*") if p.is_file())
+        self.assertIn(b"AGENT_REPORT", written)
+        self.assertNotIn(b"AKIA1234567890ABCDEF", written)
 
     def test_the_marker_is_consumed_and_never_persisted(self):
         out = _gated(_report(), first_party=True)

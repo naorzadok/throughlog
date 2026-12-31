@@ -28,7 +28,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
-from throughlog.store import read_day
+from throughlog.store import captured_days, read_captured
+from throughlog.timeline import save_count
 
 # Plain-English gloss per payload key. Anything unlisted still gets counted and
 # shown — an unexplained key is far better than a silently omitted one.
@@ -55,7 +56,7 @@ KEY_MEANING: dict[str, str] = {
     "action": "created / modified / deleted",
     "actor": "human or agent",
     "diff_digest": "what changed structurally: file, +N/-M, symbol names — never a code line",
-    "diff_ref": "sha256 pointer to a scrubbed diff sidecar (not the diff)",
+    "diff_ref": "pointer to a diff file stored by an earlier version",
     "diff_lines": "how many diff lines were kept (a count, not the diff)",
     "diff_truncated": "whether the kept diff hit its size cap",
     "repo": "repository path",
@@ -66,10 +67,10 @@ KEY_MEANING: dict[str, str] = {
     "author": "commit author",
     "sha": "commit hash",
     "note": "narration you typed yourself",
-    "kind": "what kind of thing it was (e.g. clipboard content type)",
-    "length": "size of the clipboard content (not the content)",
-    "preview": "capped, scrubbed clipboard excerpt — only for copies made inside a tracked project",
-    "host": "app the clipboard copy came from",
+    "kind": "what kind of thing it was (older clipboard events)",
+    "length": "size of copied text, from older clipboard events",
+    "preview": "scrubbed clipboard excerpt stored by an earlier version",
+    "host": "site named in an older clipboard event",
     "cmdline": "command line of a long-running process (scrubbed)",
     "cpu_pct": "CPU use of a long-running process",
     "cpu_peak": "peak CPU use of a long-running process",
@@ -78,6 +79,10 @@ KEY_MEANING: dict[str, str] = {
     "command": "a command you ran in a tracked project folder (scrubbed)",
     "cwd": "the directory a command ran in, inside a tracked project only",
     "shell": "which shell started the command",
+    "saves": "how many times the file was saved in that stretch (a count)",
+    "actions": "how many of those saves changed, created or deleted it (counts)",
+    "until": "when that stretch of saves ended",
+    "folder": "whether this is a count for a whole folder of build output",
     "repeats": "how many times the same command repeated (a count)",
     "summary": "an AI agent's own summary of what it did",
     "tool": "which agent/tool reported, or the tool a command invoked",
@@ -113,35 +118,37 @@ def observe(events: Iterable[dict], inv: Inventory | None = None) -> Inventory:
     for ev in events:
         if not isinstance(ev, dict):
             continue
-        inv.events += 1
+        payload = ev.get("payload") or {}
+        # A stretch of file saves comes back from the store as one event with a count.
+        n = save_count(payload) if isinstance(payload, dict) else 1
+        inv.events += n
         etype = str(ev.get("type", "?"))
-        inv.types[etype] = inv.types.get(etype, 0) + 1
+        inv.types[etype] = inv.types.get(etype, 0) + n
         day = str(ev.get("ts_wall", ""))[:10]
         if day:
             inv.days.add(day)
         for r in (ev.get("privacy") or {}).get("redactions", []) or []:
             inv.redactions[str(r)] = inv.redactions.get(str(r), 0) + 1
         per_type = inv.keys.setdefault(etype, {})
-        payload = ev.get("payload") or {}
         if not isinstance(payload, dict):
             continue
         for key, value in payload.items():
             if value is None or value == "" or value == [] or value == {}:
                 continue                    # a key present but empty is not collection
             k = str(key)
-            per_type[k] = per_type.get(k, 0) + 1
+            per_type[k] = per_type.get(k, 0) + n
             if k in SHOULD_NEVER_PERSIST:
-                inv.unexpected[k] = inv.unexpected.get(k, 0) + 1
+                inv.unexpected[k] = inv.unexpected.get(k, 0) + n
     return inv
 
 
 def scan_events(paths: Iterable[Path | str], inv: Inventory | None = None) -> Inventory:
-    """Fold one or more JSONL day files. Unreadable files and unparseable lines are
+    """Fold one or more captured days. Unreadable days and unparseable records are
     skipped — an inventory that crashes on a bad line tells you nothing at all."""
     inv = inv if inv is not None else Inventory()
     for path in paths:
         try:
-            rows, _ = read_day(path)
+            rows, _ = read_captured(path)
         except OSError:
             continue
         observe(rows, inv)
@@ -149,11 +156,8 @@ def scan_events(paths: Iterable[Path | str], inv: Inventory | None = None) -> In
 
 
 def scan_events_dir(events_dir: Path | str, *, limit_days: int | None = None) -> Inventory:
-    """Inventory the most recent ``limit_days`` day files (all of them by default)."""
-    root = Path(events_dir)
-    if not root.is_dir():
-        return Inventory()
-    files = sorted(root.glob("*.jsonl"))
+    """Inventory the most recent ``limit_days`` captured days (all of them by default)."""
+    files = captured_days(events_dir)
     if limit_days:
         files = files[-limit_days:]
     return scan_events(files)

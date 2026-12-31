@@ -1,16 +1,30 @@
+import contextlib
+import io
+import json
 import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from throughlog import hooks
+from throughlog import cli, hooks
 
 
 CMD = 'python "C:/repo/integrations/claude_code/tl_hook.py"'
 CMD2 = 'python "C:/repo2/integrations/claude_code/tl_hook.py"'
 CUR_CMD = 'python "C:/repo/integrations/cursor/tl_hook.py"'
-CUR_CMD2 = 'python "C:/repo2/integrations/cursor/tl_hook.py"'
+
+
+def _old_cursor_settings() -> dict:
+    """What an earlier version wrote to ``~/.cursor/hooks.json``, beside a hook of the
+    user's own."""
+    return {"version": 1, "hooks": {
+        "beforeSubmitPrompt": [{"command": "other.py"}],
+        "afterFileEdit": [{"command": CUR_CMD}],
+        "stop": [{"command": CUR_CMD}]}}
 
 
 class MergeClaudeCode(unittest.TestCase):
@@ -22,7 +36,7 @@ class MergeClaudeCode(unittest.TestCase):
                 "PreToolUse": [
                     {"matcher": "Edit|Write|MultiEdit",
                      "hooks": [{"type": "command",
-                                "command": "python3 C:/Users/naorz/.claude/hooks/security_reminder_hook.py"}]}
+                                "command": "python3 C:/Users/dev/.claude/hooks/security_reminder_hook.py"}]}
                 ]
             },
         }
@@ -60,7 +74,7 @@ class StripClaudeCode(unittest.TestCase):
                 "PreToolUse": [
                     {"matcher": "Edit|Write|MultiEdit",
                      "hooks": [{"type": "command",
-                                "command": "python3 C:/Users/naorz/.claude/hooks/security_reminder_hook.py"}]}
+                                "command": "python3 C:/Users/dev/.claude/hooks/security_reminder_hook.py"}]}
                 ]
             },
         }
@@ -84,45 +98,54 @@ class StripClaudeCode(unittest.TestCase):
         self.assertIn("PreToolUse", out["hooks"])
 
 
-class MergeCursor(unittest.TestCase):
-    def test_installs_afterfileedit_and_stop(self):
-        out = hooks.merge_cursor({}, CUR_CMD)
-        self.assertEqual(out["version"], 1)
-        self.assertEqual(out["hooks"]["afterFileEdit"], [{"command": CUR_CMD}])
-        self.assertEqual(out["hooks"]["stop"], [{"command": CUR_CMD}])
+class OldCursorHook(unittest.TestCase):
+    """Cursor hooks are no longer installed; one installed earlier can still be found
+    and removed."""
 
-    def test_preserves_unrelated_event_and_version(self):
-        settings = {"version": 1, "hooks": {"beforeSubmitPrompt": [{"command": "other.py"}]}}
-        out = hooks.merge_cursor(settings, CUR_CMD)
-        self.assertEqual(out["hooks"]["beforeSubmitPrompt"], [{"command": "other.py"}])
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        patch = mock.patch.object(hooks.Path, "home", return_value=self.home)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.path = self.home / ".cursor" / "hooks.json"
 
-    def test_idempotent_no_duplicates(self):
-        out = hooks.merge_cursor({}, CUR_CMD)
-        out = hooks.merge_cursor(out, CUR_CMD)
-        self.assertEqual(len(out["hooks"]["afterFileEdit"]), 1)
-        self.assertEqual(len(out["hooks"]["stop"]), 1)
+    def _write_old(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(json.dumps(_old_cursor_settings()), encoding="utf-8")
 
-    def test_replaces_stale_command_path(self):
-        out = hooks.merge_cursor({}, CUR_CMD)
-        out = hooks.merge_cursor(out, CUR_CMD2)
-        self.assertEqual(out["hooks"]["afterFileEdit"], [{"command": CUR_CMD2}])
-        self.assertEqual(out["hooks"]["stop"], [{"command": CUR_CMD2}])
+    def _tl(self, *argv) -> tuple[int, str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli.main(list(argv))
+        return code, out.getvalue()
 
+    def test_disable_removes_only_ours(self):
+        self._write_old()
+        code, _ = self._tl("hook", "disable", "cursor")
+        self.assertEqual(code, 0)
+        left = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(left, {"version": 1,
+                                "hooks": {"beforeSubmitPrompt": [{"command": "other.py"}]}})
 
-class StripCursor(unittest.TestCase):
-    def test_removes_only_ours(self):
-        settings = {"version": 1, "hooks": {"beforeSubmitPrompt": [{"command": "other.py"}]}}
-        merged = hooks.merge_cursor(settings, CUR_CMD)
-        out = hooks.strip_cursor(merged)
-        self.assertEqual(out["hooks"]["beforeSubmitPrompt"], [{"command": "other.py"}])
-        self.assertNotIn("afterFileEdit", out["hooks"])
-        self.assertNotIn("stop", out["hooks"])
+    def test_strip_drops_an_emptied_hooks_key(self):
+        only_ours = {"version": 1, "hooks": {"stop": [{"command": CUR_CMD}]}}
+        self.assertEqual(hooks.strip_cursor(only_ours), {"version": 1})
 
-    def test_drops_hooks_key_when_empty(self):
-        out = hooks.merge_cursor({}, CUR_CMD)
-        out = hooks.strip_cursor(out)
-        self.assertNotIn("hooks", out)
-        self.assertEqual(out["version"], 1)
+    def test_status_still_finds_it_and_says_how_to_remove_it(self):
+        self._write_old()
+        code, out = self._tl("hook", "status", "cursor")
+        self.assertEqual(code, 0)
+        self.assertIn("installed at", out)
+        self.assertIn("tl hook disable cursor", out)
+
+    def test_enable_is_refused_and_writes_nothing(self):
+        code, out = self._tl("hook", "enable", "cursor")
+        self.assertEqual(code, 1)
+        self.assertIn("no longer", out)
+        self.assertFalse(self.path.exists())
+        self.assertNotIn("cursor", hooks.TOOLS)
 
 
 class Installed(unittest.TestCase):
@@ -134,9 +157,9 @@ class Installed(unittest.TestCase):
 
     def test_cursor_installed_flag(self):
         self.assertFalse(hooks._cur_installed({}))
-        merged = hooks.merge_cursor({}, CUR_CMD)
-        self.assertTrue(hooks._cur_installed(merged))
-        self.assertFalse(hooks._cur_installed(hooks.strip_cursor(merged)))
+        old = _old_cursor_settings()
+        self.assertTrue(hooks._cur_installed(old))
+        self.assertFalse(hooks._cur_installed(hooks.strip_cursor(old)))
 
 
 class HookCommand(unittest.TestCase):
@@ -146,17 +169,14 @@ class HookCommand(unittest.TestCase):
         self.assertIn("tl_hook.py", cmd)
 
     def test_no_quotes_needed_for_simple_paths(self):
-        cmd = hooks.hook_command("cursor", python="python")
+        with mock.patch.object(hooks.cfgmod, "BASE_DIR", Path("repo")):
+            cmd = hooks.hook_command("claude-code", python="python")
         self.assertTrue(cmd.startswith("python "))
         self.assertNotIn('"', cmd)
 
-    def test_selects_right_script_per_tool(self):
-        cc = hooks.hook_command("claude-code", python="python")
-        cur = hooks.hook_command("cursor", python="python")
-        self.assertIn(str(hooks._SCRIPT_REL["claude-code"]).replace("\\", "/"),
-                     cc.replace("\\", "/"))
-        self.assertIn(str(hooks._SCRIPT_REL["cursor"]).replace("\\", "/"),
-                     cur.replace("\\", "/"))
+    def test_runs_the_claude_code_script(self):
+        cmd = hooks.hook_command("claude-code", python="python")
+        self.assertIn("integrations/claude_code/tl_hook.py", cmd.replace("\\", "/"))
 
 
 if __name__ == "__main__":

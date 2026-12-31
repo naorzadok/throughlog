@@ -10,7 +10,7 @@ of them:
 
   * agent hooks   -> :func:`throughlog.hooks.install_hook`
   * project scan  -> :func:`throughlog.onboard.init_registry`  (widens the allowlist)
-  * LLM key       -> :func:`throughlog.appconfig.update_llm`    (write-only)
+  * LLM key       -> :func:`throughlog.appconfig.save_key`      (write-only)
   * nightly       -> :func:`throughlog.appconfig.update_schedule` (no-admin in-app)
   * capture@logon -> :func:`throughlog.deploy.enable_autostart`
   * start the app -> ``tl up``
@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from throughlog import config as cfgmod
-from throughlog import deploy, hooks
+from throughlog import deploy, diskcrypt, hooks
 
 
 # --------------------------------------------------------------------------- #
@@ -43,13 +43,14 @@ from throughlog import deploy, hooks
 class SetupState:
     """A read-only snapshot of what is / isn't set up on this machine."""
     platform: str
-    agent_tools: tuple[str, ...]              # present among hooks.TOOLS (~/.claude, ~/.cursor)
+    agent_tools: tuple[str, ...]              # present among hooks.TOOLS (~/.claude)
     hooks_installed: dict[str, bool]          # tool -> our hook already wired in?
     project_count: int                        # real projects.json entries (0 = example fallback)
     key_set: bool
     nightly_at: str | None
     autostart_on: bool
     capture_live: bool
+    disk_encryption: str = diskcrypt.UNKNOWN  # of the drive holding the data folder
 
 
 def _tool_settings_path(home: Path, tool: str) -> Path:
@@ -62,7 +63,8 @@ def _tool_settings_path(home: Path, tool: str) -> Path:
 def detect_state(*, home: Path | None = None, cfg: dict[str, Any] | None = None,
                  base_dir: Path | None = None, data: Path | None = None,
                  autostart_probe: Callable[[], bool] | None = None,
-                 capture_probe: Callable[[], bool] | None = None) -> SetupState:
+                 capture_probe: Callable[[], bool] | None = None,
+                 disk_probe: Callable[[str], int | None] | None = None) -> SetupState:
     """Compose the reused detectors into one snapshot. Every OS-touching input is
     injectable so the whole thing runs offline in a test with a fake home dir."""
     home = home or Path.home()
@@ -84,8 +86,8 @@ def detect_state(*, home: Path | None = None, cfg: dict[str, Any] | None = None,
     from throughlog import appconfig
     if autostart_probe is None:
         autostart_probe = lambda: deploy.task_status(deploy.CAPTURE_TASK)[0]
+    data_dir = data or cfgmod.data_dir(cfg)
     if capture_probe is None:
-        data_dir = data or cfgmod.data_dir(cfg)
         def capture_probe() -> bool:  # lazy: importing server pulls http.server
             from throughlog.server import capture_is_live
             return capture_is_live(data_dir)
@@ -99,6 +101,7 @@ def detect_state(*, home: Path | None = None, cfg: dict[str, Any] | None = None,
         nightly_at=appconfig.nightly_time(cfg),
         autostart_on=_safe(autostart_probe),
         capture_live=_safe(capture_probe),
+        disk_encryption=diskcrypt.protection(data_dir, probe=disk_probe),
     )
 
 
@@ -131,7 +134,7 @@ _KEY_WHY = ("Enables the narrative journal — the overview, detailed entries, a
             "executive summary. Without a key ThroughLog still runs fully "
             "deterministically (archive + timeline); it just skips the prose. "
             "Prefer to keep everything on-machine? Skip the key and run a local model "
-            "instead (`tl local pull` + `tl local serve --use`, or point it at Ollama) "
+            "instead (install and run one, e.g. Ollama, set llm.local_model to its name) "
             "and set llm.mode=\"local\" — no key, and prompts are refused any destination "
             "off this machine. Expect minutes per call on a CPU, so it suits the nightly "
             "run better than interactive use. See Settings → Local model.")
@@ -142,7 +145,7 @@ def plan_steps(state: SetupState) -> list[Step]:
     exactly what ``tl setup --plan`` prints and what ``cmd_setup`` walks."""
     steps: list[Step] = []
 
-    # 1. Agent hooks — one step per detected tool (Claude Code / Cursor).
+    # 1. Agent hooks — one step per detected tool.
     if state.agent_tools:
         for tool in state.agent_tools:
             steps.append(Step(
@@ -157,7 +160,7 @@ def plan_steps(state: SetupState) -> list[Step]:
         steps.append(Step(
             key="hooks",
             label="Install an AI-agent hook",
-            why="No supported agent tool detected (looked for ~/.claude, ~/.cursor).",
+            why="No supported agent tool detected (looked for ~/.claude).",
             command=["tl", "hook", "enable", "claude-code"],
             applicable=False,
         ))

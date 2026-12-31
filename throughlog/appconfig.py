@@ -10,8 +10,8 @@ observable*. This module is the deliberately conservative chokepoint for them:
     tmp-file ``replace`` so a crash never leaves a half-written config (same trick as
     :meth:`throughlog.capture.Supervisor.write_status`).
   * **Known keys only.** Config writes touch a fixed allow-set per section and
-    preserve every other key already on disk (so a UI bug can't drop your relay
-    tokens). Seeds from ``config.example.json`` on first write.
+    preserve every other key already on disk (so a UI bug can't drop your Slack
+    webhook). Seeds from ``config.example.json`` on first write.
   * **Merge-only projects.** :func:`add_project` never edits or deletes an existing
     project (same contract as :func:`throughlog.onboard.init_registry`); it reuses
     :func:`throughlog.onboard.build_project` to infer signals from the folder on disk.
@@ -23,12 +23,12 @@ observable*. This module is the deliberately conservative chokepoint for them:
 from __future__ import annotations
 
 import os
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 from throughlog import config as cfgmod
-from throughlog import safejson
+from throughlog import keystore, safejson
 
 # The only keys the settings UI may write, per config section. Anything else on
 # disk is preserved untouched.
@@ -40,12 +40,13 @@ ALLOWED_LLM = frozenset({"api_key", "model", "base_url", "model_fallback",
 # not a preference: a typo that silently fell back to a cloud-capable chain would defeat
 # the guarantee. An unrecognised value is rejected rather than coerced.
 LLM_MODES = frozenset({"cloud", "local", "hybrid"})
-ALLOWED_PRIVACY = frozenset({"capture_diffs", "clipboard_preview", "diff_max_lines",
-                             "diff_max_bytes", "clipboard_preview_chars",
+ALLOWED_PRIVACY = frozenset({"diff_max_lines", "diff_max_bytes",
                              "allowlist_extra", "ignore_globs",
                              "deny_sensitive_apps", "app_denylist",
-                             "diff_digest", "commit_body", "diffstat"})
-ALLOWED_RETENTION = frozenset({"enabled", "raw_days", "sidecar_days"})
+                             "diff_digest", "commit_body", "diffstat",
+                             "privacy_mode"})
+ALLOWED_RETENTION = frozenset({"enabled", "raw_days", "sidecar_days",
+                               "auto_delete_agreed"})
 ALLOWED_SYNTHESIS = frozenset({"write_entries", "entry_period", "summary_cadence",
                                "entry_max_tokens", "skip_unchanged",
                                "entry_batch", "max_input_tokens", "max_batch_days",
@@ -54,6 +55,31 @@ ALLOWED_SYNTHESIS = frozenset({"write_entries", "entry_period", "summary_cadence
 # synthesis-day picker. Enforced by update_project_synthesis so a bad value can't land.
 SYNTHESIS_DAYS = frozenset({"daily", "mon", "tue", "wed", "thu", "fri", "sat", "sun"})
 ALLOWED_INIT = frozenset({"llm_enrich"})
+# What the code does when a key is missing, for the keys a Settings form sends. A form
+# always sends every field, so a missing key that comes back with this value was not
+# touched. Writing it would look like the user's own choice and withdraw the offer of the
+# new default (upgrade.py).
+WITHOUT_KEY: dict[str, dict[str, Any]] = {
+    "llm": {"provider": "openrouter", "model_fallback": "", "reasoning_effort": "",
+            "max_requests_per_min": 0},
+    "privacy": {"diff_digest": False, "commit_body": False, "deny_sensitive_apps": True,
+                "app_denylist": [], "diff_max_lines": 400, "diff_max_bytes": 65536},
+    "retention": {"enabled": True, "raw_days": 90, "sidecar_days": 90,
+                  "auto_delete_agreed": ""},
+    "synthesis": {"write_entries": True, "skip_unchanged": True, "entry_period": "month",
+                  "summary_cadence": "off", "entry_batch": "day", "max_input_tokens": 0,
+                  "max_batch_days": 7},
+    "init": {"llm_enrich": False},
+}
+# What the offer of new defaults (upgrade.py) may write: never a key, where prompts may
+# go, what may be observed, the switch that deletes titles, or the agreement to automatic
+# deletion.
+_OFFERABLE = {
+    "llm": ALLOWED_LLM - {"api_key", "mode", "provider", "base_url"},
+    "privacy": ALLOWED_PRIVACY - {"allowlist_extra", "privacy_mode"},
+    "retention": ALLOWED_RETENTION - {"auto_delete_agreed"},
+    "synthesis": ALLOWED_SYNTHESIS,
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -72,25 +98,64 @@ def _load_config_or_seed(path: Path) -> dict[str, Any]:
         return {}
 
 
+def settings_to_show() -> dict[str, Any]:
+    """What the Settings forms show: the file, or with no file the shipped defaults that
+    the first save starts from. Raises when the file cannot be read."""
+    return _load_config_or_seed(cfgmod.CONFIG_PATH)
+
+
 # --------------------------------------------------------------------------- #
 # Config writes (known keys only, unknown keys preserved)
 # --------------------------------------------------------------------------- #
+def _untouched(section: str, key: str, value: Any, current: dict[str, Any],
+               patch: dict[str, Any]) -> bool:
+    """Whether ``key`` is missing from the file and ``value`` is what the code does then."""
+    if key in current:
+        return False
+    if (section, key) == ("llm", "mode"):       # a missing mode follows the provider
+        from throughlog.llm.client import _derive_mode
+        before = str(current.get("provider") or "")
+        after = str(patch.get("provider") or before)
+        return _derive_mode(None, before) == _derive_mode(None, after) == value
+    known = WITHOUT_KEY.get(section, {})
+    return key in known and type(known[key]) is type(value) and known[key] == value
+
+
 def update_config_section(section: str, patch: dict[str, Any], *,
                           allowed: frozenset[str],
                           config_path: str | Path | None = None) -> dict[str, Any]:
     """Merge ``patch`` into ``config[section]`` for keys in ``allowed`` only, leaving
     every other key/section on disk intact, and atomically write the file. ``None``
     values in ``patch`` are ignored (lets the UI omit "leave unchanged" fields such
-    as a blank API-key box). Returns the full config that was written."""
+    as a blank API-key box), and so is a missing key that would only be given the value
+    the code already uses without it. Returns the full config that was written."""
     path = Path(config_path) if config_path else cfgmod.CONFIG_PATH
     cfg = _load_config_or_seed(path)
-    sect = dict(cfg.get(section) or {})
-    for key, value in patch.items():
-        if key in allowed and value is not None:
-            sect[key] = value
-    cfg[section] = sect
+    current = dict(cfg.get(section) or {})
+    changes = {k: v for k, v in patch.items() if k in allowed and v is not None
+               and not _untouched(section, k, v, current, patch)}
+    if changes:
+        cfg[section] = {**current, **changes}
     safejson.write_atomic(path, cfg)
     return cfg
+
+
+def apply_defaults(patches: dict[str, dict[str, Any]], *, version: int | None = None,
+                   config_path: str | Path | None = None) -> None:
+    """Write the new defaults the user chose, and ``version`` as the last notice they have
+    answered, in one save. Refuses a key that may not be offered rather than skipping it."""
+    for section, patch in patches.items():
+        refused = set(patch) - _OFFERABLE.get(section, frozenset())
+        if refused:
+            raise ValueError(f"Not a default that can be applied: {section}."
+                             + ", ".join(sorted(refused)))
+    path = Path(config_path) if config_path else cfgmod.CONFIG_PATH
+    cfg = _load_config_or_seed(path)
+    for section, patch in patches.items():
+        cfg[section] = {**(cfg.get(section) or {}), **patch}
+    if version is not None:
+        cfg["settings_version"] = version
+    safejson.write_atomic(path, cfg)
 
 
 def update_llm(patch: dict[str, Any], *,
@@ -102,6 +167,45 @@ def update_llm(patch: dict[str, Any], *,
         raise ValueError(f"llm.mode must be one of {sorted(LLM_MODES)}, got {mode!r}")
     return update_config_section("llm", patch, allowed=ALLOWED_LLM,
                                  config_path=config_path)
+
+
+OLD_KEY_ERASED = (f"Your key is now in {keystore.CREDENTIALS}. The old copy in "
+                  "config.json was erased.")
+
+
+def has_key_in_file() -> bool:
+    """Whether ``config.json`` holds a key, so that erasing it can be said."""
+    config = safejson.read_object(cfgmod.CONFIG_PATH) or {}
+    return bool((config.get("llm") or {}).get("api_key"))
+
+
+def save_key(key: str, *, config_path: str | Path | None = None) -> str:
+    """Save a model key where it belongs. Returns "" when Windows Credential Manager took
+    it, or why it had to go into ``config.json`` instead.
+
+    An old key in the file is erased, or it would go on being used instead of this one."""
+    path = Path(config_path) if config_path else cfgmod.CONFIG_PATH
+    cfg = _load_config_or_seed(path)        # an unreadable file stops us before any change
+    problem = keystore.save(key)
+    if problem:
+        update_llm({"api_key": key}, config_path=path)
+    elif path.exists() and (cfg.get("llm") or {}).get("api_key"):
+        update_llm({"api_key": ""}, config_path=path)
+    return problem
+
+
+def move_key(*, config_path: str | Path | None = None) -> str:
+    """Move a key from ``config.json`` to Windows Credential Manager. Returns "" or why
+    not, in which case the file is untouched."""
+    path = Path(config_path) if config_path else cfgmod.CONFIG_PATH
+    llm = (_load_config_or_seed(path).get("llm") or {}) if path.exists() else {}
+    key, source = keystore.find_key(str(llm.get("api_key") or "").strip(), "")
+    if source != keystore.CONFIG_FILE:
+        return "there is no key in config.json to move"
+    problem = keystore.save(key)
+    if not problem:
+        update_llm({"api_key": ""}, config_path=path)
+    return problem
 
 
 def update_privacy(patch: dict[str, Any], *,
@@ -121,8 +225,19 @@ def update_retention(patch: dict[str, Any], *,
     value that disables ageing would leave them believing they had configured something.
     So a non-integer or negative window is refused with a message; ``0`` is accepted and
     means off, exactly as it does on disk.
+
+    ``auto_delete`` (true/false) is the consent to automatic deletion. What is stored is
+    the time it was given; saving the form again keeps the first time.
     """
     clean = dict(patch)
+    agree = clean.pop("auto_delete", None)
+    clean.pop("auto_delete_agreed", None)
+    if agree is not None:
+        from throughlog.retention import policy_from
+        path = Path(config_path) if config_path else cfgmod.CONFIG_PATH
+        clean["auto_delete_agreed"] = (policy_from(_load_config_or_seed(path)).agreed or
+                                       datetime.now().isoformat(timespec="seconds")
+                                       ) if agree else ""
     for key in ("raw_days", "sidecar_days"):
         if clean.get(key) is None:
             continue
@@ -192,15 +307,17 @@ def nightly_time(config: dict[str, Any] | None = None) -> str | None:
 
 
 def key_is_set(config: dict[str, Any] | None = None) -> bool:
-    """True if an LLM key is resolvable (inline ``llm.api_key`` or its env var), so
-    the UI can show "key is set" without ever echoing the secret back."""
+    """Whether a model key is available, so the UI can say so without ever showing it."""
+    return bool(key_source(config))
+
+
+def key_source(config: dict[str, Any] | None = None) -> str:
+    """The name of the place the model key comes from, or "" without one."""
     cfg = config if config is not None else (
         cfgmod.load_config() if cfgmod.CONFIG_PATH.exists() else {})
     llm = cfg.get("llm") or {}
-    if (llm.get("api_key") or "").strip():
-        return True
-    env_name = llm.get("api_key_env") or "OPENROUTER_API_KEY"
-    return bool(os.environ.get(env_name))
+    return keystore.find_key(str(llm.get("api_key") or ""),
+                             llm.get("api_key_env") or "OPENROUTER_API_KEY")[1]
 
 
 # --------------------------------------------------------------------------- #
@@ -225,10 +342,11 @@ def allowlist_delta(folder: str | Path,
         ap = p.resolve()
     except OSError:
         ap = p
+    from throughlog import onboard
     path = Path(projects_path) if projects_path else cfgmod.PROJECTS_PATH
     existing = safejson.read_projects(path)[1]
     known = _tracked_paths(existing)
-    if os.path.normcase(os.path.abspath(str(ap))) in known:
+    if onboard._norm_path(str(ap)) in known:
         return []
     return [str(ap)]
 
@@ -239,8 +357,8 @@ def add_project(folder: str | Path, *, projects_path: str | Path | None = None,
     and append it to ``projects.json`` (merge-only). Returns the new entry. Works for
     non-git folders too (``build_project`` just yields empty ``git_remotes``).
 
-    When ``client`` is given, the entry is enriched by one metadata-only LLM call
-    (:func:`throughlog.onboard.enrich_project`) — descriptive signals only; ``signals.paths``
+    When ``client`` is given, the entry is then enriched by one metadata-only LLM call
+    (:func:`throughlog.onboard.enrich_registered`) — descriptive signals only; ``signals.paths``
     stays deterministic so the privacy allowlist is never widened by the model.
 
     Raises ``ValueError`` if ``folder`` is not a real directory or its path is
@@ -259,10 +377,8 @@ def add_project(folder: str | Path, *, projects_path: str | Path | None = None,
 
     taken_ids = {pr.get("id") for pr in existing if pr.get("id")}
     entry = onboard.build_project(p, today or date.today().isoformat(), taken_ids)
-    if client is not None:
-        entry = onboard.enrich_project(entry, onboard.build_repo_digest(p), client)
     safejson.write_atomic(path, {**data, "projects": existing + [entry]})
-    return entry
+    return onboard.enrich_registered(path, [entry], client)[0]
 
 
 def update_project_synthesis(project_id: str, day: str, *,

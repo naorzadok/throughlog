@@ -1,0 +1,112 @@
+{
+  "name": "p11_privacy_mode_titles",
+  "description": "P11 - privacy mode. A window outside every tracked project keeps its app and time and nothing else; the CAD window of a tracked project (no git) keeps its title, but not the title of the chat window seen behind it.",
+  "allowlist": [
+    "C:/Users/dev/Desktop/projects/bracket"
+  ],
+  "privacy_mode": true,
+  "projects": [
+    {
+      "id": "bracket",
+      "name": "Bracket",
+      "status": "active",
+      "signals": {
+        "paths": [
+          "C:/Users/dev/Desktop/projects/bracket"
+        ],
+        "keywords": [
+          "bracket-v2"
+        ]
+      }
+    }
+  ],
+  "focus": {
+    "anchor_timeout_sec": 60,
+    "idle_threshold_sec": 600,
+    "ticks": [
+      {
+        "ts": "2026-06-21T09:00:00+03:00",
+        "window": {
+          "title": "zebrafish merger - Browser",
+          "process": "browser.exe"
+        },
+        "keys": 40
+      },
+      {
+        "ts": "2026-06-21T09:05:00+03:00",
+        "window": {
+          "title": "zebrafish merger - Browser",
+          "process": "browser.exe"
+        },
+        "keys": 60
+      },
+      {
+        "ts": "2026-06-21T09:10:00+03:00",
+        "window": {
+          "title": "zebrafish merger - Browser",
+          "process": "browser.exe"
+        },
+        "keys": 80
+      },
+      {
+        "ts": "2026-06-21T09:11:00+03:00",
+        "window": {
+          "title": "bracket-v2.sldprt - CAD",
+          "process": "cad.exe"
+        },
+        "keys": 300
+      },
+      {
+        "ts": "2026-06-21T09:20:00+03:00",
+        "window": {
+          "title": "bracket-v2.sldprt - CAD",
+          "process": "cad.exe"
+        },
+        "keys": 400
+      },
+      {
+        "ts": "2026-06-21T09:22:00+03:00",
+        "window": {
+          "title": "walrus party - Chat",
+          "process": "chat.exe"
+        },
+        "keys": 5
+      },
+      {
+        "ts": "2026-06-21T09:25:00+03:00",
+        "window": {
+          "title": "bracket-v2.sldprt - CAD",
+          "process": "cad.exe"
+        },
+        "keys": 500
+      },
+      {
+        "ts": "2026-06-21T09:40:00+03:00",
+        "window": {
+          "title": "bracket-v2.sldprt - CAD",
+          "process": "cad.exe"
+        },
+        "keys": 900
+      }
+    ]
+  },
+  "expect": {
+    "written": 2,
+    "event_types": {
+      "FOCUS_SESSION": 2
+    },
+    "persisted_present": [
+      "duration_sec",
+      "browser.exe",
+      "chat.exe",
+      "bracket-v2.sldprt"
+    ],
+    "persisted_absent": [
+      "zebrafish",
+      "walrus"
+    ],
+    "redactions_any": [
+      "title_outside_project"
+    ]
+  }
+}

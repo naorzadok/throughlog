@@ -40,7 +40,7 @@ from throughlog.schema import (
 )
 
 # The demo "day". Fixed so the output is byte-stable across runs and machines.
-DEMO_DAY = "20260624"            # data/demo/<DEMO_DAY>.jsonl
+DEMO_DAY = "20260624"            # addressed as data/demo/events/<DEMO_DAY>.jsonl
 DEMO_TODAY = "2026-06-24"        # journal date label
 
 GATE_VERSION = "2"
@@ -349,15 +349,21 @@ calling it a win; consider dropping day-of-week if it doesn't generalize.
 # --------------------------------------------------------------------------- #
 # Persistence
 # --------------------------------------------------------------------------- #
-def write_demo_thinlog(path: str | Path) -> Path:
-    """Write the demo events as a thin-log JSONL (the same on-disk shape the bus
-    produces), so the rest of the pipeline loads it through the normal path."""
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "w", encoding="utf-8") as f:
+def write_demo_day(out: str | Path) -> Path:
+    """Store the demo events in ``out`` the way capture stores a day, so the rest of the
+    pipeline loads them through the normal path. Returns the path that names the day."""
+    from throughlog.bus import EventBus
+    from throughlog.privacy.allowlist import Allowlist
+    from throughlog.store import DB_NAME, Database
+
+    out = Path(out)
+    # The events carry the gate's stamp already, with fixed times. The real gate would
+    # put today's time on them, and two demo days would no longer be the same.
+    with EventBus(Allowlist([]), lambda event, *_: event,
+                  store=Database(out / DB_NAME)) as bus:
         for ev in build_demo_events():
-            f.write(ev.to_json() + "\n")
-    return p
+            bus.emit(ev)
+    return out / "events" / f"{DEMO_DAY}.jsonl"
 
 
 def seed_demo_journal(journal_dir: str | Path) -> None:

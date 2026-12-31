@@ -31,6 +31,7 @@ from throughlog.schema import SHELL_COMMAND
 from throughlog.sources import shell
 from throughlog.sources.shell import (CommandTracker, ProcTick, ShellProc,
                                       is_shell_name, tool_of)
+from throughlog.timeline import reconcile
 
 CWD = "C:/proj/checkout"
 
@@ -158,6 +159,7 @@ class Lifecycle(unittest.TestCase):
 class Coalescing(unittest.TestCase):
     def test_an_edit_test_loop_is_one_event_with_a_count(self):
         t = CommandTracker(coalesce_sec=120)
+        t.feed(_tick("2026-08-08T09:59:00+03:00"))      # capture was already running
         for i in range(4):
             start = f"2026-08-08T10:0{i}:00+03:00"
             t.feed(_tick(f"2026-08-08T10:0{i}:01+03:00",
@@ -189,6 +191,39 @@ class Coalescing(unittest.TestCase):
         t.feed(_tick("2026-08-08T10:05:01+03:00",
                      _proc("pytest", pid=2, started="2026-08-08T10:05:00+03:00")))
         self.assertEqual(len(t.close()), 1)
+
+
+class SurvivingARestart(unittest.TestCase):
+    """A command is saved while it runs, and stays one record across a restart."""
+
+    def _minute(self, m: int, *procs):
+        return _tick(f"2026-08-08T10:{m:02d}:00+03:00", *procs)
+
+    def test_a_long_command_is_saved_at_doubling_intervals(self):
+        t, p, saved = CommandTracker(), _proc("python train.py"), []
+        for m in range(0, 10):
+            saved += [(m, e.payload["duration_sec"]) for e in t.feed(self._minute(m, p))]
+        self.assertEqual(saved, [(1, 60.0), (2, 120.0), (4, 240.0), (8, 480.0)])
+
+    def test_a_restart_mid_command_leaves_one_record_with_the_whole_duration(self):
+        p = _proc("python train.py")
+        first, second = CommandTracker(), CommandTracker()
+        events = first.feed(self._minute(0, p)) + first.feed(self._minute(1, p))
+        self.assertEqual(len(events), 1)            # then killed: no close()
+        for m in range(3, 6):
+            events += second.feed(self._minute(m, p))
+        events += second.feed(self._minute(6)) + second.close()
+        self.assertGreater(len(events), 1)
+        out = reconcile([e.to_dict() for e in events])
+        self.assertEqual([e["payload"]["duration_sec"] for e in out], [300.0])
+        self.assertEqual(reconcile([e.to_dict() for e in reversed(events)]), out)
+
+    def test_commands_still_running_at_close_are_never_folded_together(self):
+        t = CommandTracker(coalesce_sec=120)
+        t.feed(self._minute(0, _proc("pytest", pid=1), _proc("pytest", pid=2)))
+        out = t.close()
+        self.assertEqual(len({e.event_id for e in out}), 2)
+        self.assertFalse(any("repeats" in e.payload for e in out))
 
 
 class ThroughTheGate(unittest.TestCase):

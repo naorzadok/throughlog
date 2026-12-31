@@ -23,7 +23,7 @@ the event:
   of history improving with them.
 
 **No JavaScript.** Collapsing is native ``<details>``, which is already the
-established idiom in this dashboard (the diff blocks in ``server._diff_details``).
+established idiom here.
 The escape hatch for find-in-page is a server-rendered ``?expand=1`` that emits
 ``open`` throughout, because browsers cannot be relied on to auto-expand a
 ``<details>`` when Ctrl+F matches inside it.
@@ -1300,7 +1300,7 @@ MAX_AREAS = 6
 MAX_LEFTOFF_THREADS = 5
 
 # `- 09:14 — throughlog/gate.py - Cursor (1820s, PRODUCING) — fixing the gate`
-_SESSION_META = re.compile(r"\((\d+)\s*s\b[^)]*\)\s*(?:[—–-]\s*(.*))?$")
+_SESSION_META = re.compile(r"\((?:(\d+)\s*s|not timed)\b[^)]*\)\s*(?:[—–-]\s*(.*))?$")
 # `a1b2c3d fix the gate` — the sha carries no meaning at this size.
 _SHA_PREFIX = re.compile(r"^[0-9a-f]{6,40}\b\s*")
 # `producing — also: Unknown, Windows PowerShell, …` — the archive appends the
@@ -1317,7 +1317,7 @@ def session_parts(line: str) -> tuple[str, int, str]:
     parses to ``("", 0, "")`` is still a session that happened.
     """
     m = _SESSION_META.search(line or "")
-    secs = int(m.group(1)) if m else 0
+    secs = int(m.group(1) or 0) if m else 0      # "not timed": see `oldtime.py`
     intent = re.sub(r"[*`]", "", (m.group(2) or "").strip()) if m else ""
     return session_anchor(line), secs, intent
 

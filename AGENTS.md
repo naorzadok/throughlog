@@ -24,7 +24,7 @@ steps, and let them decide. Then either:
   rather than guessing):
 
 ```bash
-tl hook enable claude-code      # or: cursor   (only for tools they use)
+tl hook enable claude-code      # only if they use Claude Code
 tl setup --init <folder>        # scan THIS folder for their git repos
 tl setup --nightly              # nightly journal synthesis at 22:30
 tl autostart enable             # start capturing at logon (no admin)
@@ -34,8 +34,8 @@ tl up                           # start capture + open the dashboard
 ## Ask the user about each of these (in order)
 
 1. **Agent hooks** — "Install the ThroughLog hook for <the AI tools you use>?" So
-   the agent writes what it did into the journal. `tl hook enable claude-code|cursor`.
-   `tl setup` auto-detects which tools are present (`~/.claude`, `~/.cursor`).
+   the agent writes what it did into the journal. `tl hook enable claude-code`.
+   `tl setup` auto-detects whether Claude Code is present (`~/.claude`).
 2. **Project discovery** — "Which folder holds your git repos?" then
    `tl setup --init <that folder>`. ⚠️ **Privacy:** a project's paths drive the
    privacy allowlist — registering a folder is what makes it *observable*. Only ever
@@ -46,7 +46,7 @@ tl up                           # start capture + open the dashboard
    key ThroughLog still records and builds the deterministic archive + timeline —
    it just skips the written prose. A free key works: https://openrouter.ai/keys
    (default model `nvidia/nemotron-3-super-120b-a12b:free`). Let the user paste it into
-   `tl setup` (stored write-only in `config.json`, never echoed) or the dashboard
+   `tl setup` (kept in Windows Credential Manager, or in `config.json` on other systems; never echoed) or the dashboard
    Settings page. **Never ask the user to paste a key into the chat; never log it.**
 4. **Nightly synthesis** — "Rebuild your journal automatically each night?"
    `tl setup --nightly` (default 22:30; runs in-process while `tl up` is open — no
@@ -66,7 +66,7 @@ tl up                           # start capture + open the dashboard
   `privacy.allowlist_extra`) is always the user's call. Surface the exact folder
   before it becomes observable.
 - **Everything is local.** The dashboard binds `127.0.0.1`; nothing leaves the
-  machine unless it passes the privacy gate. Don't add remote/relay/sync config
+  machine unless it passes the privacy gate. Don't add remote-service config
   unless the user asks.
 
 For the full picture see [`README.md`](README.md), the project guide in

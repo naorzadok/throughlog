@@ -143,7 +143,7 @@ class NeverLeaksCode(unittest.TestCase):
             "+def start_session():",
         ])
         # Digest the diff exactly as the gate does: scrub first, digest the result.
-        clean, _ = dp.scrub_diff(_diff("boot.py", body), dp.DiffPolicy(capture_diffs=True))
+        clean, _ = dp.scrub_diff(_diff("boot.py", body), dp.DiffPolicy(diff_digest=True))
         rendered = dd.render_digest(dd.digest_diff(clean))
         for forbidden in ("notarealkey", "4f9c1e7a2b6d", "PRIVATE KEY", "MIIEowIBAAK",
                           "api_key", "REDACTED"):
@@ -263,7 +263,7 @@ class ThroughTheGate(unittest.TestCase):
         self.assertNotIn("diff", out.payload)
         self.assertNotIn("_diff_clean", out.payload)
 
-    def test_digest_without_capture_diffs_keeps_structure_and_no_diff_text(self):
+    def test_digest_keeps_structure_and_no_diff_text(self):
         out = self._gated(dp.DiffPolicy(diff_digest=True),
                           {"path": os.path.join(os.sep, "repo", "a.py"), "diff": PY_DIFF})
         self.assertIn("diff_digest", out.payload)
@@ -271,19 +271,6 @@ class ThroughTheGate(unittest.TestCase):
         self.assertNotIn("diff", out.payload)
         self.assertIn(dp.DIFF_DIGESTED, out.privacy.redactions)
         self.assertIn("_targets", dd.render_digest(out.payload["diff_digest"]))
-
-    def test_the_audit_trail_does_not_claim_a_capture_that_did_not_happen(self):
-        # scrub_diff always reports diff_captured, because it always runs — the
-        # digest is derived from its output. Retention is a separate decision, and
-        # the audit trail has to say which one actually happened.
-        digest_only = self._gated(
-            dp.DiffPolicy(diff_digest=True),
-            {"path": os.path.join(os.sep, "repo", "a.py"), "diff": PY_DIFF})
-        self.assertNotIn(dp.DIFF_CAPTURED, digest_only.privacy.redactions)
-        both = self._gated(
-            dp.DiffPolicy(diff_digest=True, capture_diffs=True),
-            {"path": os.path.join(os.sep, "repo", "a.py"), "diff": PY_DIFF})
-        self.assertIn(dp.DIFF_CAPTURED, both.privacy.redactions)
 
     def test_a_committed_secret_file_is_absent_from_the_digest(self):
         # The .env hunk is dropped by the secrets denylist before the digest runs,
@@ -303,19 +290,12 @@ class ThroughTheGate(unittest.TestCase):
         # whole opt-in block is skipped and the diff falls through to the strip.
         ev = NormalizedEvent(event_id="a1", type="AGENT_REPORT", ts_wall=now_iso(),
                              source=Source(adapter="agent", identity="claude", kind="agent"),
-                             payload={"summary": "did work", "diff": PY_DIFF})
+                             payload={"summary": "did work", "diff": PY_DIFF,
+                                      "repo": os.path.join(os.sep, "repo")})
         out = gate(ev, self.allow, dp.DiffPolicy(diff_digest=True))
         self.assertIsInstance(out, NormalizedEvent)
         self.assertNotIn("diff_digest", out.payload)
         self.assertNotIn("diff", out.payload)
-
-    def test_body_still_rides_along_with_capture_diffs_alone(self):
-        # capture_diffs was the only switch before commit_body existed; an upgrading
-        # config that had it on must not silently lose the body it already had.
-        out = self._gated(dp.DiffPolicy(capture_diffs=True),
-                          {"repo": os.path.join(os.sep, "repo"), "message": "x",
-                           "body": "why it changed"}, etype=GIT_COMMIT)
-        self.assertEqual(out.payload["body"], "why it changed")
 
     def test_commit_body_alone_keeps_the_body_without_keeping_any_diff(self):
         out = self._gated(dp.DiffPolicy(commit_body=True),

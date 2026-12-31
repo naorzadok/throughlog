@@ -11,10 +11,11 @@ import unittest
 import urllib.request
 from datetime import date
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from throughlog import cli, forget, relay, retention, server, store, timeline  # noqa: E402
+from throughlog import cli, forget, retention, server, store, timeline  # noqa: E402
 from throughlog.privacy import gate, inventory  # noqa: E402
 from throughlog.schema import FOCUS_SESSION, make_event  # noqa: E402
 
@@ -94,16 +95,17 @@ class Readers(_DamagedDay):
                                client=None, today="2026-06-24")
         self.assertEqual(sum(p.event_count for p in res.projects), 2)
 
-    def test_inventory_and_relay_read_past_it(self):
+    def test_inventory_reads_past_it(self):
         inv = inventory.Inventory()
         inventory.scan_events([self.day], inv)
         self.assertEqual(inv.events, 2)
-        account = relay.AccountStore(self.root, "a")
-        (account.dir / "20260624.jsonl").write_bytes(_day_bytes())
-        self.assertEqual(len(account.read_since()), 2)
 
-    def test_retention_counts_every_line(self):
-        self.assertEqual(retention._count_events(self.day)[0], 7)
+    def test_retention_keeps_a_day_with_damaged_lines(self):
+        plan = retention.plan_retention(
+            self.day.parent.parent, self.day.parent, retention.RetentionPolicy(),
+            today=date(2099, 1, 1), projects=[])
+        self.assertEqual(plan.days, [])
+        self.assertIn("damaged", plan.held[0].reason)
 
     def test_the_audit_scans_damaged_lines_for_secrets(self):
         secret = b'{"payload": {"anchor": "ghp_' + b"a1B2" * 9
@@ -128,7 +130,8 @@ class Readers(_DamagedDay):
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         for page in ("/", "/timeline", "/timeline?date=20260624",
                      "/timeline?date=20260624&raw=1", "/settings"):
-            with urllib.request.urlopen(base + page, timeout=20) as resp:
+            with mock.patch("throughlog.diskcrypt._shell_property", return_value=1), \
+                    urllib.request.urlopen(base + page, timeout=20) as resp:
                 self.assertEqual(resp.status, 200, page)
         with urllib.request.urlopen(base + "/timeline?date=20260624&raw=1",
                                     timeout=20) as resp:
@@ -140,7 +143,7 @@ class Forgetting(_DamagedDay):
         criteria = forget.Criteria(texts=("beta",))
         plan = forget.plan_forget(self.events, criteria)
         self.assertEqual(plan.damaged, {"20260624": 4})
-        self.assertIn("4 damaged line(s)", forget.format_plan(plan, criteria))
+        self.assertIn("4 damaged record(s)", forget.format_plan(plan, criteria))
         out = forget.apply_forget(self.events, criteria)
         self.assertEqual((out.removed, out.damaged_kept), (1, 4))
         left = self.day.read_bytes()

@@ -70,6 +70,7 @@ class RegressionGuards(unittest.TestCase):
         from throughlog.sources.agent_ingest import ingest_report
         from throughlog.bus import EventBus
         from throughlog.privacy.allowlist import Allowlist
+        from throughlog.store import DB_NAME, Database, captured_days
         from throughlog.synthesize import load_events
 
         raw = {
@@ -77,18 +78,18 @@ class RegressionGuards(unittest.TestCase):
             "source": {"kind": "agent", "adapter": "x", "identity": "agent:y"},
             "ts_wall": "2026-06-24T09:05:00+00:00",
             "clock_offset_sec": "abc",
-            "payload": {"summary": "pwned"},
+            "payload": {"summary": "pwned", "repo": os.path.join(os.sep, "repo")},
         }
         ev = ingest_report(raw)
         # The spoofed report is accepted, not rejected:
         self.assertEqual(ev.trust, "validated")  # documents the validation gap
 
         d = tempfile.mkdtemp()
-        bus = EventBus(os.path.join(d, "events"), Allowlist([]))
+        bus = EventBus(Allowlist([os.path.join(os.sep, "repo")]),
+                       store=Database(os.path.join(d, DB_NAME)))
         self.assertTrue(bus.emit(ev))            # persists through gate+bus
         bus.close()
-        path = os.path.join(d, "events",
-                            os.listdir(os.path.join(d, "events"))[0])
+        path, = captured_days(os.path.join(d, "events"))
         # Documented contract: synthesis never crashes on persisted data.
         events = load_events(path)               # <-- raises ValueError today
         self.assertEqual(len(events), 1)
@@ -429,27 +430,6 @@ class VerifiedClaims(unittest.TestCase):
         a = Allowlist([os.path.join(os.sep, "proj", "app")])
         self.assertFalse(a.allows(os.path.join(os.sep, "proj", "app-v2", "x.ts")))
         self.assertTrue(a.allows(os.path.join(os.sep, "proj", "app", "x.ts")))
-
-    def test_sync_blocks_ungated_and_rescrubs(self):
-        """sync.prepare_for_egress claim: only privacy-stamped events are
-        sendable, and each is egress-re-scrubbed."""
-        from throughlog.sync import prepare_for_egress
-        gated = {"event_id": "1", "privacy": {"gate_version": "1"},
-                 "payload": {"note": "key sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWX12345"}}
-        ungated = {"event_id": "2", "payload": {"note": "hi"}}
-        send, blocked = prepare_for_egress([gated, ungated])
-        self.assertEqual(blocked, ["2"])
-        self.assertIn("REDACTED", send[0]["payload"]["note"])
-
-    def test_relay_account_id_cannot_traverse(self):
-        """relay._safe_account claim: "the account id is sanitized so a token can
-        never escape its store path"."""
-        from throughlog.relay import _safe_account
-        for hostile in ("../../etc", "..", "..\\..\\windows", "/abs/path", "."):
-            safe = _safe_account(hostile)
-            self.assertNotIn("/", safe)
-            self.assertNotIn("\\", safe)
-            self.assertNotEqual(safe, "..")
 
     def test_server_markdown_is_injection_safe(self):
         """server.md_to_html claim: "Input is fully escaped ... injection-safe"."""

@@ -1,0 +1,79 @@
+{
+  "name": "p12_denied_long_run",
+  "description": "P12 - a sensitive app that keeps running in the background is an anonymous time block like its window: no process name and no command line.",
+  "allowlist": [
+    "C:/Users/dev/Desktop/projects/bracket"
+  ],
+  "app_policy": {
+    "enabled": true,
+    "denylist": [
+      "vault.exe"
+    ]
+  },
+  "processes": {
+    "cpu_threshold": 20,
+    "long_run_min_sec": 600,
+    "ticks": [
+      {
+        "ts": "2026-06-21T09:00:00+03:00",
+        "procs": [
+          {
+            "pid": 7,
+            "name": "vault.exe",
+            "cpu_percent": 90,
+            "cmdline": "vault.exe zebrafish.kdbx"
+          }
+        ]
+      },
+      {
+        "ts": "2026-06-21T09:10:00+03:00",
+        "procs": [
+          {
+            "pid": 7,
+            "name": "vault.exe",
+            "cpu_percent": 90,
+            "cmdline": "vault.exe zebrafish.kdbx"
+          }
+        ]
+      },
+      {
+        "ts": "2026-06-21T09:20:00+03:00",
+        "procs": [
+          {
+            "pid": 7,
+            "name": "vault.exe",
+            "cpu_percent": 90,
+            "cmdline": "vault.exe zebrafish.kdbx"
+          }
+        ]
+      },
+      {
+        "ts": "2026-06-21T09:30:00+03:00",
+        "procs": [
+          {
+            "pid": 7,
+            "name": "vault.exe",
+            "cpu_percent": 90,
+            "cmdline": "vault.exe zebrafish.kdbx"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "written": 1,
+    "event_types": {
+      "LONG_RUN": 1
+    },
+    "persisted_present": [
+      "\"private\": true"
+    ],
+    "persisted_absent": [
+      "zebrafish",
+      "vault"
+    ],
+    "redactions_any": [
+      "app_denied"
+    ]
+  }
+}

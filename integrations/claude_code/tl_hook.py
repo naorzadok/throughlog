@@ -2,8 +2,8 @@
 """Claude Code -> ThroughLog hook: write what Claude Code did into your work journal.
 
 Claude Code runs this on a hook event and passes a JSON object on stdin. We turn
-that into a ThroughLog AGENT_REPORT and POST it to the ThroughLog endpoint, so Claude Code's
-work shows up — trust-classified and attributed to the right project — in your
+that into a ThroughLog AGENT_REPORT and write it to the report folder, so Claude
+Code's work shows up — trust-classified and attributed to the right project — in your
 journal and dashboard. "Add one hook and Claude Code writes itself into your journal."
 
 Install it with:
@@ -27,10 +27,8 @@ or a project `.claude/settings.json`):
       }
     }
 
-Endpoint + auth come from the environment (see `integrations/_common.py`):
-    TL_ENDPOINT   default http://127.0.0.1:8787/report
-    TL_TOKEN      optional bearer token (relay)
-    TL_DROP_DIR   optional fallback folder if the endpoint is down
+Reports go to a folder on this machine, never over the network (see
+`integrations/_common.py`).
 
 This hook is defensive by construction: it NEVER blocks Claude Code. Any error is
 swallowed and it always exits 0, so a journal outage can't interrupt your work.

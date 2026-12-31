@@ -28,6 +28,14 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     return data
 
 
+def is_sample_value(value: Any) -> bool:
+    """Is this credential a placeholder copied from an example? One shipped in
+    `config.example.json` until this check existed, so anyone could have known it. A sample
+    value is treated as no credential at all, never as one that happens to be public."""
+    return any(mark in str(value or "").lower()
+               for mark in ("change-me", "changeme", "your-key", "your_key", "sk-or-..."))
+
+
 def load_projects(path: str | Path | None = None) -> list[dict[str, Any]]:
     """Load the project registry. `projects.json` is user-specific and gitignored
     (like config.json) because its signal paths define the privacy allowlist; on a
@@ -40,6 +48,15 @@ def load_projects(path: str | Path | None = None) -> list[dict[str, Any]]:
         return safejson.read_projects(path)[1]
     src = PROJECTS_PATH if PROJECTS_PATH.exists() else PROJECTS_EXAMPLE_PATH
     return safejson.read_projects(src)[1]
+
+
+def registered_projects() -> list[dict[str, Any]] | None:
+    """The user's own registry, or None when it is missing, unreadable or without its
+    ``projects`` list. For decisions that must not mistake "unknown" for "no projects", such as deleting old days."""
+    try:
+        return load_projects(PROJECTS_PATH)
+    except (OSError, ValueError):
+        return None
 
 
 def allowlist_roots(config: dict[str, Any] | None = None,
@@ -74,9 +91,26 @@ def allowlist_roots(config: dict[str, Any] | None = None,
     return out
 
 
+def build_allowlist(config: dict[str, Any], projects: list[dict[str, Any]]) -> Any:
+    """The boundary capture works within: the tracked folders, and the git addresses of
+    the same projects for reports that name one instead of a folder."""
+    from throughlog.privacy.allowlist import Allowlist
+    remotes = [r for p in projects
+               for r in (p.get("signals", {}) or {}).get("git_remotes", []) or [] if r]
+    return Allowlist(allowlist_roots(config, projects), remotes)
+
+
 def data_dir(config: dict[str, Any] | None = None) -> Path:
     cfg = config if config is not None else (load_config() if CONFIG_PATH.exists() else {})
     return BASE_DIR / cfg.get("paths", {}).get("data_dir", "data")
+
+
+def agent_drop_dir(config: dict[str, Any] | None = None) -> Path:
+    """Where agents leave reports and capture reads them.
+
+    One function for both sides: if they disagree, reports are written and never read.
+    """
+    return data_dir(config) / "agent_drop"
 
 
 def budget_for_model(model: str) -> int:
@@ -282,11 +316,42 @@ def synthesis_options_from(config: dict[str, Any] | None = None):
     )
 
 
+# Settings of features that no longer exist: (section, key), key None = the section.
+_REMOVED_SETTINGS = (
+    ("relay", None), ("sync", None),
+    ("privacy", "capture_diffs"), ("privacy", "clipboard_preview"),
+    ("privacy", "clipboard_preview_chars"),
+    ("capture", "enable_clipboard"), ("capture", "clipboard_check_interval_sec"),
+    ("integrations", "github"),
+)
+
+
+def removed_settings_notice(config: dict[str, Any]) -> str:
+    """One plain line naming the settings in ``config`` that no longer do anything,
+    or "". They are ignored, never an error, and the file is not rewritten."""
+    found: list[str] = []
+    for section, key in _REMOVED_SETTINGS:
+        if key is None:
+            if section in config:
+                found.append(section)
+        elif isinstance(config.get(section), dict) and key in config[section]:
+            found.append(f"{section}.{key}")
+    if not found:
+        return ""
+    note = ("Ignored settings of removed features: " + ", ".join(found)
+            + ". You can delete them from config.json.")
+    priv = config.get("privacy")
+    if (isinstance(priv, dict) and priv.get("capture_diffs")
+            and not (priv.get("commit_body") and priv.get("diffstat"))):
+        note += (" Commit bodies and diffstat now need privacy.commit_body "
+                 "and privacy.diffstat.")
+    return note
+
+
 def diff_policy_from(config: dict[str, Any] | None = None,
                      projects: list[dict[str, Any]] | None = None):
     """Build the (opt-in, default-OFF) DiffPolicy from `config.privacy.*` plus the
-    per-project `signals.ignore_globs`. With no config the policy captures nothing,
-    so the gate strips diffs exactly as before."""
+    per-project `signals.ignore_globs`. With no config the policy keeps nothing."""
     from throughlog.privacy.diff_policy import DiffPolicy
 
     if config is None:
@@ -306,12 +371,9 @@ def diff_policy_from(config: dict[str, Any] | None = None,
         globs.append(g)
 
     return DiffPolicy(
-        capture_diffs=bool(priv.get("capture_diffs", False)),
         max_lines=int(priv.get("diff_max_lines", 400)),
         max_bytes=int(priv.get("diff_max_bytes", 65536)),
         ignore_globs=tuple(dict.fromkeys(globs)),          # de-dup, preserve order
-        clipboard_preview=bool(priv.get("clipboard_preview", False)),
-        clipboard_preview_chars=int(priv.get("clipboard_preview_chars", 256)),
         # Structure, not content. Absent from config these stay off, so a bare
         # `{}` still yields DEFAULT_POLICY; config.example.json is what opts in.
         diff_digest=bool(priv.get("diff_digest", False)),

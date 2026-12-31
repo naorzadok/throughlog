@@ -97,12 +97,12 @@ def catch_up_days(config: dict[str, Any] | None = None) -> int:
 
 
 def select_window(paths: Sequence[Path], days: int) -> list[Path]:
-    """The most recent ``days`` day-files out of ``paths`` (all of them when ``days``
+    """The most recent ``days`` captured days out of ``paths`` (all of them when ``days``
     is 0 or larger than the corpus).
 
-    Windowing is by the ``YYYYMMDD`` *filename*, not by mtime: a day file is
-    appended to whenever an event lands, so mtime says when the process last wrote,
-    while the name says which day the events belong to — and that is the thing a
+    Windowing is by the ``YYYYMMDD`` *filename*, not by mtime: an old
+    day file's mtime says when something last wrote to it, and a day in the database
+    has none, while the name says which day the events belong to — and that is the thing a
     "last 3 days" window means. A file not named for a day is never windowed out,
     since we cannot place it in time and dropping it would silently lose a corpus
     someone pointed us at.
@@ -261,11 +261,13 @@ def model_problems(run: Any, client: Any) -> tuple[int, str | None]:
     Two sources, because neither sees everything: the client counts calls the provider
     never answered, and only the writer knows about an answer that arrived unusable
     (empty, an echo of the prompt, a day left out). They overlap, so the larger of the
-    two is reported rather than a sum that counts one failure twice."""
-    from throughlog.daystatus import clean_reason
+    two is reported rather than a sum that counts one failure twice. What is said of
+    the store (``daystatus.SAID``) says nothing about the model."""
+    from throughlog.daystatus import SAID, clean_reason
     if client is None:
         return 0, None                      # no model is a choice, not a failure
-    problems = list(getattr(run, "problems", None) or [])
+    problems = [p for p in getattr(run, "problems", None) or []
+                if not any(said in p for said in SAID)]
     try:
         degraded = int(client.metrics_summary()["degraded"])
     except (AttributeError, KeyError, TypeError, ValueError):

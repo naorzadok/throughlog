@@ -1,7 +1,6 @@
 """`.jsonl` data files are recorded, and ThroughLog never records itself."""
 from __future__ import annotations
 
-import json
 import os
 import sys
 import tempfile
@@ -14,11 +13,11 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from throughlog.bus import EventBus
-from throughlog.privacy.diff_policy import DiffPolicy
 from throughlog.privacy.gate import Allowlist
 from throughlog.sources import fs_git
+from throughlog.store import DB_NAME, Database, captured_days, read_captured
 from throughlog.sources.fs_git import (
-    FileChurnFilter, RawFsEvent, make_excluder, should_capture_diff, watch_live,
+    FileChurnFilter, RawFsEvent, make_excluder, watch_live,
 )
 
 try:
@@ -35,11 +34,9 @@ def _save(path: str, second: int, action: str = "modified") -> RawFsEvent:
 
 class DataFiles(unittest.TestCase):
     def test_a_data_file_is_recorded_by_name_and_time_only(self):
-        policy = DiffPolicy(capture_diffs=True)
-        churn = FileChurnFilter(diff_fn=lambda p: "+secret row", policy=policy)
+        churn = FileChurnFilter()
         [event] = churn.feed(_save("C:/data/run/results.jsonl", 0))
         self.assertEqual(set(event.payload), {"path", "action", "actor"})
-        self.assertFalse(should_capture_diff("results.jsonl", policy))
 
     def test_a_job_appending_for_minutes_is_one_save_a_minute(self):
         churn = FileChurnFilter()
@@ -75,15 +72,17 @@ class OwnFolder(unittest.TestCase):
             root = Path(tmp).resolve()
             own = root / "tl_data"
             (own / "events").mkdir(parents=True)
-            bus = EventBus(own / "events", Allowlist([str(root)]))
+            bus = EventBus(Allowlist([str(root)]),
+                           store=Database(own / DB_NAME))
             stop = threading.Event()
             t = threading.Thread(target=watch_live, args=(bus, [str(root)]),
                                  kwargs={"stop": stop, "exclude": [own]}, daemon=True)
             t.start()
 
             def stored():
-                return [json.loads(line) for f in (own / "events").glob("*.jsonl")
-                        for line in f.read_text(encoding="utf-8").splitlines()]
+                bus.store.flush()
+                return [e for day in captured_days(own / "events")
+                        for e in read_captured(day)[0]]
             try:
                 deadline = time.monotonic() + 5
                 n = 0

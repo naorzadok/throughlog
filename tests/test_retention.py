@@ -87,14 +87,14 @@ class Planning(unittest.TestCase):
     def test_recent_days_are_never_candidates(self):
         self._day(10)
         self._archive(10)
-        plan = plan_retention(self.data, self.journal, self.policy, today=TODAY)
+        plan = plan_retention(self.data, self.journal, self.policy, today=TODAY, projects=[])
         self.assertEqual(plan.days, [])
         self.assertEqual(plan.kept_days, 1)
 
     def test_old_and_archived_day_is_a_candidate(self):
         self._day(200)
         self._archive(200)
-        plan = plan_retention(self.data, self.journal, self.policy, today=TODAY)
+        plan = plan_retention(self.data, self.journal, self.policy, today=TODAY, projects=[])
         self.assertEqual([d.date for d in plan.days], [_key(200)])
         self.assertEqual(plan.events, 3)
 
@@ -102,14 +102,14 @@ class Planning(unittest.TestCase):
         """The guard that makes this a compaction instead of a loss."""
         self._day(200)
         self._archive(365)                          # some other day
-        plan = plan_retention(self.data, self.journal, self.policy, today=TODAY)
+        plan = plan_retention(self.data, self.journal, self.policy, today=TODAY, projects=[])
         self.assertEqual(plan.days, [])
         self.assertEqual([d.date for d in plan.held], [_key(200)])
         self.assertIn("holding back", format_plan(plan, self.policy))
 
     def test_a_missing_journal_holds_everything_back(self):
         self._day(200)
-        plan = plan_retention(self.data, self.journal / "nope", self.policy, today=TODAY)
+        plan = plan_retention(self.data, self.journal / "nope", self.policy, today=TODAY, projects=[])
         self.assertEqual(plan.days, [])
         self.assertEqual(len(plan.held), 1)
 
@@ -118,7 +118,7 @@ class Planning(unittest.TestCase):
         self._archive(200)
         path = self.data / "events" / f"{_key(200)}.jsonl"
         before = path.read_bytes()
-        plan_retention(self.data, self.journal, self.policy, today=TODAY)
+        plan_retention(self.data, self.journal, self.policy, today=TODAY, projects=[])
         self.assertEqual(path.read_bytes(), before)
         self.assertTrue(path.exists())
 
@@ -126,13 +126,13 @@ class Planning(unittest.TestCase):
         self._day(200)
         self._archive(200)
         plan = plan_retention(self.data, self.journal,
-                              RetentionPolicy(enabled=False), today=TODAY)
+                              RetentionPolicy(enabled=False), today=TODAY, projects=[])
         self.assertTrue(plan.is_empty)
         self.assertIn("retention is off", format_plan(plan, RetentionPolicy(enabled=False)))
 
     def test_unknown_files_in_events_are_left_alone(self):
         (self.data / "events" / "scratch.jsonl").write_text("{}\n", encoding="utf-8")
-        plan = plan_retention(self.data, self.journal, self.policy, today=TODAY)
+        plan = plan_retention(self.data, self.journal, self.policy, today=TODAY, projects=[])
         self.assertEqual(plan.days, [])
 
     def test_orphan_sidecar_is_collectable_at_any_age(self):
@@ -140,7 +140,7 @@ class Planning(unittest.TestCase):
         self._archive(10)
         (self.data / "diffs" / "live.patch").write_text("x", encoding="utf-8")
         (self.data / "diffs" / "orphan.patch").write_text("y", encoding="utf-8")
-        plan = plan_retention(self.data, self.journal, self.policy, today=TODAY)
+        plan = plan_retention(self.data, self.journal, self.policy, today=TODAY, projects=[])
         self.assertEqual([p.name for p in plan.sidecars], ["orphan.patch"])
 
     def test_referenced_sidecar_survives_until_its_own_window(self):
@@ -148,12 +148,13 @@ class Planning(unittest.TestCase):
         self._archive(10)
         patch = self.data / "diffs" / "live.patch"
         patch.write_text("x", encoding="utf-8")
-        plan = plan_retention(self.data, self.journal, self.policy, today=TODAY)
+        plan = plan_retention(self.data, self.journal, self.policy, today=TODAY, projects=[])
         self.assertEqual(plan.sidecars, [])
         # Age it past the window and it goes, referenced or not.
         old = time.time() - 200 * 86400
         os.utime(patch, (old, old))
-        plan = plan_retention(self.data, self.journal, self.policy, today=date.today())
+        plan = plan_retention(self.data, self.journal, self.policy, today=date.today(),
+                              projects=[])
         self.assertEqual([p.name for p in plan.sidecars], ["live.patch"])
 
 
@@ -175,7 +176,7 @@ class Applying(unittest.TestCase):
         (self.journal / "project_p" / "archive.md").write_text(
             f"---\n## {_label(200)}\n\n### Sessions\n", encoding="utf-8")
         plan = plan_retention(self.data, self.journal,
-                              RetentionPolicy(enabled=True), today=TODAY)
+                              RetentionPolicy(enabled=True), today=TODAY, projects=[])
         out = apply_retention(plan)
         self.assertEqual((out.days_removed, out.events_removed), (1, 1))
         self.assertFalse(old.exists())
@@ -189,7 +190,7 @@ class Applying(unittest.TestCase):
         archive.write_text(f"---\n## {_label(200)}\n\n### Sessions\n", encoding="utf-8")
         before = archive.read_bytes()
         plan = plan_retention(self.data, self.journal,
-                              RetentionPolicy(enabled=True), today=TODAY)
+                              RetentionPolicy(enabled=True), today=TODAY, projects=[])
         apply_retention(plan)
         self.assertEqual(archive.read_bytes(), before)
 
@@ -197,7 +198,7 @@ class Applying(unittest.TestCase):
         keep = self.data / "events" / f"{_key(1)}.jsonl"
         keep.write_text("{}\n", encoding="utf-8")
         plan = plan_retention(self.data, self.journal,
-                              RetentionPolicy(enabled=True), today=TODAY)
+                              RetentionPolicy(enabled=True), today=TODAY, projects=[])
         out = apply_retention(plan)
         self.assertEqual(out.days_removed, 0)
         self.assertTrue(keep.exists())
@@ -212,7 +213,7 @@ class Notice(unittest.TestCase):
     def test_quiet_when_nothing_is_due(self):
         """A message printed every night is a message nobody reads."""
         plan = plan_retention(self.tmp / "data", self.tmp / "journal",
-                              RetentionPolicy(enabled=True), today=TODAY)
+                              RetentionPolicy(enabled=True), today=TODAY, projects=[])
         self.assertIsNone(retention_notice(plan, RetentionPolicy(enabled=True)))
 
     def test_speaks_up_when_something_is_due(self):
@@ -222,7 +223,7 @@ class Notice(unittest.TestCase):
         proj.mkdir(parents=True)
         (proj / "archive.md").write_text(f"---\n## {_label(200)}\n", encoding="utf-8")
         pol = RetentionPolicy(enabled=True)
-        plan = plan_retention(self.tmp / "data", self.tmp / "journal", pol, today=TODAY)
+        plan = plan_retention(self.tmp / "data", self.tmp / "journal", pol, today=TODAY, projects=[])
         notice = retention_notice(plan, pol)
         self.assertIn("could be purged", notice)
         self.assertIn("nothing was deleted", notice)

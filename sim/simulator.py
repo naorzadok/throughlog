@@ -22,6 +22,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from throughlog.schema import NormalizedEvent          # noqa: E402
 from throughlog.privacy.allowlist import Allowlist      # noqa: E402
 from throughlog.bus import EventBus                      # noqa: E402
+from throughlog.store import (                      # noqa: E402
+    DB_NAME, Captured, Database, waiting_beside,
+)
 from throughlog.sources.os_focus import (                # noqa: E402
     FocusSessionizer, FocusSample, Window,
 )
@@ -35,9 +38,9 @@ from throughlog.sources.agent_ingest import (              # noqa: E402
     ingest_report, AgentIngestConfig,
 )
 from throughlog.sources.intent_bridge import (             # noqa: E402
-    make_narration, ClipboardCapture,
+    make_narration,
 )
-from throughlog.timeline import reconcile                  # noqa: E402
+from throughlog.timeline import reconcile, save_count      # noqa: E402
 
 SCENARIO_DIR = Path(__file__).resolve().parent / "scenarios"
 
@@ -205,7 +208,7 @@ def _run_agents(spec: dict, bus: EventBus) -> None:
     """Ingest declarative agent reports (validate -> trust) into the bus.
 
     ``first_party`` (default false) picks the transport: false is the network path
-    (HTTP endpoint / relay), true is the local drop folder. It is a property of the
+    (anything untrusted), true is the local drop folder. It is a property of the
     *row*, never of a report, which is what makes the pair of scenarios meaningful —
     the same report over the two transports must land differently.
     """
@@ -219,20 +222,6 @@ def _run_agents(spec: dict, bus: EventBus) -> None:
         bus.emit(ingest_report(raw, now=now, cfg=cfg, first_party=first_party))
 
 
-def _run_github(spec: dict, bus: EventBus) -> None:
-    """Replay captured GitHub API payloads through the real transformers + bus."""
-    from throughlog.sources.github_pull import (
-        commit_to_event, pull_request_to_event, workflow_run_to_event,
-    )
-    remote = spec.get("repo_remote", "")
-    for c in spec.get("commits", []):
-        bus.emit(commit_to_event(c, remote))
-    for pr in spec.get("pulls", []):
-        bus.emit(pull_request_to_event(pr, remote))
-    for wf in spec.get("workflow_runs", []):
-        bus.emit(workflow_run_to_event(wf, remote))
-
-
 def _run_narration(spec: dict, bus: EventBus) -> None:
     """Emit human narration notes (whisper floor) through the gate into the bus."""
     for note in spec.get("notes", []):
@@ -240,19 +229,12 @@ def _run_narration(spec: dict, bus: EventBus) -> None:
 
 
 def _run_clipboard(spec: dict, bus: EventBus) -> None:
-    """De-dup clipboard captures and let the gate type/redact them.
-
-    ``focus_path`` — per capture, or once for the block — is where the copy
-    happened: the transient the live adapter derives from the focused window, and
-    the thing the gate scopes the optional preview to. A row that omits it is
-    modelling a copy the focus probe could not place, which must not earn a preview.
-    """
-    cap = ClipboardCapture()
-    default = spec.get("focus_path")
+    """Offer stored-style clipboard events to the gate, which refuses them all."""
     for clip in spec.get("captures", []):
-        ev = cap.observe(clip["text"], clip["ts"], clip.get("focus_path", default))
-        if ev is not None:
-            bus.emit(ev)
+        bus.emit(NormalizedEvent.from_dict({
+            "type": "CLIPBOARD", "ts_wall": clip["ts"],
+            "source": {"adapter": "clipboard", "identity": "dev", "kind": "human"},
+            "payload": {"preview": clip["text"]}}))
 
 
 def run_scenario(scn: dict) -> tuple[bool, list[str]]:
@@ -261,12 +243,13 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
     from throughlog.privacy.diff_policy import DiffPolicy
 
     msgs: list[str] = []
-    allow = Allowlist(scn.get("allowlist", []))
+    from throughlog.categorize import title_rule
+
+    allow = Allowlist(scn.get("allowlist", []), scn.get("remotes", []))
     out = Path(tempfile.mkdtemp(prefix="sal_sim_"))
     try:
-        # Sandbox the diff sidecar INSIDE the scenario temp dir (never the shared
-        # system-temp root) so sidecars are isolated, cleaned, and visible to the
-        # sidecar leak-scan below.
+        if scn.get("database") == "damaged":        # until capture has stopped
+            (out / DB_NAME).write_bytes(b"not a database" * 100)
         diff_policy = DiffPolicy(**scn.get("diff_policy", {}))
         # Resolved the same way `config.app_policy_from` does, so a scenario that only
         # says `{"enabled": true}` exercises the *shipped* denylist rather than a
@@ -278,9 +261,11 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
             procs, titles = resolve_denylist(ap_spec.get("denylist", []))
             app_policy = AppPolicy(enabled=bool(ap_spec.get("enabled", True)),
                                    processes=procs, titles=titles)
-        diffs_dir = out / "diffs"
-        bus = EventBus(out, allow, diff_policy=diff_policy, app_policy=app_policy,
-                       diffs_dir=diffs_dir)
+        bus = EventBus(allow, diff_policy=diff_policy,
+                       app_policy=app_policy, store=Database(out / DB_NAME))
+        if scn.get("privacy_mode"):
+            inside = title_rule(scn.get("projects", []))
+            bus.title_rule = lambda: inside
         for raw in scn.get("events", []):
             rec = dict(raw)
             rec.setdefault("schema_version", 2)
@@ -297,8 +282,6 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
             _run_shell(scn["shell"], bus)
         if "agents" in scn:
             _run_agents(scn["agents"], bus)
-        if "github" in scn:
-            _run_github(scn["github"], bus)
         if "narration" in scn:
             _run_narration(scn["narration"], bus)
         if "clipboard" in scn:
@@ -307,23 +290,35 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
 
         persisted: list[dict] = []
         text = ""
-        for f in sorted(out.glob("*.jsonl")):
-            for line in f.read_text(encoding="utf-8").splitlines():
-                text += line + "\n"
-                persisted.append(json.loads(line))
+        if scn.get("database") == "damaged":
+            text = waiting_beside(out / DB_NAME).path.read_text(encoding="utf-8")
+            (out / DB_NAME).unlink()
+            with Database(out / DB_NAME) as db:
+                if problem := db.drain():
+                    return False, [problem]
+        with Captured(out / "events") as captured:
+            for day in captured.paths():
+                persisted.extend(captured.read(day)[0])
+                # Everything stored, not only what a reader shows: a leak is a leak in a
+                # record nobody displays, too.
+                text += "".join(record + "\n" for record, _ in captured.texts(day))
+            if captured.problem:
+                return False, [captured.problem]
+        text += "".join(json.dumps(ev, ensure_ascii=False) + "\n"
+                        for ev in persisted)
 
-        sidecar_text = ""
-        if diffs_dir.is_dir():
-            for f in sorted(diffs_dir.glob("*.patch")):
-                sidecar_text += f.read_text(encoding="utf-8") + "\n"
-
-        return _check(scn.get("expect", {}), bus, persisted, text, sidecar_text, msgs), msgs
+        return _check(scn.get("expect", {}), bus, persisted, text, msgs), msgs
     finally:
         shutil.rmtree(out, ignore_errors=True)
 
 
+def _stands_for(ev: dict) -> int:
+    """How many captured events this one is: saves of a file come back joined."""
+    return save_count(ev.get("payload") or {}) if ev.get("type") == "FILE_CHANGE" else 1
+
+
 def _check(expect: dict, bus: EventBus, persisted: list[dict], text: str,
-           sidecar_text: str, msgs: list[str]) -> bool:
+           msgs: list[str]) -> bool:
     ok = True
 
     if "written" in expect and bus.written != expect["written"]:
@@ -345,19 +340,6 @@ def _check(expect: dict, bus: EventBus, persisted: list[dict], text: str,
             ok = False
             msgs.append(f"LEAK — substring present in output: {sub!r}")
 
-    # Diff sidecars (data/diffs/*.patch) — the leak-scan MUST cover these, or a diff
-    # secret would be invisible to persisted_absent (it lives in the sidecar, not the
-    # thin-log).
-    for sub in expect.get("sidecar_present", []):
-        if sub not in sidecar_text:
-            ok = False
-            msgs.append(f"expected substring missing from diff sidecar: {sub!r}")
-
-    for sub in expect.get("sidecar_absent", []):
-        if sub in sidecar_text:
-            ok = False
-            msgs.append(f"LEAK — substring present in diff sidecar: {sub!r}")
-
     if "redactions_any" in expect:
         seen: set[str] = set()
         for ev in persisted:
@@ -371,7 +353,7 @@ def _check(expect: dict, bus: EventBus, persisted: list[dict], text: str,
         counts: dict[str, int] = {}
         for ev in persisted:
             t = ev.get("type", "?")
-            counts[t] = counts.get(t, 0) + 1
+            counts[t] = counts.get(t, 0) + _stands_for(ev)
         for t, n in expect["event_types"].items():
             if counts.get(t, 0) != n:
                 ok = False
@@ -380,9 +362,9 @@ def _check(expect: dict, bus: EventBus, persisted: list[dict], text: str,
     if "actor_counts" in expect:
         actors: dict[str, int] = {}
         for ev in persisted:
-            a = (ev.get("payload") or {}).get("actor")
-            if a is not None:
-                actors[a] = actors.get(a, 0) + 1
+            p = ev.get("payload") or {}
+            if (a := p.get("actor")) is not None:
+                actors[a] = actors.get(a, 0) + _stands_for(ev)
         for a, n in expect["actor_counts"].items():
             if actors.get(a, 0) != n:
                 ok = False
@@ -391,9 +373,10 @@ def _check(expect: dict, bus: EventBus, persisted: list[dict], text: str,
     if "action_counts" in expect:
         actions: dict[str, int] = {}
         for ev in persisted:
-            a = (ev.get("payload") or {}).get("action")
-            if a is not None:
-                actions[a] = actions.get(a, 0) + 1
+            p = ev.get("payload") or {}
+            if p.get("action") is not None:
+                for a, n in (p.get("actions") or {p["action"]: 1}).items():
+                    actions[a] = actions.get(a, 0) + n
         for a, n in expect["action_counts"].items():
             if actions.get(a, 0) != n:
                 ok = False
@@ -403,7 +386,7 @@ def _check(expect: dict, bus: EventBus, persisted: list[dict], text: str,
         trust: dict[str, int] = {}
         for ev in persisted:
             t = ev.get("trust", "validated")
-            trust[t] = trust.get(t, 0) + 1
+            trust[t] = trust.get(t, 0) + _stands_for(ev)
         for t, n in expect["trust_counts"].items():
             if trust.get(t, 0) != n:
                 ok = False

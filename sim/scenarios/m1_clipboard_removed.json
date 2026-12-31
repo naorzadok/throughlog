@@ -1,0 +1,15 @@
+{
+  "name": "m1_clipboard_removed",
+  "description": "Clipboard capture was removed: a clipboard event offered to the bus is refused by the gate and nothing of it is stored.",
+  "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
+  "clipboard": {
+    "captures": [
+      {"ts": "2026-06-21T13:40:00+03:00", "text": "made-up copied sentence"}
+    ]
+  },
+  "expect": {
+    "written": 0,
+    "dropped": {"clipboard_removed": 1},
+    "persisted_absent": ["made-up copied sentence"]
+  }
+}

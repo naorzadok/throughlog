@@ -1,12 +1,11 @@
 """Live capture supervisor — runs every source adapter at once, into one bus.
 
     python -m throughlog.cli capture                      # start live capture (Ctrl+C to stop)
-    python -m throughlog.cli capture --no-clipboard       # skip the clipboard source
     python -m throughlog.cli capture --no-agents          # skip the agent drop-folder
 
 Each source adapter already owns a blocking live driver (``os_focus.capture_live``,
 ``proc_monitor.monitor_live``, ``fs_git.watch_live``,
-``intent_bridge.watch_clipboard_live``, ``agent_ingest.watch_drop_folder_live``).
+``agent_ingest.watch_drop_folder_live``).
 This module runs them concurrently — each in its own thread — all feeding a single
 **thread-safe emitter** wrapped around the bus, so the privacy gate still runs on
 every event before anything is persisted. Capture stays in the deterministic layer:
@@ -41,8 +40,10 @@ from typing import Any, Callable
 
 from throughlog.schema import NormalizedEvent, now_iso
 from throughlog.bus import EventBus
-from throughlog.privacy.allowlist import Allowlist
+from throughlog.lock import CaptureLock
+from throughlog.store import DB_NAME, Database
 from throughlog import config as cfgmod
+from throughlog import titles
 from throughlog.sources import (os_focus, proc_monitor, fs_git, intent_bridge,
                                 agent_ingest, shell)
 
@@ -87,8 +88,7 @@ class SourceSpec:
 
 def fs_git_spec(roots: list[str], *,
                 idle_fn: Callable[[], float] | None = None,
-                exclude_dirs: list[str | Path] | None = None,
-                diff_policy: Any = None) -> SourceSpec | None:
+                exclude_dirs: list[str | Path] | None = None) -> SourceSpec | None:
     """The filesystem-watch spec for `roots`, or None when there is nothing to watch.
 
     Factored out of ``build_sources`` because the allowlist is not fixed for the
@@ -104,8 +104,7 @@ def fs_git_spec(roots: list[str], *,
 
     exclude = list(exclude_dirs or [])
     return SourceSpec("fs_git", lambda e, stop: fs_git.watch_live(
-        e, roots, stop=stop, human_active_fn=_human_active, exclude=exclude,
-        policy=diff_policy))
+        e, roots, stop=stop, human_active_fn=_human_active, exclude=exclude))
 
 
 def git_spec(roots: list[str], *, diff_policy: Any = None,
@@ -139,15 +138,14 @@ def shell_spec(roots: list[str], *, poll_sec: float = 2.0,
 
 
 def build_sources(cfg: dict[str, Any], roots: list[str], *,
-                  enable_clipboard: bool = True, enable_agents: bool = True,
+                  enable_agents: bool = True,
                   enable_git: bool = True, enable_shell: bool = True,
                   agent_drop_dir: str | Path | None = None,
                   agent_archive_dir: str | Path | None = None,
                   exclude_dirs: list[str | Path] | None = None,
                   idle_fn: Callable[[], float] | None = None,
                   state_dir: str | Path | None = None,
-                  diff_policy: Any = None,
-                  roots_fn: Callable[[], list[str]] | None = None) -> list[SourceSpec]:
+                  diff_policy: Any = None) -> list[SourceSpec]:
     """Assemble the live source set from config flags. Pure wiring — returns
     specs whose ``run`` closes over the per-source args but receives the shared
     emitter + stop event at spawn time, so this is testable without any OS deps."""
@@ -155,7 +153,6 @@ def build_sources(cfg: dict[str, Any], roots: list[str], *,
     idle_fn = idle_fn or os_focus.idle_seconds
     idle_threshold = float(cap.get("idle_threshold_sec", 600.0))
     heartbeat = float(cap.get("heartbeat_sec", 2.0))
-    clip_interval = float(cap.get("clipboard_check_interval_sec", 3.0))
 
     specs: list[SourceSpec] = [
         SourceSpec("os_focus", lambda e, stop: os_focus.capture_live(
@@ -164,8 +161,7 @@ def build_sources(cfg: dict[str, Any], roots: list[str], *,
             e, idle_fn, stop=stop, idle_threshold_sec=idle_threshold)),
     ]
 
-    fsg = fs_git_spec(roots, idle_fn=idle_fn, exclude_dirs=exclude_dirs,
-                      diff_policy=diff_policy)
+    fsg = fs_git_spec(roots, idle_fn=idle_fn, exclude_dirs=exclude_dirs)
     if fsg is not None:
         specs.append(fsg)
 
@@ -182,17 +178,6 @@ def build_sources(cfg: dict[str, Any], roots: list[str], *,
                         coalesce_sec=float(cap.get("shell_coalesce_sec", 120.0)))
         if ss is not None:
             specs.append(ss)
-
-    if enable_clipboard and cap.get("enable_clipboard", True):
-        # `roots_fn`, not `roots`: the clipboard preview is scoped to the allowlist,
-        # and unlike its path-watching siblings this source is not *bound* to those
-        # directories — it consults them once per copy. Reading them through a
-        # callable keeps it correct after an adopt without a cycle (and so without
-        # losing the de-dup state), and defaulting to the startup roots keeps every
-        # existing caller working.
-        live_roots = roots_fn or (lambda: list(roots))
-        specs.append(SourceSpec("clipboard", lambda e, stop: intent_bridge.watch_clipboard_live(
-            e, stop=stop, interval_sec=clip_interval, roots_fn=live_roots)))
 
     if enable_agents and agent_drop_dir is not None:
         specs.append(SourceSpec("agent_ingest", lambda e, stop: agent_ingest.watch_drop_folder_live(
@@ -214,6 +199,8 @@ class Supervisor:
         self.emitter = ThreadSafeEmitter(bus, paused=self.paused)
         self.sources = list(sources)
         self.status_path = Path(status_path) if status_path else None
+        # Taken in start(), so every way of starting capture goes through it.
+        self.lock = CaptureLock(self.status_path.parent) if self.status_path else None
         self.heartbeat_sec = float(heartbeat_sec)
         # `on_tick` runs once per heartbeat on the supervisor's own thread. It is how
         # config/registry reload is injected without Supervisor knowing about config.
@@ -229,7 +216,11 @@ class Supervisor:
         self.errors: dict[str, str] = {}
 
     # -- lifecycle ---------------------------------------------------------- #
-    def start(self) -> None:
+    def start(self, *, wait_sec: float = 0.0) -> None:
+        """Start every source. Raises `lock.AlreadyRecording`, having started nothing,
+        when another process records into the same data folder."""
+        if self.lock is not None:
+            self.lock.acquire(wait_sec=wait_sec)
         self.started_at = now_iso()
         with self._lifecycle:
             for spec in self.sources:
@@ -287,6 +278,10 @@ class Supervisor:
     def join(self, timeout: float | None = 10.0) -> None:
         for t in self._threads:
             t.join(timeout)
+        # A source that will not stop may still write, so it keeps the lock until the
+        # process ends.
+        if self.lock is not None and not any(t.is_alive() for t in self._threads):
+            self.lock.release()
 
     @property
     def stopped(self) -> bool:
@@ -300,6 +295,12 @@ class Supervisor:
 
     # -- status ------------------------------------------------------------- #
     def status(self, *, alive: bool = True) -> dict[str, Any]:
+        stats, errors = self.bus.stats(), dict(self.errors)
+        database = stats.get("database") or {}
+        if database.get("error") or database.get("lost"):
+            errors["database"] = (database["error"] or "working again") + (
+                f" ({database['lost']} events were lost)"
+                if database["lost"] else "")
         return {
             "alive": alive,
             "pid": os.getpid(),
@@ -308,11 +309,26 @@ class Supervisor:
             "paused": self.paused.is_set(),
             "sources": [s.name for s in self.sources],
             "threads_alive": sum(1 for t in self._threads if t.is_alive()),
-            "errors": dict(self.errors),
-            "stats": self.bus.stats(),
+            "errors": errors,
+            "stats": stats,
         }
 
+    def _record_health(self, *, alive: bool) -> None:
+        """Keep each source's state in the database too, so a gap in a day can be told
+        apart from a source that was not running. Only the kind of failure is kept: the
+        message can hold a path that never went through the gate."""
+        store = getattr(self.bus, "store", None)
+        if store is None:
+            return
+        running = ("stopped" if not alive else "paused" if self.paused.is_set() else "ok")
+        states = {s.name: (running, "") for s in self.sources}
+        for name, error in list(self.errors.items()):
+            kind = error.partition(":")[0]
+            states[name] = ("failed", kind if kind.isidentifier() else "")
+        store.save_source_health(states)
+
     def write_status(self, *, alive: bool = True) -> None:
+        self._record_health(alive=alive)
         if self.status_path is None:
             return
         import json
@@ -322,6 +338,23 @@ class Supervisor:
                        encoding="utf-8")
         tmp.replace(self.status_path)   # atomic swap so readers never see a half file
 
+    def note(self, name: str, problem: str) -> None:
+        """A problem that did not stop a source, or "" once it is gone."""
+        if problem:
+            self.errors[name] = problem
+        else:
+            self.errors.pop(name, None)
+
+    def beat(self) -> None:
+        """One heartbeat. Every way of running capture calls it, so none of them misses a
+        changed setting."""
+        self.write_status()
+        if self.on_tick is not None:
+            try:
+                self.on_tick()
+            except Exception as exc:       # a reload failure must never stop capture
+                self.note("on_tick", f"{type(exc).__name__}: {exc}")
+
     def run_forever(self) -> None:
         """Blocking. Installs signal handlers (main thread only), runs the
         heartbeat loop, and shuts down cleanly on stop."""
@@ -329,13 +362,7 @@ class Supervisor:
         self.start()
         try:
             while not self._stop.is_set():
-                self.write_status()
-                self._sync_bus()
-                if self.on_tick is not None:
-                    try:
-                        self.on_tick()
-                    except Exception as exc:   # a reload failure must never stop capture
-                        self.errors["on_tick"] = f"{type(exc).__name__}: {exc}"
+                self.beat()
                 self._stop.wait(self.heartbeat_sec)
         except KeyboardInterrupt:
             pass
@@ -343,16 +370,6 @@ class Supervisor:
             self.stop()
             self.join()
             self.write_status(alive=False)
-
-    def _sync_bus(self) -> None:
-        """Force recent events to disk even if nothing new arrives to trigger it."""
-        sync = getattr(self.bus, "sync", None)
-        if sync is None:
-            return
-        try:
-            sync()
-        except Exception as exc:       # a sync failure must never stop capture
-            self.errors["sync"] = f"{type(exc).__name__}: {exc}"
 
     def _install_signal_handlers(self) -> None:
         def _handler(signum: int, frame: Any) -> None:
@@ -446,12 +463,12 @@ def _reload_registry(sup: Supervisor, bus: EventBus, *, exclude_dirs: list[Path]
 
     roots = cfgmod.allowlist_roots(cfg, projects)
     policy = cfgmod.diff_policy_from(cfg, projects)
-    bus.allowlist = Allowlist(roots)
+    bus.allowlist = cfgmod.build_allowlist(cfg, projects)
     bus.diff_policy = policy
     bus.app_policy = cfgmod.app_policy_from(cfg)
 
     sup.cycle_source("fs_git", fs_git_spec(
-        [str(r) for r in roots], exclude_dirs=list(exclude_dirs), diff_policy=policy))
+        [str(r) for r in roots], exclude_dirs=list(exclude_dirs)))
     # The commit watcher is bound to the allowlist too — a newly adopted repo has to
     # start being polled without a restart, exactly like its working tree. Keyed on
     # whether it is *enabled*, not on whether it is currently running: the first
@@ -485,48 +502,54 @@ class Runtime:
     data_dir: Path
 
 
-def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
+def build_runtime(*, enable_agents: bool = True,
                   enable_git: bool = True, enable_shell: bool = True,
                   heartbeat_sec: float = 30.0,
                   cfg: dict[str, Any] | None = None,
-                  projects: list[dict[str, Any]] | None = None) -> Runtime:
-    """Resolve config -> allowlist -> bus -> sources -> Supervisor (not started)."""
-    _explicit_cfg = cfg is not None or projects is not None
+                  projects: list[dict[str, Any]] | None = None,
+                  follow_files: bool | None = None) -> Runtime:
+    """Resolve config -> allowlist -> bus -> sources -> Supervisor (not started).
+
+    ``follow_files``: go by ``config.json`` and ``projects.json`` as they change. By
+    default only when neither was passed in, so a test or simulator stays hermetic."""
+    if follow_files is None:
+        follow_files = cfg is None and projects is None
     cfg = cfg if cfg is not None else (
         cfgmod.load_config() if cfgmod.CONFIG_PATH.exists() else {})
-    projects = projects if projects is not None else (
-        cfgmod.load_projects() if cfgmod.PROJECTS_PATH.exists() else [])
+    # A damaged project list must not cost the day: nothing in a folder is watched until it
+    # is repaired, and the clean-up of titles reports it to the dashboard and the tray.
+    projects = projects if projects is not None else (cfgmod.registered_projects() or [])
 
     roots = cfgmod.allowlist_roots(cfg, projects)
-    allow = Allowlist(roots)
+    allow = cfgmod.build_allowlist(cfg, projects)
     ddir = cfgmod.data_dir(cfg)
     journal_dir = cfgmod.BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
     diff_policy = cfgmod.diff_policy_from(cfg, projects)
-    bus = EventBus(ddir / "events", allow, diff_policy=diff_policy,
-                   app_policy=cfgmod.app_policy_from(cfg), diffs_dir=ddir / "diffs")
+    bus = EventBus(allow, diff_policy=diff_policy,
+                   app_policy=cfgmod.app_policy_from(cfg),
+                   store=Database(ddir / DB_NAME))
 
-    agent_drop = ddir / "agent_drop"
+    agent_drop = cfgmod.agent_drop_dir(cfg)
     agent_archive = agent_drop / "_processed"
 
     sources = build_sources(
         cfg, [str(r) for r in roots],
-        enable_clipboard=enable_clipboard, enable_agents=enable_agents,
+        enable_agents=enable_agents,
         enable_git=enable_git, enable_shell=enable_shell, agent_drop_dir=agent_drop,
         agent_archive_dir=agent_archive, exclude_dirs=[ddir, journal_dir],
-        state_dir=ddir, diff_policy=diff_policy,
-        # `bus.allowlist` is rebound (never mutated) by `_reload_registry`, so
-        # reading it through the bus is how the clipboard scope stays current with
-        # the same roots the gate is enforcing — one source of truth, not a copy.
-        roots_fn=lambda: list(bus.allowlist.roots))
+        state_dir=ddir, diff_policy=diff_policy)
 
     sup = Supervisor(bus, sources, status_path=ddir / "daemon_status.json",
                      heartbeat_sec=heartbeat_sec)
 
     # Adopting a project from the dashboard rewrites projects.json; without this the
     # new folder stays unwatched until the daemon is restarted, which reads as "the
-    # tool is broken". Only wire it up when we own config resolution (`cfg`/`projects`
-    # passed in explicitly means a test/simulator harness, which must stay hermetic).
-    if not _explicit_cfg:
+    # tool is broken". The clean-up of old window titles goes by the same two files.
+    if follow_files:
+        bus.title_rule = titles.Guard()
+        sup.sources.append(SourceSpec("titles", lambda _e, stop: titles.keep_clean(
+            ddir, journal_dir, stop, flush=bus.store.flush,
+            report=lambda problem: sup.note("titles", problem))))
         watcher = RegistryWatcher([cfgmod.CONFIG_PATH, cfgmod.PROJECTS_PATH])
 
         def _on_tick() -> None:
@@ -534,6 +557,7 @@ def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
                 _reload_registry(sup, bus, exclude_dirs=[ddir, journal_dir],
                                  state_dir=ddir, enable_git=enable_git,
                                  enable_shell=enable_shell, log=print)
+                sup.note("on_tick", "")
 
         sup.on_tick = _on_tick
 
@@ -543,13 +567,13 @@ def build_runtime(*, enable_clipboard: bool = True, enable_agents: bool = True,
 # --------------------------------------------------------------------------- #
 # Top-level entry
 # --------------------------------------------------------------------------- #
-def run_capture(*, enable_clipboard: bool = True, enable_agents: bool = True,
+def run_capture(*, enable_agents: bool = True,
                 enable_git: bool = True, enable_shell: bool = True,
                 heartbeat_sec: float = 30.0,
                 hotkeys: bool = True, cfg: dict[str, Any] | None = None,
                 projects: list[dict[str, Any]] | None = None) -> Supervisor:
     """Build the bus + sources from config and run the supervisor until stopped."""
-    rt = build_runtime(enable_clipboard=enable_clipboard, enable_agents=enable_agents,
+    rt = build_runtime(enable_agents=enable_agents,
                        enable_git=enable_git, enable_shell=enable_shell,
                        heartbeat_sec=heartbeat_sec,
                        cfg=cfg, projects=projects)

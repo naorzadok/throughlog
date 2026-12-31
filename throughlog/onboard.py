@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from throughlog import safejson
+from throughlog.llm.client import leaves_computer
 
 # Directories never worth descending into when scanning for repos.
 _SKIP_DIRS = {
@@ -254,8 +255,10 @@ def _unique_id(base: str, taken: set[str]) -> str:
 
 
 def _norm_path(p: str) -> str:
+    """One key per real folder, as in ``privacy.allowlist``: a short name, junction or
+    link must not make a tracked folder look new and get it registered twice."""
     import os
-    return os.path.normcase(os.path.abspath(str(p)))
+    return os.path.normcase(os.path.realpath(str(p)))
 
 
 def build_project(repo: Path, today: str, taken_ids: set[str]) -> dict[str, Any]:
@@ -415,18 +418,44 @@ def enrich_project(entry: dict[str, Any], digest: str, client: Any) -> dict[str,
     return out
 
 
+def _enriched(entry: dict[str, Any], client: Any) -> dict[str, Any]:
+    folder = Path(entry["signals"]["paths"][0])
+    return enrich_project(entry, build_repo_digest(folder), client)
+
+
+def enrich_registered(projects_path: str | Path, entries: list[dict[str, Any]],
+                      client: Any) -> list[dict[str, Any]]:
+    """Refine ``entries``, which are already saved in ``projects_path``, and save again.
+
+    In this order because only a tracked project may be described to a cloud model. The
+    list is read again, so an edit made while the model was answering is kept. If the
+    second save fails, the projects stay registered as they were found."""
+    if client is None:
+        return entries
+    better = {e["id"]: _enriched(e, client) for e in entries}
+    if all(better[e["id"]] == e for e in entries):
+        return entries
+    try:
+        data, saved = safejson.read_projects(projects_path)
+        asked = {e["id"]: e for e in entries}
+        merged = [better[p["id"]] if p.get("id") in asked and p == asked[p["id"]] else p
+                  for p in saved]
+        safejson.write_atomic(projects_path, {**data, "projects": merged})
+    except (OSError, ValueError):
+        return entries
+    return [better[e["id"]] for e in entries]
+
+
 # --------------------------------------------------------------------------- #
 # Discovery + merge
 # --------------------------------------------------------------------------- #
 def discover_projects(root: str | Path,
                       existing: list[dict[str, Any]] | None = None,
                       *, today: str | None = None,
-                      max_depth: int = 4,
-                      client: Any = None) -> list[dict[str, Any]]:
+                      max_depth: int = 4) -> list[dict[str, Any]]:
     """Discover repos under ``root`` and return *new* project entries — those whose
     path isn't already registered in ``existing``. Ids are made unique against the
-    existing registry. Never returns duplicates of already-tracked repos. When ``client``
-    is given, each new entry is enriched via one metadata-only LLM call (best-effort)."""
+    existing registry. Never returns duplicates of already-tracked repos."""
     existing = existing or []
     today = today or date.today().isoformat()
     taken_ids = {p.get("id") for p in existing if p.get("id")}
@@ -441,8 +470,6 @@ def discover_projects(root: str | Path,
         if _norm_path(str(repo)) in known_paths:
             continue
         proj = build_project(repo, today, taken_ids)
-        if client is not None:
-            proj = enrich_project(proj, build_repo_digest(repo), client)
         taken_ids.add(proj["id"])
         known_paths.add(_norm_path(str(repo)))
         new.append(proj)
@@ -458,14 +485,18 @@ def init_registry(root: str | Path, projects_path: str | Path, *,
     Returns ``(discovered, existing, path)``. Existing projects are preserved
     verbatim and listed first; discovery only *appends*. Writes pretty JSON
     (2-space indent, trailing newline) unless ``dry_run``. When ``client`` is given,
-    each discovered entry is enriched via one metadata-only LLM call (best-effort).
+    each discovered entry is enriched via one metadata-only LLM call (best-effort), after
+    it is registered. A dry run registers nothing, so it sends nothing to a cloud model.
     """
     projects_path = Path(projects_path)
     data, existing = safejson.read_projects(projects_path)
 
     discovered = discover_projects(root, existing=existing,
-                                   today=today, max_depth=max_depth, client=client)
+                                   today=today, max_depth=max_depth)
     if discovered and not dry_run:
         safejson.write_atomic(projects_path,
                               {**data, "projects": existing + discovered})
+        discovered = enrich_registered(projects_path, discovered, client)
+    elif client is not None and not leaves_computer(client):
+        discovered = [_enriched(entry, client) for entry in discovered]
     return discovered, existing, projects_path

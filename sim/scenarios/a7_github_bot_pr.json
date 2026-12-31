@@ -1,33 +1,55 @@
 {
   "name": "a7_github_bot_pr",
-  "description": "A7 (M15) — account pull source. Captured GitHub API payloads (a bot-authored PR + a human commit) replay through the REAL transformers and bus. A cloud coding agent that opened a PR lands as an AGENT_REPORT with source.kind=agent and identity agent:<login> ('what my agents did in the cloud'); a teammate's commit lands as a remote AGENT_REPORT (kind=remote, identity github:<login>). Both carry the repo remote so they attribute to the project, and the prose appears in the journal.",
-  "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
-  "github": {
-    "repo_remote": "github.com/acme/acme-api",
-    "commits": [
+  "description": "A7 \u2014 reports that name a repository instead of a folder. A cloud agent's PR and a teammate's commit carry the tracked project's git remote, so both pass the project list and keep who did what: source.kind=agent for the agent, remote for the person (who gets low trust: the sender is not an agent here).",
+  "allowlist": [
+    "C:/Users/dev/Desktop/projects/throughlog"
+  ],
+  "remotes": [
+    "github.com/acme/acme-api"
+  ],
+  "agents": {
+    "now": "2026-06-21T12:06:00+03:00",
+    "first_party": true,
+    "reports": [
       {
-        "sha": "abc1234def5678",
-        "commit": {"author": {"name": "Alice Dev", "date": "2026-06-21T08:00:00+00:00"},
-                   "message": "Fix the parser edge case\n\nlong body ignored"},
-        "author": {"login": "alice", "type": "User"}
-      }
-    ],
-    "pulls": [
+        "schema_version": 2,
+        "type": "AGENT_REPORT",
+        "ts_wall": "2026-06-21T11:00:00+03:00",
+        "source": {
+          "kind": "remote",
+          "adapter": "cloud_agent",
+          "identity": "github:alice"
+        },
+        "payload": {
+          "repo": "github.com/acme/acme-api",
+          "summary": "commit abc1234: Fix the parser edge case"
+        }
+      },
       {
-        "number": 7,
-        "title": "Add retry with backoff to the fetcher",
-        "state": "open",
-        "user": {"login": "claude[bot]", "type": "Bot"},
-        "created_at": "2026-06-21T09:00:00+00:00",
-        "updated_at": "2026-06-21T09:05:00+00:00",
-        "html_url": "https://github.com/acme/acme-api/pull/7"
+        "schema_version": 2,
+        "type": "AGENT_REPORT",
+        "ts_wall": "2026-06-21T12:05:00+03:00",
+        "source": {
+          "kind": "agent",
+          "adapter": "cloud_agent",
+          "identity": "agent:claude[bot]"
+        },
+        "payload": {
+          "repo": "github.com/acme/acme-api",
+          "summary": "opened PR #7: Add retry with backoff to the fetcher"
+        }
       }
     ]
   },
   "expect": {
     "written": 2,
-    "event_types": {"AGENT_REPORT": 2},
-    "trust_counts": {"validated": 2},
+    "event_types": {
+      "AGENT_REPORT": 2
+    },
+    "trust_counts": {
+      "validated": 1,
+      "low_trust": 1
+    },
     "persisted_present": [
       "opened PR #7: Add retry with backoff to the fetcher",
       "agent:claude[bot]",

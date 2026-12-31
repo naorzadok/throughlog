@@ -7,6 +7,9 @@ tray icon so the day-long recording is visible and controllable without a consol
   * the menu shows a live one-line status (event count, sources alive);
   * *Pause / Resume* flips the privacy pause (events are dropped while paused) —
     also bound to the global ``Ctrl+Shift+P`` hotkey;
+  * *Turn on privacy mode* keeps no window titles outside tracked projects, and deletes
+    those already kept, except in journals already written; the line has a tick
+    while it is on;
   * *Whisper note…* pops the intent dialog — also bound to ``Ctrl+Shift+M``;
   * *Synthesize now* runs the analysis pipeline over what's captured so far;
   * *Open dashboard* raises the web dashboard in the browser — the tray serves it
@@ -32,7 +35,9 @@ import threading
 from typing import Any
 
 from throughlog import config as cfgmod
+from throughlog import store, titles, upgrade
 from throughlog.capture import build_runtime
+from throughlog.lock import AlreadyRecording
 from throughlog.proc import NO_WINDOW
 from throughlog.sources import intent_bridge
 
@@ -40,14 +45,42 @@ _GREEN = (46, 160, 67, 255)     # recording
 _AMBER = (219, 154, 4, 255)     # paused
 
 
-def status_line(status: dict[str, Any]) -> str:
+def status_line(status: dict[str, Any], privacy_mode: bool = False) -> str:
     """One-line human summary from a supervisor ``status()`` dict (pure)."""
     state = "paused" if status.get("paused") else "recording"
+    if privacy_mode:
+        state += " · privacy mode"
     stats = status.get("stats") or {}
     written = stats.get("written", 0)
     alive = status.get("threads_alive", 0)
     n_src = len(status.get("sources") or [])
     return f"ThroughLog — {state} · {written} events · {alive}/{n_src} sources"
+
+
+def problem_line(status: dict[str, Any], titles_problem: str = "") -> str:
+    """What is wrong with the database or the old titles, or "" (a hidden line). Pure."""
+    return (store.problem_line(status) or titles_problem)[:120]
+
+
+def privacy_label(on: bool) -> str:
+    """One click, so the line itself has to say beforehand that switching on deletes."""
+    return ("Privacy mode is on (click to turn off)" if on else
+            "Turn on privacy mode (deletes saved titles outside projects, not from journals)")
+
+
+def switch_privacy(on: bool, data_dir: Any, journal_dir: Any) -> str:
+    """Switch it, and say why it could not be switched, or ""."""
+    try:
+        titles.switch(on, data_dir, journal_dir)
+    except (OSError, ValueError) as exc:
+        return f"Privacy mode could not be changed: {exc}"
+    return ""
+
+
+def upgrade_line() -> str:
+    """New defaults that are not active, or "". A click opens the choice in Settings."""
+    line = upgrade.current().line
+    return f"{line} Review…" if line else ""
 
 
 def menu_label(base: str, shortcut: str | None) -> str:
@@ -97,6 +130,10 @@ def journal_line(data_dir: Any) -> str:
     return f"Journal: {line or 'never written yet'}"
 
 
+# How long a new tray waits for the one it replaces to finish closing.
+RESTART_WAIT_SEC = 5.0
+
+
 def _relaunch() -> None:
     """Start a fresh detached tray with the same arguments. Called only once the old
     one has released its port and watches; a failure is logged, never raised."""
@@ -114,24 +151,28 @@ def _relaunch() -> None:
         print(f"[tl] tray restart failed: {exc}")
 
 
-def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
+def run_tray(*, enable_agents: bool = True,
              enable_git: bool = True, enable_shell: bool = True,
              heartbeat_sec: float = 30.0) -> None:
     """Build the runtime, start capture, and block on the tray icon until Quit."""
     import pystray
 
-    rt = build_runtime(enable_clipboard=enable_clipboard, enable_agents=enable_agents,
+    rt = build_runtime(enable_agents=enable_agents,
                        enable_git=enable_git, enable_shell=enable_shell,
                        heartbeat_sec=heartbeat_sec)
     sup, bus = rt.sup, rt.bus
-    sup.start()
+    try:
+        sup.start(wait_sec=RESTART_WAIT_SEC)
+    except AlreadyRecording:
+        bus.close()
+        raise
 
     hb_stop = threading.Event()
 
     def _heartbeat() -> None:
         while not hb_stop.is_set():
             try:
-                sup.write_status()
+                sup.beat()
             except Exception:
                 pass
             hb_stop.wait(heartbeat_sec)
@@ -199,6 +240,20 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
     def on_pause(_icon: Any, _item: Any) -> None:
         _do_pause()
 
+    def _problem() -> str:
+        return problem_line(sup.status(), sup.errors.get("privacy mode", "")
+                            or titles.problem_line(rt.data_dir))
+
+    def on_privacy(_icon: Any, _item: Any) -> None:
+        # What was shown when it was clicked decides, not what a second click finds.
+        turn_on = not titles.mode_on()
+
+        def _switch() -> None:
+            sup.note("privacy mode", switch_privacy(turn_on, rt.data_dir, rt.journal_dir))
+            _refresh()
+
+        threading.Thread(target=_switch, daemon=True).start()
+
     def on_whisper(_icon: Any, _item: Any) -> None:
         _do_whisper()
 
@@ -232,6 +287,12 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
         except Exception:
             pass
 
+    def on_new_defaults(_icon: Any, _item: Any) -> None:
+        try:
+            webbrowser.open(dash_url + "settings")
+        except Exception:
+            pass
+
     restart = threading.Event()
 
     def on_restart(_icon: Any, _item: Any) -> None:
@@ -252,12 +313,19 @@ def run_tray(*, enable_clipboard: bool = True, enable_agents: bool = True,
         icon.stop()
 
     icon.menu = pystray.Menu(
-        pystray.MenuItem(lambda _i: status_line(sup.status()), None, enabled=False),
+        pystray.MenuItem(lambda _i: status_line(sup.status(), titles.mode_on()), None,
+                         enabled=False),
+        pystray.MenuItem(lambda _i: _problem(), None, enabled=False,
+                         visible=lambda _i: bool(_problem())),
+        pystray.MenuItem(lambda _i: upgrade_line(), on_new_defaults,
+                         visible=lambda _i: bool(upgrade_line())),
         pystray.MenuItem(lambda _i: journal_line(rt.data_dir), None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(lambda _i: menu_label(
             "Resume capture" if sup.paused.is_set() else "Pause capture", pause_hk),
             on_pause),
+        pystray.MenuItem(lambda _i: privacy_label(titles.mode_on()), on_privacy,
+                         checked=lambda _i: titles.mode_on()),
         pystray.MenuItem(menu_label("Whisper note…", whisper_hk), on_whisper),
         pystray.MenuItem("Synthesize now", on_synthesize),
         pystray.MenuItem("Open dashboard", on_open_dashboard, default=True),

@@ -80,6 +80,15 @@ class DamagedFilesAreKept(TempCase):
 
 
 class HealthyFilesStillSave(TempCase):
+    def test_a_registry_without_its_list_is_kept(self):
+        folder = self.dir / "work"
+        folder.mkdir()
+        for raw in (b"{}", b'{"project": []}'):
+            self.projects.write_bytes(raw)
+            with self.assertRaises(safejson.UnreadableFile):
+                appconfig.add_project(folder)
+            self.assertEqual(self.projects.read_bytes(), raw)
+
     def test_missing_registry_is_created(self):
         folder = self.dir / "newapp"
         folder.mkdir()
@@ -158,6 +167,9 @@ class CommandLine(TempCase):
 class SettingsPage(TempCase):
     def setUp(self):
         super().setUp()
+        disk = mock.patch("throughlog.diskcrypt._shell_property", return_value=1)
+        disk.start()
+        self.addCleanup(disk.stop)
         httpd = server.make_server(
             "127.0.0.1", 0, journal_dir=self.dir / "journal", data_dir_path=self.dir / "data",
             registry={}, projects=[], controller=server.Controller(on_synthesize=lambda: None),

@@ -1,7 +1,7 @@
 """Timeline reconciliation — deterministic ordering of a multi-source thin log.
 
 Events are persisted in *arrival* order (the bus appends as it gets them), but a
-journal needs them in *real* order. Reconciliation reads the thin JSONL log and
+journal needs them in *real* order. Reconciliation reads the captured events and
 produces a single ordered, de-duplicated timeline:
 
   * order by effective wall time = ts_wall corrected by clock_offset_sec, so a
@@ -12,9 +12,7 @@ produces a single ordered, de-duplicated timeline:
   * drop rejected events from the trusted timeline (A5) while leaving them in the
     log for audit.
 
-Pure functions over plain dicts — JSONL is enough; no database required. (The
-plan's deferred SQLite index would only become worthwhile for incremental
-cross-day reconciliation at scale; the correctness here does not need it.)
+Pure functions over plain dicts. Where the events are stored is ``store.py``'s business.
 """
 
 from __future__ import annotations
@@ -81,19 +79,42 @@ def reconcile(events, *, drop_rejected: bool = True, dedup: bool = True) -> list
     return merged
 
 
+def _duration(ev: dict) -> float:
+    try:
+        return float((ev.get("payload") or {}).get("duration_sec") or 0.0)
+    except (TypeError, ValueError, AttributeError):
+        return 0.0
+
+
 def _prefer(candidate: dict, incumbent: dict) -> bool:
     """Prefer higher trust; tie-break on earlier receipt (the original, not a retry)."""
     ct = _TRUST_RANK.get(candidate.get("trust", "validated"), 1)
     it = _TRUST_RANK.get(incumbent.get("trust", "validated"), 1)
     if ct != it:
         return ct > it
+    if candidate.get("type") == "SHELL_COMMAND":
+        # A long command is saved while it runs and again when it ends, under one id.
+        # The longest is the most complete.
+        cd, id_ = _duration(candidate), _duration(incumbent)
+        if cd != id_:
+            return cd > id_
     cr = candidate.get("recv_ts") or ""
     ir = incumbent.get("recv_ts") or ""
     return bool(cr) and (not ir or cr < ir)
 
 
 def load_jsonl(path) -> list[dict]:
-    """Read a persisted thin-log file into a list of event dicts. Damaged lines are
-    skipped; use ``store.read_day`` where the count matters."""
-    from throughlog.store import read_day
-    return read_day(path)[0]
+    """One day's event dicts, from its day file and the database beside it (the rule is in
+    ``store.Captured``). Damaged records are skipped; use ``store.Captured`` where the
+    count matters."""
+    from throughlog.store import read_captured
+    return read_captured(path)[0]
+
+
+def save_count(payload: dict) -> int:
+    """How many file saves an event stands for. The store hands saves back as one event
+    per stretch of saving; an event from anywhere else is one save."""
+    try:
+        return max(1, int(payload.get("saves") or 1))
+    except (TypeError, ValueError):
+        return 1

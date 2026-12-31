@@ -1,8 +1,8 @@
 {
   "name": "m1_diff_env_tracked_suppressed",
-  "description": "Feature B layer 2 — even with capture on, a tracked .env file's diff is suppressed by the hardcoded secrets denylist (git would happily diff a committed .env). The event itself is still persisted; only the diff is dropped.",
+  "description": "A tracked .env file's diff is dropped by the secrets denylist before anything reads it, so it cannot reach the digest. The event itself is still persisted.",
   "allowlist": ["C:/Users/dev/Desktop/projects/throughlog"],
-  "diff_policy": {"capture_diffs": true},
+  "diff_policy": {"diff_digest": true},
   "filesystem": {
     "events": [
       {"ts": "2026-06-21T16:00:00+03:00", "path": "C:/Users/dev/Desktop/projects/throughlog/.env", "human_active": true,
@@ -12,7 +12,6 @@
   "expect": {
     "written": 1,
     "persisted_absent": ["diff_ref", "sk-ant-api03-ZZZZZZ"],
-    "sidecar_absent": ["sk-ant-api03-ZZZZZZ"],
     "redactions_any": ["diff_suppressed_ignored"]
   }
 }

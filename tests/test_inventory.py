@@ -155,7 +155,7 @@ class Scanning(unittest.TestCase):
     def test_a_bad_line_is_skipped_not_fatal(self):
         (self.events / "20260808.jsonl").write_text(
             json.dumps(_ev(payload={"anchor": "a"})) + "\nnot json\n\n"
-            + json.dumps(_ev(payload={"anchor": "b"})) + "\n", encoding="utf-8")
+            + json.dumps({**_ev(payload={"anchor": "b"}), "event_id": "e2"}) + "\n", encoding="utf-8")
         self.assertEqual(scan_events_dir(self.events).events, 2)
 
     def test_a_missing_directory_is_empty_not_an_error(self):

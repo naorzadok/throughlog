@@ -7,7 +7,7 @@ capture badge read from ``data/daemon_status.json``.
 
 Why this exists: the journal prose is already good; it just had no face. A local
 dashboard is what makes the project screenshot-able and is the surface every later
-phase (agent reports, cloud sync) renders into.
+phase (agent reports, questions about your work) renders into.
 
 Design follows the repo's "pure core + thin driver" rule: the HTML is built by
 **pure functions** (``md_to_html``, ``render_page``, ``overview_html`` …) that are
@@ -24,12 +24,15 @@ import json
 import os
 import re
 import secrets
-import threading
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+from throughlog import config as cfgmod
+from throughlog import diskcrypt, keystore, oldtime, retention, store, titles, upgrade
+from throughlog.timeline import save_count
 from throughlog.config import BASE_DIR, data_dir, load_config, load_projects
 from throughlog.safejson import UnreadableFile
 from throughlog.schema import (
@@ -37,7 +40,7 @@ from throughlog.schema import (
     NARRATION, CLIPBOARD, AGENT_REPORT,
 )
 
-DEFAULT_PORT = 8799   # not 8787 — that is the agent-ingest endpoint
+DEFAULT_PORT = 8799   # not 8787, so older agent hooks cannot reach the dashboard by mistake
 
 
 # --------------------------------------------------------------------------- #
@@ -204,6 +207,7 @@ padding:6px 12px;border-radius:999px;border:1px solid var(--bd);background:var(-
 .badge .dot{width:9px;height:9px;border-radius:50%;background:var(--grey)}
 .badge.live .dot{background:var(--green);box-shadow:0 0 0 3px rgba(63,185,80,.18)}
 .badge.paused .dot{background:var(--amber)}
+.badge.private .dot{background:var(--acc)}.badge.private{margin-left:auto;margin-right:16px}
 .badge.live{color:#7ee2a8}.badge.paused{color:#f0d58c}
 .layout{display:grid;grid-template-columns:240px 1fr;min-height:calc(100vh - 57px)}
 nav{border-right:1px solid var(--bd);background:var(--panel);padding:16px 12px}
@@ -279,14 +283,11 @@ color:var(--mut);border-left:3px solid var(--grey);padding-left:8px}
 .ev.note .evk{border-color:var(--amber)}
 .ev.agent .evk{border-color:#f778ba}
 .ev .evb{font-size:14px}
-.ev .diff{margin-top:4px}
-.ev .diff summary{cursor:pointer;color:var(--mut);font-size:12px}
-.ev .diff pre{margin:6px 0 0;padding:10px;background:var(--panel2);border-radius:6px;
-  overflow:auto;max-height:360px;font:12px ui-monospace,Consolas,monospace;white-space:pre}
 .btn{font:14px inherit;cursor:pointer;color:var(--fg);background:var(--panel2);
 border:1px solid var(--bd);border-radius:8px;padding:8px 14px}
 .btn:hover{border-color:var(--acc)}.btn.primary{background:var(--acc);color:#0b0e14;
 border-color:var(--acc);font-weight:600}.btn.warn{border-color:var(--amber)}
+.problem{border:1px solid var(--amber);border-radius:8px;padding:8px 12px;margin:0 0 14px}
 .controls{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
 .controls form{display:inline;margin:0}
 .ask form{display:flex;gap:8px;margin:.4em 0 0}
@@ -417,8 +418,14 @@ letter-spacing:.04em;margin:10px 0 .3em}
 
 
 def render_page(title: str, body: str, *, projects: list[tuple[str, str]],
-                active: str = "", status: dict[str, Any] | None = None) -> str:
+                active: str = "", status: dict[str, Any] | None = None,
+                privacy_mode: bool = False, titles_problem: str = "") -> str:
     badge_cls, badge_lbl = status_badge(status)
+    problems = [store.problem_line(status) if badge_cls != "off" else "", titles_problem]
+    mode = ('<div class="badge private"><span class=dot></span>Privacy mode on</div>'
+            if privacy_mode else "")
+    for problem in filter(None, problems):
+        body = f'<div class=problem role=status>{html.escape(problem)}</div>{body}'
     proj_links = "".join(
         f'<a href="/project/{html.escape(pid, quote=True)}"'
         f' class="{"active" if active == pid else ""}">{html.escape(name)}</a>'
@@ -430,7 +437,7 @@ def render_page(title: str, body: str, *, projects: list[tuple[str, str]],
         f"<title>{html.escape(title)} · ThroughLog</title><style>{_CSS}</style></head><body>"
         '<header><div class=brand><b>ThroughLog</b>'
         '<span class=sub>private · local</span></div>'
-        f'<div class="badge {badge_cls}"><span class=dot></span>{html.escape(badge_lbl)}</div></header>'
+        f'{mode}<div class="badge {badge_cls}"><span class=dot></span>{html.escape(badge_lbl)}</div></header>'
         '<div class=layout><nav>'
         f'<a href="/" class="{"active" if active == "overview" else ""}">Overview</a>'
         f'<a href="/timeline" class="{"active" if active == "timeline" else ""}">Timeline</a>'
@@ -491,6 +498,12 @@ def week_shapes(data_dir_path: Path, journal_dir_path: Path,
     return out
 
 
+def _hours_note(folder: Path, days: list[str]) -> str:
+    """Why the hours of ``days`` are missing or low, where the old recorder counted them."""
+    text = oldtime.note(folder, days)
+    return f'<p class="mut small">{html.escape(text)}</p>' if text else ""
+
+
 def board_html(journal_dir: Path, projects: list[tuple[str, str]], *,
                data_dir_path: Path | None = None, today: str = "") -> str:
     """The project board: per project, time this week, what is open, buttons."""
@@ -520,7 +533,8 @@ def board_html(journal_dir: Path, projects: list[tuple[str, str]], *,
             and any((pdir / "entries").glob("*.md")),
             has_archive=(pdir / "archive.md").exists(),
         ))
-    return journal_view.render_board(cards, measured=bool(shapes))
+    note = _hours_note(journal_dir, labels) if shapes else ""
+    return note + journal_view.render_board(cards, measured=bool(shapes))
 
 
 def overview_html(journal_dir: Path, projects: list[tuple[str, str]], *,
@@ -582,7 +596,8 @@ def project_html(journal_dir: Path, pid: str) -> str:
     # never be the thing that 500s a page whose prose is sitting right there.
     try:
         leftoff = journal_view.render_leftoff(
-            journal_view.build_leftoff(_read(pdir / "archive.md"), overview))
+            journal_view.build_leftoff(
+                oldtime.without_hours(_read(pdir / "archive.md"), journal_dir), overview))
     except Exception:
         leftoff = ""
     return leftoff + render_overview(overview, extra_html=links_html)
@@ -594,9 +609,11 @@ def archive_html(journal_dir: Path, pid: str, *, expand: bool = False) -> str:
         return '<section class="card"><p class="empty">No archive yet.</p></section>'
     pid_q = html.escape(pid, quote=True)
     back = f'<p><a href="/project/{pid_q}">← back to overview</a></p>'
-    body = render_day_page(archive, expand=expand, base=f"/archive/{quote(pid)}",
+    body = render_day_page(oldtime.without_hours(archive, journal_dir), expand=expand,
+                           base=f"/archive/{quote(pid)}",
                            empty="No archive yet.")
-    return f"{back}{body}"
+    note = _hours_note(journal_dir, re.findall(r"(?m)^## (\d{4}-\d{2}-\d{2})", archive))
+    return f"{back}{note}{body}"
 
 
 def entries_html(journal_dir: Path, pid: str, month: str | None = None, *,
@@ -617,7 +634,8 @@ def entries_html(journal_dir: Path, pid: str, month: str | None = None, *,
         (f'<strong>{html.escape(m)}</strong>' if m == sel
          else f'<a href="/entries/{pid_q}/{html.escape(m, quote=True)}">{html.escape(m)}</a>')
         for m in months)
-    body = render_day_page(_read(entries_dir / f"{sel}.md"), expand=expand,
+    body = render_day_page(oldtime.without_hours(_read(entries_dir / f"{sel}.md"), journal_dir),
+                           expand=expand,
                            base=f"/entries/{quote(pid)}/{quote(sel)}",
                            empty="No detailed entries yet.")
     return (f'{back}<section class="card"><p>Entry periods: {nav}</p></section>{body}')
@@ -690,12 +708,9 @@ def timeline_events(data_dir_path: Path, date_key: str) -> list[Any]:
     live capture exists yet, so the dashboard demos out of the box."""
     from throughlog import synthesize
     events_dir = data_dir_path / "events"
-    candidates: list[Path] = []
     day_file = events_dir / f"{date_key}.jsonl"
-    if day_file.exists():
-        candidates = [day_file]
-    elif events_dir.exists():
-        candidates = sorted(events_dir.glob("*.jsonl"))
+    days = store.captured_days(events_dir)
+    candidates = [day_file] if day_file in days else days
     if not candidates:
         candidates = sorted((BASE_DIR / "data" / "events_replay").glob("*.jsonl"))
     events: list[Any] = []
@@ -713,7 +728,7 @@ def day_files(data_dir_path: Path) -> dict[str, Path]:
     one is not a shape.
     """
     ev = Path(data_dir_path) / "events"
-    files = sorted(ev.glob("*.jsonl")) if ev.exists() else []
+    files = store.captured_days(ev)
     if not files:
         files = sorted((BASE_DIR / "data" / "events_replay").glob("*.jsonl"))
     return {f.stem: f for f in files if f.stem.isdigit() and len(f.stem) == 8}
@@ -785,14 +800,13 @@ def day_events(data_dir_path: Path, date_key: str,
 
 
 def untracked_work(data_dir_path: Path, cfg: dict[str, Any],
-                   projects: list[dict[str, Any]], *, days: int = 30,
+                   projects: list[dict[str, Any]], *, now: datetime | None = None,
                    min_seconds: float = 900.0, limit: int = 5) -> list[Any]:
     """Folders (or editor workspaces) with recorded focus time that no project covers.
 
     Reads only events already on the log — this surfaces work, it never widens
-    capture. Bounded on purpose: it runs on every Settings render, so it looks at the
-    most recent ``days`` day-files rather than the whole corpus, and the answer only
-    ever concerns work recent enough to still be worth adopting. Degrades to ``[]`` on
+    capture. It looks at the last days only, as long as titles outside projects are kept,
+    and at nothing in privacy mode (``titles.suggestion_days``). Degrades to ``[]`` on
     any read problem — a suggestion card must never be able to break Settings."""
     from throughlog import adopt as adoptmod
     from throughlog.config import allowlist_roots
@@ -800,7 +814,7 @@ def untracked_work(data_dir_path: Path, cfg: dict[str, Any],
     from throughlog.timeline import load_jsonl
 
     try:
-        files = sorted((Path(data_dir_path) / "events").glob("*.jsonl"))[-max(1, days):]
+        files = titles.suggestion_days(Path(data_dir_path) / "events", cfg, now=now)
         raw: list[dict] = []
         for p in files:
             raw.extend(load_jsonl(p))
@@ -818,7 +832,7 @@ def untracked_work(data_dir_path: Path, cfg: dict[str, Any],
 def capture_inventory(data_dir_path: Path, *, days: int = 7) -> Any:
     """What the store actually holds, for the Settings "what's being captured" card.
 
-    Bounded to the most recent ``days`` day-files for the same reason as
+    Bounded to the most recent ``days`` captured days for the same reason as
     :func:`untracked_work`: this runs on every Settings render, and a busy day is tens
     of thousands of events. A week is the right bound because the card is about the
     *shape* of capture, which saturates after a day or two — scanning the whole corpus
@@ -891,7 +905,8 @@ def _project_for_folder(folder: str, projects: list[dict[str, Any]]) -> dict[str
 
 
 def backfill_project(entry: dict[str, Any], cfg: dict[str, Any],
-                     projects: list[dict[str, Any]], data_dir_path: Path) -> int:
+                     projects: list[dict[str, Any]], data_dir_path: Path,
+                     journal_dir_path: Path | None = None) -> int:
     """Replay a just-adopted project's git commits through the real bus.
 
     Cheap enough to run inside the POST: one bounded ``git log`` subprocess and a
@@ -913,13 +928,13 @@ def backfill_project(entry: dict[str, Any], cfg: dict[str, Any],
         if not repos:
             return 0
         ddir = Path(data_dir_path)
-        bus = EventBus(ddir / "events",
-                       Allowlist([str(r) for r in allowlist_roots(cfg, projects)]),
+        bus = EventBus(Allowlist([str(r) for r in allowlist_roots(cfg, projects)]),
                        diff_policy=diff_policy_from(cfg, projects),
-                       diffs_dir=ddir / "diffs")
+                       store=store.Database(ddir / store.DB_NAME))
         try:
             res = adoptmod.backfill_commits(bus.emit, repos, events_dir=ddir / "events",
-                                            project_id=str(entry.get("id", "")))
+                                            project_id=str(entry.get("id", "")),
+                                            journal_dir=journal_dir_path)
         finally:
             bus.close()
         return res.commits_emitted
@@ -927,52 +942,23 @@ def backfill_project(entry: dict[str, Any], cfg: dict[str, Any],
         return 0
 
 
-def read_diff(data_dir_path: Path, ref: str) -> str:
-    """Return the scrubbed sidecar diff for ``ref`` (a sha256), or "" if missing or
-    tampered. The filename IS the content hash, so we re-verify before rendering —
-    a dangling/forged ``diff_ref`` renders nothing rather than arbitrary bytes."""
-    import hashlib
-    if not ref or not re.fullmatch(r"[0-9a-f]{64}", str(ref)):
-        return ""
-    path = Path(data_dir_path) / "diffs" / f"{ref}.patch"
-    try:
-        body = path.read_text(encoding="utf-8")
-    except OSError:
-        return ""
-    if hashlib.sha256(body.encode("utf-8")).hexdigest() != ref:
-        return ""
-    return body
-
-
-def _diff_details(data_dir_path: Path | None, ev: Any) -> str:
-    """A collapsed, injection-safe <details> diff block for an event with a diff_ref
-    (only when capture_diffs was on). Empty string otherwise."""
-    if data_dir_path is None:
-        return ""
-    ref = (getattr(ev, "payload", None) or {}).get("diff_ref")
-    if not ref:
-        return ""
-    body = read_diff(data_dir_path, ref)
-    if not body:
-        return ""
-    return (f'<details class="diff"><summary>diff</summary>'
-            f'<pre>{html.escape(body)}</pre></details>')
-
-
-def _event_row(ev: Any, data_dir_path: Path | None = None) -> str:
+def _event_row(ev: Any) -> str:
     """One raw event, as a row. The unit both the flat list and a block body use."""
     from throughlog.synthesize import summarize_event
     line = (summarize_event(ev) or "").split("\n", 1)[0]
     text = _LEADING_TIME.sub("", line) or ev.type
+    p = ev.payload or {}
+    if p.get("folder"):
+        n = save_count(p)
+        text = f"build output in {p.get('path', '')}: {n} save{'' if n == 1 else 's'}"
     tm = ev.ts_wall[11:16] if len(ev.ts_wall) >= 16 else ev.ts_wall
     cls = _TYPE_CLASS.get(ev.type, "other")
     return (f'<div class="ev {cls}"><span class="evt">{html.escape(tm)}</span>'
             f'<span class="evk">{html.escape(ev.type)}</span>'
-            f'<span class="evb">{html.escape(text)}'
-            f'{_diff_details(data_dir_path, ev)}</span></div>')
+            f'<span class="evb">{html.escape(text)}</span></div>')
 
 
-def timeline_html(events: list[Any], data_dir_path: Path | None = None) -> str:
+def timeline_html(events: list[Any]) -> str:
     """The raw flat list — every event, in order, nothing folded.
 
     Still reachable at ``?raw=1``, because this *is* the right view for the one
@@ -982,7 +968,7 @@ def timeline_html(events: list[Any], data_dir_path: Path | None = None) -> str:
     if not events:
         return ('<h1>Timeline</h1><section class="card"><p class="empty">No captured '
                 'events yet.</p></section>')
-    rows = [_event_row(ev, data_dir_path) for ev in events]
+    rows = [_event_row(ev) for ev in events]
     return (f'<h1>Timeline <span class="empty" style="font-size:14px">· {len(events)} '
             f'events</span></h1><section class="card"><div class="timeline">'
             f'{"".join(rows)}</div></section>')
@@ -1017,6 +1003,18 @@ def _day_nav(date_key: str, days: list[str], *, expand: bool) -> str:
             f'<a href="/timeline?date={date_key}&raw=1">raw event list</a></p>')
 
 
+def _was_deleted(journal_dir_path: Path | None, date_key: str) -> bool:
+    from throughlog import purged
+    try:
+        return journal_dir_path is not None and date_key in purged.days(journal_dir_path)
+    except purged.Unknown:
+        return False
+
+
+def _iso_day(date_key: str) -> str:
+    return f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:]}"
+
+
 def day_shape_html(data_dir_path: Path, date_key: str, days: list[str], *,
                    projects: list[dict[str, Any]] | None = None,
                    expand: bool = False,
@@ -1027,19 +1025,23 @@ def day_shape_html(data_dir_path: Path, date_key: str, days: list[str], *,
     which is what lets attribution follow ``projects.json`` on every read. Once
     retention has aged it out, the shape saved into ``journal/shapes/`` at
     synthesis time still draws the ribbon — the blocks without the rows inside
-    them, which is the honest remainder.
+    them, which is the honest remainder. An event that arrives after that does not make
+    the day whole again, so the saved shape stays (the raw list shows the event).
     """
     from throughlog import blocks as blocksmod
     plist = projects if projects is not None else _safe_load_projects()
     events = day_events(data_dir_path, date_key, plist)
     nav = _day_nav(date_key, days, expand=expand)
-    if not events:
+    if not events or _was_deleted(journal_dir_path, date_key):
         saved = (synthesize.load_day_shape(journal_dir_path, date_key)
                  if journal_dir_path is not None else None)
-        if saved is None or not saved.blocks:
+        if (saved is None or not saved.blocks) and not events:
             return (f'{nav}<section class="card"><p class="empty">No captured events '
                     "yet.</p></section>")
-        return _saved_shape_html(saved, date_key, plist, nav, expand=expand)
+        if saved is not None and saved.blocks:
+            return _saved_shape_html(
+                saved, date_key, plist, nav, expand=expand,
+                hours_note=_hours_note(journal_dir_path, [_iso_day(date_key)]))
     names = {str(p.get("id")): str(p.get("name") or p.get("id"))
              for p in plist or [] if p.get("id")}
     fold = blocksmod.day_fold(date_key, events)
@@ -1055,9 +1057,9 @@ def day_shape_html(data_dir_path: Path, date_key: str, days: list[str], *,
             + f' · {len(events)} events'
             + (f' · <span class="mut">{html.escape(journal_view.fmt_dur(shape.machine_sec))}'
                " machine activity</span>" if shape.machine_sec else "")
-            + "</p>")
+            + "</p>" + _hours_note(data_dir_path, [_iso_day(date_key)]))
     return journal_view.render_day_shape(
-        fold, row_fn=lambda ev: _event_row(ev, data_dir_path),
+        fold, row_fn=_event_row,
         base_day=f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:]}",
         names=names, expand=expand, nav_html=nav, head_html=head,
         raw_href=f"/timeline?date={date_key}&raw=1")
@@ -1073,7 +1075,7 @@ class _SavedFold:
 
 
 def _saved_shape_html(shape: Any, date_key: str, plist: list[dict[str, Any]],
-                      nav: str, *, expand: bool = False) -> str:
+                      nav: str, *, expand: bool = False, hours_note: str = "") -> str:
     """Draw a day whose raw events are gone, and say that is why it is thin.
 
     The distinction matters more than it looks: a day with no rows because
@@ -1086,7 +1088,7 @@ def _saved_shape_html(shape: Any, date_key: str, plist: list[dict[str, Any]],
             if shape.active_sec else "")
     head = ('<p class="dayhead">' + lead + f"{len(shape.blocks)} blocks"
             + ' · <span class="mut">from the saved shape — the raw events for this '
-              "day have aged out of <code>data/</code></span></p>")
+              "day have aged out of <code>data/</code></span></p>" + hours_note)
     return journal_view.render_day_shape(
         _SavedFold(shape), row_fn=lambda ev: "",
         base_day=f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:]}",
@@ -1134,7 +1136,7 @@ def project_durations(events: list[Any],
                 if sysproc.is_machine_session(ev.payload):
                     continue
                 try:
-                    secs += int((ev.payload or {}).get("duration_sec") or 0)
+                    secs += int(oldtime.seconds(ev.payload) or 0)
                 except (TypeError, ValueError):
                     pass
         if secs > 0:
@@ -1187,9 +1189,12 @@ def _reasoning_select(current: Any) -> str:
     models that support reasoning (e.g. gpt-oss / o-series) and is ignored otherwise,
     so no per-model capability detection is needed."""
     cur = str(current or "").strip().lower()
+    levels = list(_REASONING_LEVELS)
+    if cur not in {val for val, _ in levels}:   # kept until the user picks another
+        levels.append((cur, f"{cur} (from config.json, works as Default)"))
     opts = "".join(
-        f'<option value="{val}"{" selected" if val == cur else ""}>{label}</option>'
-        for val, label in _REASONING_LEVELS)
+        f'<option value="{html.escape(val, quote=True)}"{" selected" if val == cur else ""}>'
+        f'{html.escape(label)}</option>' for val, label in levels)
     return ('<span class="fld"><label for="reasoning_effort">Reasoning effort</label>'
             f'<select id="reasoning_effort" name="reasoning_effort">{opts}</select>'
             '<span class="hint">Only affects models that support thinking '
@@ -1198,7 +1203,7 @@ def _reasoning_select(current: Any) -> str:
 
 def control_bar_html(token: str, *, has_capture: bool, paused: bool,
                      can_quit: bool = False, capture_elsewhere: bool = False,
-                     synth_status: str = "") -> str:
+                     synth_status: str = "", privacy_mode: bool | None = None) -> str:
     """The Overview action bar: Pause/Resume (only when capture is running here),
     Synthesize now (always), and Quit the app (only when ``tl up`` is the running
     process — the fool-proof stop when it was launched detached with no console).
@@ -1212,7 +1217,10 @@ def control_bar_html(token: str, *, has_capture: bool, paused: bool,
     the button that produces it. Synthesis is minutes of work in another process, so
     without this the button was a no-op as far as the page was concerned — press it,
     watch nothing change, conclude the pipeline is broken. Empty (a machine that has
-    never synthesized) renders nothing rather than reassuring furniture."""
+    never synthesized) renders nothing rather than reassuring furniture.
+
+    ``privacy_mode`` is the state of that switch; None leaves it out. It is one click, so
+    the words beside the button have to say beforehand that switching it on deletes."""
     parts = ['<section class="card controls">']
     if has_capture:
         act = "/action/resume" if paused else "/action/pause"
@@ -1241,6 +1249,22 @@ def control_bar_html(token: str, *, has_capture: bool, paused: bool,
         else:
             parts.append('<span class="empty" style="font-size:13px">capture not running '
                          '— start it with <code>tl up</code></span>')
+    if privacy_mode is not None:
+        label, words = (
+            ("Turn off privacy mode",
+             "Privacy mode is on: windows outside your projects are saved as app and time "
+             "only, never with their title.")
+            if privacy_mode else
+            ("Turn on privacy mode",
+             "Privacy mode is off. Turning it on deletes the window titles already saved "
+             "outside your projects, and saves no new ones. This cannot be undone. App "
+             "and time stay. Journals already written are not changed, so a title "
+             "in them stays."))
+        parts.append('<form method="post" action="/action/privacy" '
+                     'style="flex-basis:100%;display:flex;gap:12px;align-items:center">'
+                     f'{_hidden_token(token)}<input type="hidden" name="on" '
+                     f'value="{0 if privacy_mode else 1}"><button class="btn">{label}</button>'
+                     f'<span class="empty" style="font-size:13px">{words}</span></form>')
     parts.append('</section>')
     return "".join(parts)
 
@@ -1266,147 +1290,49 @@ def answer_html(ans: Any) -> str:
                 f'{html.escape(", ".join(dict.fromkeys(srcs)))}</p>') if srcs else ""
     note = ('<p class="note">model unavailable — showing the matching overview '
             'sections.</p>') if getattr(ans, "error", "") else ""
+    if getattr(ans, "note", ""):
+        note += f'<p class="note">{html.escape(ans.note)}</p>'
     return f'<div class="answer">{note}{body}{src_html}</div>'
 
 
 # --------------------------------------------------------------------------- #
-# Local model management (Settings): pure detection + a single-flight downloader
+# The local model (Settings): what the user's own server offers
 # --------------------------------------------------------------------------- #
-_BUNDLED_ENDPOINT = "http://127.0.0.1:8080"   # where `tl local serve` binds by default
-_pull_lock = threading.Lock()
-
-
-def _pull_status_path(models_dir: Path) -> Path:
-    return models_dir / ".pull_status.json"
-
-
-def read_pull_status(models_dir: Path) -> dict[str, Any] | None:
-    """The current/last background download's progress, or None. Written by the pull thread,
-    read by the settings page so the browser can watch it. Never raises."""
-    try:
-        return json.loads(_pull_status_path(models_dir).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-
-
-def _write_pull_status(models_dir: Path, data: dict[str, Any]) -> None:
-    try:
-        models_dir.mkdir(parents=True, exist_ok=True)
-        _pull_status_path(models_dir).write_text(json.dumps(data), encoding="utf-8")
-    except OSError:
-        pass
-
-
-def start_background_pull(ref: str, *, quant: str | None, models_dir: Path) -> bool:
-    """Download a GGUF in a daemon thread, tracking progress in ``.pull_status.json`` so the
-    synchronous dashboard stays responsive. Single-flight: returns False if one is already
-    running. The thread never raises out (a failure is recorded as ``state=error``)."""
-    from throughlog.llm import local as L
-    if not _pull_lock.acquire(blocking=False):
-        return False
-    _write_pull_status(models_dir, {"ref": ref, "state": "downloading", "done": 0, "total": 0})
-
-    def _run() -> None:
-        try:
-            def prog(done: int, total: int) -> None:
-                _write_pull_status(models_dir, {"ref": ref, "state": "downloading",
-                                                "done": done, "total": total})
-            path = L.pull(ref, quant=quant, dest_dir=models_dir, progress=prog)
-            _write_pull_status(models_dir, {"ref": ref, "state": "done",
-                                            "file": str(path), "name": Path(path).name})
-        except Exception as exc:                     # never crash the daemon thread
-            _write_pull_status(models_dir, {"ref": ref, "state": "error", "error": str(exc)})
-        finally:
-            _pull_lock.release()
-
-    threading.Thread(target=_run, daemon=True).start()
-    return True
-
-
-def local_model_choices(cfg: dict[str, Any], models_dir: Path, *,
-                        opener: Any = None) -> list[dict[str, Any]]:
-    """The local models the user can pick from — downloaded GGUFs (served via `tl local serve`)
-    and any a running Ollama exposes. Pure over the filesystem + an injected opener, so it is
-    unit-testable with no network. Each option's value encodes both the endpoint and the model
-    id, so choosing it is unambiguous."""
+def local_model_choices(cfg: dict[str, Any], *, opener: Any = None) -> list[dict[str, Any]]:
+    """The models a running Ollama has, for the user to pick from. Pure over an injected
+    opener, so it is unit-testable with no network."""
     from throughlog.llm import local as L
     llm = cfg.get("llm") or {}
     is_local = str(llm.get("provider", "")).lower() == "local"
     cur_model = str(llm.get("local_model", ""))
     cur_endpoint = str(llm.get("local_endpoint", "")).rstrip("/")
-    out: list[dict[str, Any]] = []
-    for r in L.installed_models(models_dir):
-        active = is_local and cur_model == L.DEFAULT_ALIAS and "8080" in cur_endpoint
-        out.append({"value": f"bundled::{r['file']}", "kind": "bundled",
-                    "endpoint": _BUNDLED_ENDPOINT, "model": L.DEFAULT_ALIAS, "file": r["file"],
-                    "label": f"{r['name']} — {r['size_bytes'] / 1e9:.1f} GB (downloaded)",
-                    "active": active})
-    for r in L.ollama_models(opener=opener):
-        active = is_local and cur_model == r["name"] and "11434" in cur_endpoint
-        out.append({"value": f"ollama::{r['name']}", "kind": "ollama",
-                    "endpoint": L.DEFAULT_OLLAMA, "model": r["name"],
-                    "label": f"{r['name']} — Ollama", "active": active})
-    return out
+    return [{"value": f"ollama::{r['name']}", "label": f"{r['name']} — Ollama",
+             "active": is_local and cur_model == r["name"] and "11434" in cur_endpoint}
+            for r in L.ollama_models(opener=opener)]
 
 
-def local_settings_card(cfg: dict[str, Any], token: str, *,
-                        models_dir: Path | None = None, opener: Any = None) -> str:
-    """The "Local model" settings card: pick a detected model, download a new one (background,
-    with progress), test the connection. Composes the pure detectors above + the shared form
-    helpers; config writes go through the same guarded ``appconfig.update_llm`` chokepoint."""
-    from throughlog.llm import local as L
+def local_settings_card(cfg: dict[str, Any], token: str, *, opener: Any = None) -> str:
+    """The "Local model" settings card: pick a model Ollama has and test the connection.
+    Config writes go through the same guarded ``appconfig.update_llm`` chokepoint."""
     from throughlog.llm.client import _derive_mode
-    md = models_dir or L.models_dir()
     llm = cfg.get("llm") or {}
     is_local = _derive_mode(llm.get("mode"), str(llm.get("provider", "") or "")) != "cloud"
-    choices = local_model_choices(cfg, md, opener=opener)
-    reg = L.load_registry()
-    status = read_pull_status(md)
-    srv = L.server_status()
+    choices = local_model_choices(cfg, opener=opener)
 
     parts = ['<section class="card"><h2 class="sech" style="margin-top:0">Local model '
              '<span class="empty" style="font-weight:400">(no key — nothing leaves your '
              'machine)</span></h2>'
              '<p class="empty" style="font-size:13px">Run the model on this computer instead '
-             'of the cloud. Easiest: install <b>Ollama</b> and its models appear below. Or '
-             'download a small model here (served by <code>tl local serve</code>).</p>']
+             'of the cloud. Install and run a model server yourself; <b>Ollama</b>\'s models '
+             'appear below. For any other server, set <code>llm.local_endpoint</code> and '
+             '<code>llm.local_model</code> in config.json.</p>']
 
     cur = (f' → <code>{html.escape(str(llm.get("local_model", "")))}</code> at '
            f'<code>{html.escape(str(llm.get("local_endpoint", "")))}</code>' if is_local else "")
     parts.append(f'<p class="meta">Backend now: '
                  f'<code>{html.escape(str(llm.get("provider", "openrouter")))}</code>{cur}</p>')
 
-    # Live server state. Without this the Serve button was fire-and-forget: a detached
-    # process with no visible outcome, so the only way to know it had failed was that the
-    # journal quietly came out deterministic.
-    if srv["running"]:
-        parts.append(
-            f'<p class="ok">Model server running (pid {srv["pid"]}) at '
-            f'<code>{html.escape(srv["endpoint"])}/v1</code> — context window '
-            f'<b>{srv["n_ctx"]}</b> tokens.'
-            '<form method="post" action="/settings/local/stop" style="display:inline">'
-            + _hidden_token(token) +
-            '<button class="btn" style="margin-left:8px">Stop server</button></form></p>')
-    elif srv["foreign"]:
-        parts.append(f'<p class="note">Something is already listening on port '
-                     f'{srv["port"]} that we did not start — we will not touch it. '
-                     f'If that is your own model server, point the endpoint at it above.</p>')
-
-    if status and status.get("state") == "downloading":
-        done, total = int(status.get("done", 0)), int(status.get("total", 0))
-        pct = (done / total * 100) if total else 0
-        parts.append(
-            f'<p class="note">Downloading <code>{html.escape(str(status.get("ref", "")))}</code> — '
-            f'{done / 1e9:.2f}/{(total / 1e9 if total else 0):.2f} GB ({pct:.0f}%)… '
-            'this page refreshes automatically.'
-            '<script>setTimeout(function(){location.href="/settings";},2500);</script></p>')
-    elif status and status.get("state") == "error":
-        parts.append(f'<p class="note">Last download failed: '
-                     f'{html.escape(str(status.get("error", "")))}</p>')
-    elif status and status.get("state") == "done":
-        parts.append(f'<p class="ok">Downloaded <code>{html.escape(str(status.get("name", "")))}'
-                     '</code> — select it below and click <b>Use</b>.</p>')
-
+    test = ('<button class="btn" formaction="/settings/local/test">Test connection</button>')
     if choices:
         opts = "".join(
             f'<option value="{html.escape(c["value"], quote=True)}"'
@@ -1417,35 +1343,25 @@ def local_settings_card(cfg: dict[str, Any], token: str, *,
             '<form method="post" action="/settings/local/use">' + _hidden_token(token) +
             '<span class="fld"><label for="choice">Detected models</label>'
             f'<select id="choice" name="choice">{opts}</select></span>'
-            '<button class="btn primary">Use selected</button> '
-            '<button class="btn" formaction="/settings/local/test">Test connection</button>'
-            + ('' if srv["running"] else
-               ' <button class="btn" formaction="/settings/local/serve">'
-               'Start local server</button>') +
-            '</form>')
+            '<button class="btn primary">Use selected</button> ' + test + '</form>')
     else:
-        parts.append('<p class="empty" style="font-size:13px">No local models detected yet — '
-                     'download one below, or install Ollama and pull a model.</p>')
-
-    mopts = "".join(
-        f'<option value="{html.escape(m["id"], quote=True)}">'
-        f'{html.escape(m.get("name", m["id"]))} — ~{m.get("approx_gb", "?")} GB — '
-        f'{html.escape(str(m.get("license", "")))}</option>'
-        for m in reg.get("models", []))
-    parts.append(
-        '<hr><form method="post" action="/settings/local/pull">' + _hidden_token(token) +
-        '<span class="fld"><label for="curated">Download a curated model</label>'
-        f'<select id="curated" name="curated">{mopts}</select></span>'
-        '<span class="fld"><label for="hf_ref">…or any Hugging Face GGUF (optional)</label>'
-        '<input type="text" id="hf_ref" name="hf_ref" autocomplete="off" '
-        'placeholder="hf.co/&lt;org&gt;/&lt;repo&gt;[:Q4_K_M]"></span>'
-        '<button class="btn">Download</button>'
-        '<span class="hint">Saves to ~/.throughlog/models and downloads in the background.</span>'
-        '</form>'
-        '<p class="empty" style="font-size:12px">Serving a downloaded model needs '
-        '<code>pip install "throughlog[local]"</code>; Ollama models need no serve step.</p>'
-        '</section>')
+        parts.append('<p class="empty" style="font-size:13px">No Ollama models detected.</p>')
+        if is_local:
+            parts.append('<form method="post" action="/settings/local/test">'
+                         + _hidden_token(token) + test + '</form>')
+    parts.append('</section>')
     return "".join(parts)
+
+
+def _disk_notice(state: str) -> str:
+    """Whether the drive holding the journal is encrypted, and what to do if it is not."""
+    if not state:
+        return ""
+    if state == diskcrypt.UNKNOWN:
+        return f'<p class="empty" style="font-size:13px">{diskcrypt.ADVICE[state]}</p>'
+    css = "note" if state == diskcrypt.OFF else "ok"
+    return (f'<p class="{css}" style="font-size:13px">Disk encryption is {state}. '
+            f'{html.escape(diskcrypt.ADVICE[state])}</p>')
 
 
 def _mode_notice(mode: str, llm: dict[str, Any]) -> str:
@@ -1511,11 +1427,11 @@ def untracked_card_html(suggestions: list[Any], token: str) -> str:
 
 
 def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
-                  token: str, key_set: bool = False,
+                  token: str, key_source: str = "", disk_encryption: str = "",
                   automation: dict[str, Any] | None = None, saved: str = "",
                   added: str = "", error: str = "", note: str = "",
                   untracked: list[Any] | None = None, recovered: int = 0,
-                  inventory: Any | None = None) -> str:
+                  inventory: Any | None = None, new_defaults_html: str = "") -> str:
     """The settings screen: LLM, privacy toggles, automation (autostart + nightly
     synthesis), and a merge-only project adder. The API key is write-only — never
     rendered back, only a "set" hint.
@@ -1528,6 +1444,8 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
     syn = cfg.get("synthesis") or {}
     ini = cfg.get("init") or {}
     ret = cfg.get("retention") or {}
+    # For a missing key a form has to show what the code does without it
+    # (appconfig.WITHOUT_KEY), or saving would change a setting the user never touched.
 
     def _t(v: Any) -> str:
         return html.escape("" if v is None else str(v), quote=True)
@@ -1562,9 +1480,13 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
                   f'{html.escape(extra)}</p>')
 
     key_hint = ("•••• key is set (leave blank to keep it)"
-                if key_set else "paste your OpenRouter / OpenAI-compatible key")
+                if key_source else "paste your OpenRouter / OpenAI-compatible key")
+    key_note = f"The key in use comes from {key_source}." if key_source else ""
+    if key_source == keystore.CONFIG_FILE and sys.platform == "win32":
+        key_note += (f" It is plain text there. Run `tl key move`, or save the key again, "
+                     f"to keep it in {keystore.CREDENTIALS}.")
 
-    parts = ["<h1>Settings</h1>", banner]
+    parts = ["<h1>Settings</h1>", banner, new_defaults_html]
 
     # -- LLM (cloud / advanced) --
     from throughlog.llm.client import _derive_mode
@@ -1586,6 +1508,8 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         f'<span class="empty" style="font-weight:400">(cloud / fallback only)</span></label>'
         f'<input type="password" id="api_key" name="api_key" autocomplete="off" '
         f'placeholder="{html.escape(key_hint, quote=True)}"></span>'
+        + (f'<p class="empty" style="font-size:13px">{html.escape(key_note)}</p>'
+           if key_note else "") +
         f'<span class="fld"><label for="model">Model</label>'
         f'<input type="text" id="model" name="model" value="{_t(llm.get("model"))}"></span>'
         f'<span class="fld"><label for="base_url">Base URL</label>'
@@ -1621,10 +1545,10 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         '<p class="empty" style="font-size:13px">The sensitive-app denylist is <b>on</b> '
         'by default, and so is the change summary — it is derived <i>after</i> '
         'scrubbing, so it can only ever describe text that already survived the '
-        'secret filters. Clipboard previews are on but <b>scoped</b> — only what you '
-        'copy inside a tracked project. Keeping the diff text itself stays off. '
-        'Everything here is scrubbed and size-capped, and none of it leaves your '
-        'machine.</p>'
+        'secret filters. The text of a change is never stored. '
+        'Everything here is scrubbed and size-capped. With a cloud model, commit messages '
+        'and change summaries of your projects are part of what is sent to it. With only a '
+        'local model, they stay on your computer.</p>' + _disk_notice(disk_encryption) +
         '<form method="post" action="/settings/privacy">' + _hidden_token(token) +
         _checkbox("deny_sensitive_apps",
                   "Record banking, messaging and password apps as an anonymous time "
@@ -1640,20 +1564,11 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         'is recorded normally. <code>tl forget --app &lt;name&gt;</code> is how you '
         'remove what it missed, after the fact.</span></span>'
         + _checkbox("diff_digest",
-                    "Record what changed in a file: +/- line counts and the names of "
-                    "the functions touched (never a line of code)",
-                    bool(priv.get("diff_digest", True))) +
+                    "Record what changed in each commit: +/- line counts and the names "
+                    "of the functions touched (never a line of code)",
+                    bool(priv.get("diff_digest", False))) +
         _checkbox("commit_body", "Keep the body of commit messages",
-                  bool(priv.get("commit_body", True))) +
-        _checkbox("capture_diffs",
-                  "Also keep the scrubbed diff text itself (off by default — the "
-                  "summary above is what the journal reads)",
-                  bool(priv.get("capture_diffs"))) +
-        _checkbox("clipboard_preview",
-                  "Keep a scrubbed clipboard preview — only for copies made while a "
-                  "tracked project is in front (a copy from anywhere else is recorded "
-                  "as a kind and a length, never its text)",
-                  bool(priv.get("clipboard_preview", True))) +
+                  bool(priv.get("commit_body", False))) +
         f'<span class="fld"><label for="diff_max_lines">Max diff lines</label>'
         f'<input type="number" id="diff_max_lines" name="diff_max_lines" '
         f'value="{_t(priv.get("diff_max_lines", 400))}"></span>'
@@ -1669,10 +1584,10 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         '<p class="empty" style="font-size:13px">The raw capture store '
         '(<code>data/</code>) is the most sensitive thing here and the least valuable '
         'to keep — everything durable was already distilled into the journal. So it '
-        'ages out and <b>the journal never does</b>. Nothing is deleted automatically: '
-        'synthesis only tells you what is due, and '
-        '<code>tl retention --purge --yes</code> is what removes it. A day the journal '
-        'has no archive section for is held back rather than purged.</p>'
+        'ages out and <b>the journal never does</b>. Until you agree below, nothing is '
+        'deleted automatically: synthesis only tells you what is due, and '
+        '<code>tl retention --purge --yes</code> removes it. A day is kept until every '
+        'project with work in it has that day in its journal.</p>'
         '<form method="post" action="/settings/retention">' + _hidden_token(token) +
         _checkbox("enabled", "Age out the raw store",
                   bool(ret.get("enabled", True))) +
@@ -1683,7 +1598,10 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         f'<span class="fld"><label for="sidecar_days">Keep diff sidecars for (days)'
         f'</label>'
         f'<input type="number" min="0" id="sidecar_days" name="sidecar_days" '
-        f'value="{_t(ret.get("sidecar_days", 90))}"></span>'
+        f'value="{_t(ret.get("sidecar_days", 90))}"></span>' +
+        _checkbox("auto_delete", "Delete old days automatically once they are safely in "
+                  "the journal. They cannot be brought back.",
+                  bool(retention.policy_from(cfg).agreed)) +
         '<button class="btn primary">Save retention settings</button></form></section>'
     )
 
@@ -1699,9 +1617,10 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
                       ("16000", "Large — ~16k tokens (capable models)"),
                       ("200000", "Maximum — feed everything raw (big-context models)"),
                       ("0", "Legacy — condense very large days")]
-    budget_cur = str(syn.get("max_input_tokens", "auto")).strip().lower()
-    if budget_cur not in {v for v, _ in budget_presets}:
-        budget_cur = "auto"
+    budget_cur = str(syn.get("max_input_tokens", 0)).strip().lower()
+    if budget_cur not in {v for v, _ in budget_presets}:    # kept until the user picks another
+        budget_presets.append((budget_cur, f"{budget_cur} tokens (your own value)"
+                               if budget_cur.isdigit() else f"{budget_cur} (from config.json)"))
     # Every preset above "auto" is larger than a typical local window, and picking one that
     # the server cannot accept doesn't produce a bigger prompt — it produces a 400 and a day
     # of raw archive. The budget is capped for you; this is where you find that out.
@@ -1742,7 +1661,7 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
                 str(syn.get("summary_cadence", "off")).lower(),
                 [("off", "Off"), ("weekly", "Weekly"), ("monthly", "Monthly")]) +
         _checkbox("skip_unchanged", "Skip re-synthesizing unchanged projects "
-                  "(saves LLM calls on re-runs)", bool(syn.get("skip_unchanged", False))) +
+                  "(saves LLM calls on re-runs)", bool(syn.get("skip_unchanged", True))) +
         '<button class="btn primary">Save journal settings</button></form></section>'
     )
 
@@ -1828,7 +1747,10 @@ def settings_html(cfg: dict[str, Any], projects: list[dict[str, Any]], *,
         '<p class="empty" style="font-size:13px">A project\'s folder is what makes it '
         'observable. Adding one widens the privacy allowlist — you\'ll confirm first. '
         '"Synthesize on" spreads projects\' LLM calls across the week — the deterministic '
-        'archive still updates every night.</p>' + proj_list +
+        'archive still updates every night. To stop tracking a project, take it out of '
+        '<code>projects.json</code>. Its window titles older than '
+        f'{titles.KEEP_DAYS} days are then deleted, like those of everything outside your '
+        'projects.</p>' + proj_list +
         untracked_card_html(untracked or [], token) +
         '<form method="post" action="/settings/init" style="margin-top:14px">'
         + _hidden_token(token) +
@@ -2020,7 +1942,7 @@ def _llm_client(cfg: dict[str, Any]) -> Any:
         from throughlog.llm.client import LLMConfig, LLMClient
         c = LLMConfig.from_config(cfg)
         if c.resolve_key() or c.is_local:     # a local endpoint needs no key
-            return LLMClient(c)
+            return LLMClient(c, send_log=store.SendLog(data_dir(cfg) / store.DB_NAME))
     except Exception:
         pass
     return None
@@ -2124,7 +2046,9 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
             projects_nav = discover_projects(journal_dir, registry)
             status = read_status(data_dir_path)
             self._send(render_page(title, body, projects=projects_nav, active=active,
-                                   status=status), code=code)
+                                   status=status, privacy_mode=titles.mode_on(),
+                                   titles_problem=titles.problem_line(data_dir_path)),
+                       code=code)
 
         def _redirect(self, location: str) -> None:
             self.send_response(303)            # POST -> GET, so reloads don't re-POST
@@ -2148,6 +2072,15 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
             except Exception:
                 return ""
 
+        def _privacy_mode(self) -> bool | None:
+            """None where the switch would be about other data than the page shows, as in
+            the demo."""
+            try:
+                own = cfgmod.data_dir().resolve() == Path(data_dir_path).resolve()
+            except (ValueError, OSError):
+                return None
+            return titles.mode_on() if own else None
+
         def _synth_status(self) -> str:
             """What the last/current synthesis run did — read fresh per request, since
             the run happens in a *different* process and shares nothing but this file.
@@ -2158,6 +2091,13 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
             except Exception:
                 return ""
 
+        def _new_defaults(self, build: Any) -> str:
+            """The notice about new defaults. It never fails the page it is on."""
+            try:
+                return build(upgrade.current())
+            except Exception:
+                return ""
+
         def _render_overview(self, *, question: str = "", ans_html: str = "") -> None:
             projects_nav = discover_projects(journal_dir, registry)
             controls = control_bar_html(
@@ -2165,9 +2105,11 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                 can_quit=ctrl.can_quit,
                 capture_elsewhere=(not ctrl.has_capture
                                    and capture_is_live(data_dir_path)),
-                synth_status=self._synth_status())
+                synth_status=self._synth_status(), privacy_mode=self._privacy_mode())
             ask = ask_box_html(token, question=question, answer_html=ans_html)
-            body = overview_html(journal_dir, projects_nav, controls_html=controls,
+            body = overview_html(journal_dir, projects_nav,
+                                 controls_html=self._new_defaults(upgrade.banner_html)
+                                 + controls,
                                  chart_svg=self._chart_svg(), ask_html=ask,
                                  data_dir_path=data_dir_path)
             self._page("Overview", body, active="overview")
@@ -2181,16 +2123,20 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                 self._page("Settings", "".join(_error_card(m) for m in damaged),
                            active="settings", code=code)
                 return
-            cfg = self._cfg()
+            cfg = appconfig.settings_to_show()
             plist = _safe_load_projects()
             self._page("Settings",
                        settings_html(cfg, plist, token=token,
-                                     key_set=appconfig.key_is_set(cfg),
+                                     key_source=appconfig.key_source(cfg),
+                                     disk_encryption=diskcrypt.protection(data_dir_path),
                                      automation=automation_state(),
                                      saved=saved, added=added, error=error, note=note,
                                      untracked=untracked_work(data_dir_path, cfg, plist),
                                      recovered=recovered,
-                                     inventory=capture_inventory(data_dir_path)),
+                                     inventory=capture_inventory(data_dir_path),
+                                     new_defaults_html=self._new_defaults(
+                                         lambda n: upgrade.card_html(
+                                             n, cfg, _hidden_token(token)))),
                        active="settings", code=code)
 
         # -- GET ------------------------------------------------------------ #
@@ -2208,7 +2154,7 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                     plist = projects if projects is not None else _safe_load_projects()
                     if qs.get("raw", [""])[0] in ("1", "true", "yes"):
                         body = timeline_html(
-                            day_events(data_dir_path, date_key, plist), data_dir_path)
+                            day_events(data_dir_path, date_key, plist))
                     else:
                         body = day_shape_html(data_dir_path, date_key, days,
                                               projects=plist, expand=_expand(u),
@@ -2285,6 +2231,10 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                 elif path in ("/action/pause", "/action/resume"):
                     ctrl.toggle_pause()
                     self._redirect("/")
+                elif path == "/action/privacy" and self._privacy_mode() is not None \
+                        and field("on") in ("0", "1"):
+                    titles.switch(field("on") == "1", data_dir_path, journal_dir)
+                    self._redirect("/")
                 elif path == "/action/synthesize":
                     ctrl.synthesize()
                     self._redirect("/")
@@ -2313,33 +2263,41 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                         else:
                             patch["provider"] = "local"
                     effort = field("reasoning_effort").strip().lower()
-                    if effort in ("", "low", "medium", "high"):
+                    if effort in {val for val, _ in _REASONING_LEVELS}:   # else it stays
                         patch["reasoning_effort"] = effort     # "" clears -> default
                     rpm = field("max_requests_per_min").strip()
                     if rpm.isdigit():                          # 0 = no limit
                         patch["max_requests_per_min"] = int(rpm)
                     key = field("api_key").strip()
-                    if key:                       # blank -> keep the existing key
-                        patch["api_key"] = key
                     appconfig.update_llm(patch)
-                    self._redirect("/settings?saved=model")
+                    old_copy = bool(key) and appconfig.has_key_in_file()
+                    # Blank keeps the existing key.
+                    problem = appconfig.save_key(key) if key else ""
+                    if problem:
+                        self._render_settings(note="Saved model settings. The key is plain "
+                                                   f"text in config.json: {problem}.")
+                    elif old_copy:
+                        self._render_settings(note="Saved model settings. "
+                                                   + appconfig.OLD_KEY_ERASED)
+                    else:
+                        self._redirect("/settings?saved=model")
+                elif path == "/settings/defaults":
+                    if field("action") == "apply":
+                        chosen = upgrade.apply(form.get("use", []))
+                        self._render_settings(note=upgrade.applied_message(chosen))
+                    elif field("action") == "dismiss":
+                        upgrade.dismiss()
+                        self._render_settings(note=upgrade.DISMISSED)
+                    else:
+                        raise ValueError("Nothing was changed. Use one of the buttons.")
                 elif path == "/settings/local/use":
                     self._handle_local_use(field("choice").strip())
-                elif path == "/settings/local/pull":
-                    ref = field("hf_ref").strip() or field("curated").strip()
-                    self._handle_local_pull(ref, field("quant").strip() or None)
                 elif path == "/settings/local/test":
                     self._handle_local_test()
-                elif path == "/settings/local/serve":
-                    self._handle_local_serve()
-                elif path == "/settings/local/stop":
-                    self._handle_local_stop()
                 elif path == "/settings/privacy":
                     patch = {
-                        "capture_diffs": "capture_diffs" in form,
                         "diff_digest": "diff_digest" in form,
                         "commit_body": "commit_body" in form,
-                        "clipboard_preview": "clipboard_preview" in form,
                         "deny_sensitive_apps": "deny_sensitive_apps" in form,
                         # One term per line. Blank lines are dropped and the box is
                         # allowed to be empty — clearing it must mean "just the shipped
@@ -2356,7 +2314,8 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                     appconfig.update_privacy(patch)
                     self._redirect("/settings?saved=privacy")
                 elif path == "/settings/retention":
-                    patch = {"enabled": "enabled" in form}
+                    patch = {"enabled": "enabled" in form,
+                             "auto_delete": "auto_delete" in form}
                     for k in ("raw_days", "sidecar_days"):
                         v = field(k).strip()
                         if v:
@@ -2432,40 +2391,26 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
 
         # -- POST helpers (local model) ------------------------------------- #
         def _handle_local_use(self, choice: str) -> None:
-            """Point config at a detected model. ``choice`` is ``kind::ref`` from the picker;
-            we translate it to provider=local + endpoint + model via the guarded chokepoint."""
+            """Point config at a detected model. ``choice`` is ``ollama::name`` from the
+            picker; it becomes provider=local + endpoint + model via the guarded chokepoint."""
             from throughlog.llm import local as L
             kind, _, ref = choice.partition("::")
-            if kind == "ollama" and ref:
-                L.configure(endpoint=L.DEFAULT_OLLAMA, model=ref)
-            elif kind == "bundled" and ref:
-                L.configure(endpoint=_BUNDLED_ENDPOINT, model=L.DEFAULT_ALIAS)
-            else:
+            if kind != "ollama" or not ref:
                 self._render_settings(error="Pick a model to use.", code=400)
                 return
+            L.configure(endpoint=L.DEFAULT_OLLAMA, model=ref)
             self._redirect("/settings?saved=model")
-
-        def _handle_local_pull(self, ref: str, quant: str | None) -> None:
-            if not ref:
-                self._render_settings(error="Choose a curated model or enter a "
-                                            "Hugging Face reference.", code=400)
-                return
-            from throughlog.llm import local as L
-            started = start_background_pull(ref, quant=quant, models_dir=L.models_dir())
-            if not started:
-                self._render_settings(error="A download is already running — let it finish.",
-                                      code=409)
-                return
-            self._redirect("/settings")
 
         def _handle_local_test(self) -> None:
             from throughlog.llm.client import (LLMConfig, LLMClient, LLMError,
                                                _classify_error)
-            c = LLMConfig.from_config(self._cfg())
-            client = LLMClient(c)
+            cfg = self._cfg()
+            c = LLMConfig.from_config(cfg)
+            client = LLMClient(c, send_log=store.SendLog(data_dir(cfg) / store.DB_NAME))
             targets = client._targets()
             if not targets:
-                self._render_settings(error="No model configured to test.", code=400)
+                self._render_settings(error=c.local_model_problem()
+                                      or "No model configured to test.", code=400)
                 return
             try:
                 out = client.probe(targets[0])
@@ -2475,44 +2420,6 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                 verdict, _ = _classify_error(str(exc))
                 self._render_settings(error=f"Test failed — {verdict}", code=200)
 
-        def _handle_local_serve(self) -> None:
-            """Launch the bundled server over the first downloaded model, so a non-technical
-            user can close the loop without a terminal.
-
-            ``L.serve`` refuses when the port is already taken — without that guard a second
-            click silently started another process that loaded ~2.6 GB and then failed to
-            bind, invisibly, because it is detached and its stderr goes nowhere."""
-            from throughlog.llm import local as L
-            srv = L.server_status()
-            if srv["running"]:
-                self._render_settings(
-                    note=f"A local server is already running (pid {srv['pid']}) at "
-                         f"{srv['endpoint']}/v1 with n_ctx={srv['n_ctx']}.")
-                return
-            inst = L.installed_models()
-            if not inst:
-                self._render_settings(error="No downloaded model to serve — download one first "
-                                            "(Ollama models need no serve step).", code=400)
-                return
-            try:
-                L.serve(inst[0]["file"], detach=True, n_ctx=L.DEFAULT_N_CTX)
-                L.configure(endpoint=_BUNDLED_ENDPOINT, model=L.DEFAULT_ALIAS)
-                self._render_settings(
-                    note=f"Starting local server for {Path(inst[0]['file']).name} at "
-                         f"{_BUNDLED_ENDPOINT}/v1 (n_ctx={L.DEFAULT_N_CTX}) — give it a moment "
-                         f"to load, then Test connection.")
-            except L.LocalError as exc:
-                self._render_settings(error=str(exc), code=400)
-
-        def _handle_local_stop(self) -> None:
-            """Stop a server we started. Only ever signals a pid we recorded ourselves, so a
-            model server the user runs in their own terminal is never killed from here."""
-            from throughlog.llm import local as L
-            if L.stop_server():
-                self._render_settings(note="Local model server stopped.")
-            else:
-                self._render_settings(error="No local server of ours is running.", code=400)
-
         # -- POST helpers --------------------------------------------------- #
         def _handle_ask(self, question: str) -> None:
             ans_html = ""
@@ -2520,7 +2427,8 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                 from throughlog import ask as askmod
                 corpus = askmod.load_corpus(journal_dir)
                 client = _llm_client(self._cfg())
-                ans = askmod.answer(question, corpus, client)
+                ans = askmod.answer(question, corpus, client,
+                                    projects=cfgmod.registered_projects())
                 ans_html = answer_html(ans)
             self._render_overview(question=question, ans_html=ans_html)
 
@@ -2553,7 +2461,7 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
             # Reload the registry *before* backfilling: the allowlist is derived from
             # it, and the replayed commits are gated like any other event.
             recovered = backfill_project(entry, cfg, _safe_load_projects(),
-                                         data_dir_path) if entry else 0
+                                         data_dir_path, journal_dir) if entry else 0
             self._redirect(f"/settings?added={quote(str(entry.get('id', folder)))}"
                            f"&recovered={recovered}")
 
@@ -2586,8 +2494,21 @@ def make_server(host: str, port: int, *, journal_dir: Path, data_dir_path: Path,
                 csrf_token: str | None = None):
     """Construct (but do not start) the HTTPServer. Pass port 0 for an ephemeral
     port (used by tests)."""
+    import os
+    import socket
     from http.server import HTTPServer
-    return HTTPServer((host, port),
+
+    class _OneServer(HTTPServer):
+        """On Windows the address reuse HTTPServer asks for lets a second dashboard
+        bind the same port, and requests then reach either one."""
+        allow_reuse_address = os.name != "nt"
+
+        def server_bind(self) -> None:
+            if os.name == "nt":
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            super().server_bind()
+
+    return _OneServer((host, port),
                       build_handler(journal_dir, data_dir_path, registry,
                                     projects=projects, controller=controller,
                                     csrf_token=csrf_token))

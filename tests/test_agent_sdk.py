@@ -3,45 +3,17 @@ import os
 import sys
 import tempfile
 import unittest
-import urllib.error
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from throughlog import agent_sdk
+from throughlog import capture
+from throughlog import config as cfgmod
 from throughlog.agent_sdk import AgentReporter, build_report
 from throughlog.schema import validate, AGENT_REPORT
 from throughlog.sources.agent_ingest import ingest_report, ingest_drop_folder
 from throughlog.categorize import categorize_events
-
-
-# --------------------------------------------------------------------------- #
-# Fake HTTP openers (no network)
-# --------------------------------------------------------------------------- #
-class _Resp:
-    def __init__(self, status): self.status = status
-    def __enter__(self): return self
-    def __exit__(self, *a): return False
-    def getcode(self): return self.status
-    def read(self): return b""
-
-
-def _ok_opener(status=202):
-    def _open(req, timeout=None):
-        return _Resp(status)
-    return _open
-
-
-def _http_error_opener(code=422):
-    def _open(req, timeout=None):
-        raise urllib.error.HTTPError(req.full_url, code, "rejected", {}, None)
-    return _open
-
-
-def _net_fail_opener():
-    def _open(req, timeout=None):
-        raise urllib.error.URLError("connection refused")
-    return _open
 
 
 # --------------------------------------------------------------------------- #
@@ -92,59 +64,58 @@ class WedgeRoundTrip(unittest.TestCase):
 # Transport
 # --------------------------------------------------------------------------- #
 class Transport(unittest.TestCase):
-    def test_http_success(self):
-        r = AgentReporter(identity="agent:x", opener=_ok_opener(202))
-        res = r.report("hello", repo="github.com/me/r")
-        self.assertTrue(res.ok)
-        self.assertEqual(res.transport, "http")
-        self.assertEqual(res.status, 202)
+    """The only way out of the SDK is a file in the local report folder."""
 
-    def test_http_rejection_surfaces(self):
-        r = AgentReporter(identity="agent:x", opener=_http_error_opener(422))
-        res = r.report("hello")
-        self.assertFalse(res.ok)
-        self.assertEqual(res.transport, "http")
-        self.assertEqual(res.status, 422)
-
-    def test_token_header_is_set(self):
-        seen = {}
-
-        def _open(req, timeout=None):
-            seen["auth"] = req.headers.get("Authorization")
-            return _Resp(202)
-
-        AgentReporter(identity="agent:x", token="secret", opener=_open).report("hi")
-        self.assertEqual(seen["auth"], "Bearer secret")
-
-    def test_network_failure_without_drop_is_failed(self):
-        r = AgentReporter(identity="agent:x", opener=_net_fail_opener())
-        res = r.report("hi")
-        self.assertFalse(res.ok)
-        self.assertEqual(res.transport, "failed")
-
-    def test_network_failure_falls_back_to_drop_and_is_ingestable(self):
+    def test_a_report_lands_in_the_folder_and_is_ingestable(self):
         with tempfile.TemporaryDirectory() as d:
             drop = Path(d) / "agent_drop"
-            r = AgentReporter(identity="agent:x", opener=_net_fail_opener(),
-                              drop_dir=drop)
-            res = r.report("dropped work", repo="github.com/me/r")
+            res = AgentReporter(identity="agent:x", drop_dir=drop).report(
+                "dropped work", repo="github.com/me/r")
             self.assertTrue(res.ok)
-            self.assertEqual(res.transport, "drop")
-            self.assertTrue(Path(res.path).exists())
+            self.assertEqual(list(drop.iterdir()), [Path(res.path)])   # no temp left
 
-            # The dropped file must be valid and ingestable through the bus path.
-            files = list(drop.glob("*.json"))
-            self.assertEqual(len(files), 1)
-            raw = json.loads(files[0].read_text(encoding="utf-8"))
-            ev = ingest_report(raw)
-            self.assertEqual(ev.trust, "validated")
-            self.assertEqual(ev.payload["summary"], "dropped work")
-
-            # And ingest_drop_folder drains it through a collecting emitter.
             collected = []
             ingest_drop_folder(type("E", (), {"emit": lambda s, e: collected.append(e)})(),
                                drop)
-            self.assertEqual(len(collected), 1)
+            [ev] = collected
+            self.assertEqual(ev.trust, "validated")
+            self.assertEqual(ev.payload["summary"], "dropped work")
+
+    def test_an_unwritable_folder_is_reported_not_raised(self):
+        with tempfile.TemporaryDirectory() as d:
+            blocker = Path(d) / "a_file"
+            blocker.write_text("x", encoding="utf-8")
+            res = AgentReporter(identity="agent:x", drop_dir=blocker).report("hi")
+            self.assertFalse(res.ok)
+            self.assertIsNone(res.path)
+            self.assertTrue(res.error)
+
+    def test_the_default_folder_is_the_one_capture_watches(self):
+        # An environment variable must not move the reports: capture would not
+        # follow it, and they would be written but never read.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            config_path = root / "config.json"
+            config_path.write_text(
+                json.dumps({"paths": {"data_dir": str(root / "store")}}), encoding="utf-8")
+            with mock.patch.object(cfgmod, "CONFIG_PATH", config_path), \
+                    mock.patch.object(cfgmod, "PROJECTS_PATH", root / "projects.json"), \
+                    mock.patch.dict(os.environ, {"TL_DROP_DIR": str(root / "elsewhere")}), \
+                    mock.patch.object(capture, "build_sources",
+                                      wraps=capture.build_sources) as build:
+                capture.build_runtime()
+                res = AgentReporter(identity="agent:x").report("hi")
+            self.assertTrue(res.ok, res.error)
+            watched = Path(build.call_args.kwargs["agent_drop_dir"])
+            self.assertEqual(Path(res.path).parent, watched)
+            self.assertEqual(watched, root / "store" / "agent_drop")
+
+class DefaultFolder(unittest.TestCase):
+    def test_a_report_without_a_folder_names_the_current_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            AgentReporter(identity="agent:x", drop_dir=d).report("did it")
+            f, = Path(d).glob("*.json")
+            self.assertEqual(json.loads(f.read_text("utf-8"))["payload"]["repo"], os.getcwd())
 
 
 if __name__ == "__main__":

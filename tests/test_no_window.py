@@ -41,11 +41,6 @@ class NoWindowFlag(unittest.TestCase):
             gitlog.run_git(["git", "log"])
         self.assertEqual(_FakePopen.calls[0].get("creationflags"), NO_WINDOW)
 
-    def test_git_diff_worktree(self):
-        with mock.patch.object(subprocess, "Popen", _FakePopen):
-            fs_git._git_diff_worktree(".", "x.py", 100)
-        self.assertEqual(_FakePopen.calls[0].get("creationflags"), NO_WINDOW)
-
     def test_check_ignore(self):
         seen = {}
 

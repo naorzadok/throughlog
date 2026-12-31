@@ -27,8 +27,8 @@ class TaskXml(unittest.TestCase):
         self.assertNotIn("-m throughlog.cli capture", xml)
 
     def test_capture_flags_appended(self):
-        xml = deploy.capture_task_xml(no_clipboard=True, no_agents=True)
-        self.assertIn("-m throughlog.cli capture --no-clipboard --no-agents", xml)
+        xml = deploy.capture_task_xml(no_agents=True, no_git=True)
+        self.assertIn("-m throughlog.cli capture --no-agents --no-git", xml)
 
     def test_synthesis_daily_trigger(self):
         xml = deploy.synthesis_task_xml(time_hhmm="22:30", start_day=date(2026, 1, 2))
