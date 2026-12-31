@@ -24,6 +24,7 @@ from throughlog.privacy.allowlist import Allowlist
 from throughlog.privacy.app_policy import AppPolicy
 from throughlog.privacy.titles import TITLE_NOT_KEPT
 from throughlog.schema import NormalizedEvent
+from throughlog.timeline import save_count
 
 PROJECTS = [{"id": "throughlog", "name": "throughlog", "status": "active", 
              "signals": {"paths": [REPO], "keywords": ["throughlog"]}},
@@ -471,6 +472,7 @@ class WayBack(Importing):
         self.day_file(self.sample())
         expected = plain(self.read()[0])
         self.run_import(now=datetime.fromisoformat(at(0)))
+        self.file.unlink()
         out = self.dir / "back"
         done = importer.export(self.setup(), out)
         self.assertEqual((done.written, done.problems), ([out / f"{DAY}.jsonl"], []))
@@ -530,8 +532,10 @@ class WayBack(Importing):
         done = importer.export(self.setup(), self.dir / "back")
         self.assertEqual([p.stem for p in done.written], [self.OLD])
 
-    def test_an_old_file_that_lost_lines_is_written_and_named(self) -> None:
+    def test_an_old_file_that_lost_lines_is_written_in_full(self) -> None:
         early = self.two_days()
+        with self.db() as db:
+            events, saves = len(db.day_rows(self.OLD).events), db.file_days(self.OLD)
         for n, keep in enumerate((lambda x: x[1:], lambda x: x[:1] + x[2:], lambda x: x[:2] + x[3:],
                                   lambda x: x[:5])):
             with self.subTest(n):
@@ -539,7 +543,12 @@ class WayBack(Importing):
                 early.write_bytes(b"".join(keep(whole.splitlines(True))))
                 done = importer.export(self.setup(), self.dir / f"back{n}")
                 self.assertEqual([p.stem for p in done.written], [self.OLD])
-                self.assertIn("2026-06-20", "\n".join(done.problems))
+                self.assertEqual(done.problems, [])
+                lines = store.read_day(done.written[0])[0]
+                self.assertEqual(len([e for e in lines if e["type"] != "FILE_CHANGE"]), events)
+                self.assertEqual(sum(save_count(e["payload"]) for e in lines
+                                     if e["type"] == "FILE_CHANGE"),
+                                 sum(f["saves"] for f in saves) + 1)    # and one in build/
                 early.write_bytes(whole)
 
     def test_a_deleted_day_does_not_come_back(self) -> None:
@@ -670,6 +679,7 @@ class Command(Importing):
         self.tl("--delete-old-files", answer="y")
         code, text = self.tl("--export", str(self.dir / "back"))
         self.assertEqual((code, "1 days written" in text), (0, True), text)
+        self.assertIn("in place of the ones with the same name. Keep the old ones aside", text)
         with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute("UPDATE events SET body = '{' WHERE event_id = 'focus-1'")
         code, text = self.tl("--export", str(self.dir / "again"))
