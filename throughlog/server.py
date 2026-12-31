@@ -25,7 +25,6 @@ import os
 import re
 import secrets
 import sys
-import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any

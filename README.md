@@ -198,6 +198,8 @@ python -m throughlog.llm.client --smoke         # a realistically-sized prompt, 
 
 Any other OpenAI-compatible server works too: set `llm.local_endpoint` to its loopback address. Only Ollama reports its context window, so for another server set `llm.local_context` as well.
 
+If an earlier version downloaded models for you, they are still in `~/.throughlog/models`, about 1 GB each. ThroughLog no longer uses them, so you can delete that folder.
+
 **`llm.mode` decides where prompts may go, and it is enforced, not advisory:**
 
 | mode | behaviour |
@@ -232,7 +234,7 @@ The system watches your machine all day — active window titles, file saves, ke
 
 ## Full walkthrough
 
-`README.md` is the tour; [`instructions.md`](instructions.md) is the complete from-scratch guide — install, configure, capture, synthesize, serve, report, pull, autostart, and troubleshooting.
+`README.md` is the tour; [`instructions.md`](instructions.md) is the complete from-scratch guide — install, configure, capture, synthesize, serve, report, autostart, and troubleshooting.
 
 ## License
 

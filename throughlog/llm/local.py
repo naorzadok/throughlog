@@ -35,7 +35,9 @@ def ollama_models(endpoint: str = DEFAULT_OLLAMA, *,
                   opener: Callable[..., Any] | None = None) -> list[dict[str, Any]]:
     """Models a running Ollama has, via ``GET /api/tags``. Returns [] when
     Ollama isn't running — never raises (it's a best-effort probe)."""
-    opener = opener or urllib.request.urlopen
+    from throughlog.llm.client import open_url
+
+    opener = opener or open_url
     try:
         with opener(f"{endpoint.rstrip('/')}/api/tags", timeout=1) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
@@ -70,12 +72,12 @@ def probe_context(endpoint: str, model: str = "", *,
       2. unknown (0) — the caller falls back to ``CONSERVATIVE_N_CTX`` rather than guess high.
     An endpoint off this machine is never asked: ``llm.mode=local`` opens no such connection,
     not even for metadata. Never raises; an unreachable or surprising server yields 0."""
-    from throughlog.llm.client import _loopback_host
+    from throughlog.llm.client import _loopback_host, open_url
 
     if not _loopback_host(endpoint):
         return 0
     root = endpoint.rstrip("/").removesuffix("/v1")
-    opener = opener or urllib.request.urlopen
+    opener = opener or open_url
     try:
         req = urllib.request.Request(f"{root}/api/show", method="POST",
                                      data=json.dumps({"model": model}).encode("utf-8"),

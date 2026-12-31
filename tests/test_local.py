@@ -6,9 +6,13 @@ import contextlib
 import io
 import json
 import os
+import socket
 import sys
+import threading
 import unittest
 import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -690,7 +694,7 @@ class NewAndOldSettings(unittest.TestCase):
             with mock.patch.object(cfgmod, "CONFIG_PATH", path), \
                     mock.patch.object(L, "port_in_use", return_value=False), \
                     mock.patch.object(L, "ollama_models", return_value=[]), \
-                    mock.patch("urllib.request.urlopen", side_effect=urllib.error.URLError("off")), \
+                    mock.patch("throughlog.llm.client.open_url", side_effect=urllib.error.URLError("off")), \
                     contextlib.redirect_stdout(out):
                 self.assertEqual(cli.main(["local", "status"]), 0)
                 cli.build_client(cfgmod.load_config(), enable=True)
@@ -716,7 +720,7 @@ class LocalModeOpensNothingOffThisMachine(unittest.TestCase):
             path = Path(d) / "config.json"
             path.write_text(json.dumps(cfg), encoding="utf-8")
             with mock.patch.object(cfgmod, "CONFIG_PATH", path), \
-                    mock.patch("urllib.request.urlopen", side_effect=refuse), \
+                    mock.patch("throughlog.llm.client.open_url", side_effect=refuse), \
                     mock.patch("socket.create_connection", side_effect=refuse), \
                     contextlib.redirect_stdout(io.StringIO()):
                 cfgmod.local_input_budget(cfg)
@@ -724,6 +728,138 @@ class LocalModeOpensNothingOffThisMachine(unittest.TestCase):
                 cli.build_client(cfg, enable=True)
         self.assertEqual([u for u in seen if "192.0.2.7" in u], [])
         self.assertEqual([u for u in seen if "Request" in u], [])
+
+
+class ThePreflightAndStatus(unittest.TestCase):
+    def preflight(self, **llm) -> str:
+        out = io.StringIO()
+        with mock.patch.object(L, "port_in_use", return_value=False), \
+                contextlib.redirect_stdout(out):
+            cli._warn_local_preflight(LLMConfig.from_config(_cfg(**llm)), _cfg(**llm))
+        return out.getvalue()
+
+    def test_no_answer_names_ollamas_address_and_where_to_pick_it(self):
+        said = self.preflight(mode="local", local_model="local",
+                              local_endpoint="http://127.0.0.1:8080")
+        self.assertIn(L.DEFAULT_OLLAMA, said)
+        self.assertIn("Settings > Local model", said)
+
+    def test_hybrid_without_a_local_model_says_the_cloud_is_used(self):
+        said = self.preflight(mode="hybrid", api_key="k", model_fallback="cloud/x")
+        self.assertIn("llm.local_model is empty", said)
+        self.assertIn("cloud fallback", said)
+        self.assertNotIn("cloud fallback", self.preflight(mode="local"))
+
+    def test_status_works_before_there_is_a_config_file(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / "config.json"
+            out = io.StringIO()
+            with mock.patch.object(cfgmod, "CONFIG_PATH", path), \
+                    mock.patch.object(L, "port_in_use", return_value=False), \
+                    mock.patch.object(L, "ollama_models", return_value=[]), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["local", "status"]), 0)
+            self.assertIn("endpoint", out.getvalue())
+            self.assertFalse(path.exists())
+
+
+# --------------------------------------------------------------------------- #
+# Proxies and redirects: a request to this machine stays on it
+# --------------------------------------------------------------------------- #
+class LoopbackRequestsStayHere(unittest.TestCase):
+    """Real loopback servers stand in for the model server and for a proxy. A connection
+    anywhere else is recorded and refused, so a failing test sends nothing out."""
+
+    def setUp(self):
+        self.outside: list = []
+        real = socket.create_connection
+
+        def guard(address, *a, **k):
+            if address[0] not in ("127.0.0.1", "localhost", "::1"):
+                self.outside.append(address)
+                raise OSError("tests stay on this machine")
+            return real(address, *a, **k)
+
+        for patch in (mock.patch("socket.create_connection", guard),
+                      mock.patch.object(urllib.request, "_opener", None),
+                      mock.patch.dict(os.environ)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        for name in list(os.environ):
+            if name.lower().endswith("_proxy"):
+                del os.environ[name]
+
+    def serve(self, redirect: str = "") -> tuple[str, list]:
+        seen: list = []
+        body = json.dumps({"choices": [{"message": {"content": "pong"}}],
+                           "model_info": {"llama.context_length": 9000},
+                           "models": [{"name": "q:3b"}]}).encode()
+
+        class Handler(BaseHTTPRequestHandler):
+            def answer(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                seen.append(self.path)
+                self.send_response(302 if redirect else 200)
+                if redirect:
+                    self.send_header("Location", redirect)
+                self.send_header("Content-Length", "0" if redirect else str(len(body)))
+                self.end_headers()
+                if not redirect:
+                    self.wfile.write(body)
+
+            do_GET = do_POST = answer
+
+            def log_message(self, *a):
+                pass
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return f"http://127.0.0.1:{httpd.server_address[1]}", seen
+
+    def chat(self, **llm) -> str:
+        cfg = LLMConfig.from_config(_cfg(local_model="m", local_context=4096, **llm))
+        return LLMClient(cfg, sleep=lambda _: None).chat("s", "u")
+
+    def use_proxy(self) -> list:
+        url, seen = self.serve()
+        os.environ["HTTP_PROXY"] = os.environ["http_proxy"] = url
+        return seen
+
+    def test_chat_does_not_go_through_a_proxy(self):
+        for mode in ("local", "hybrid"):
+            with self.subTest(mode=mode):
+                url, seen = self.serve()
+                proxied = self.use_proxy()
+                self.assertEqual(self.chat(mode=mode, local_endpoint=url), "pong")
+                self.assertEqual((proxied, seen), ([], ["/v1/chat/completions"]))
+
+    def test_the_window_probe_and_detection_do_not_go_through_a_proxy(self):
+        url, seen = self.serve()
+        proxied = self.use_proxy()
+        self.assertEqual(L.probe_context(url, "m"), 9000)
+        self.assertEqual([m["name"] for m in L.ollama_models(url)], ["q:3b"])
+        self.assertEqual((proxied, seen), ([], ["/api/show", "/api/tags"]))
+
+    def test_no_redirect_is_followed_off_this_machine(self):
+        url, seen = self.serve(redirect="http://elsewhere.invalid/x")
+        for mode in ("local", "hybrid"):
+            with self.subTest(mode=mode), self.assertRaises(LLMError):
+                self.chat(mode=mode, local_endpoint=url)
+        self.assertEqual(L.probe_context(url, "m"), 0)
+        self.assertEqual(L.ollama_models(url), [])
+        self.assertTrue(seen)
+        self.assertEqual(self.outside, [])
+
+    def test_a_cloud_model_still_goes_through_the_proxy(self):
+        proxied = self.use_proxy()
+        reply = self.chat(mode="cloud", api_key="k", base_url="http://model.invalid/v1",
+                          model="cloud/x")
+        self.assertEqual(reply, "pong")
+        self.assertEqual(proxied, ["http://model.invalid/v1/chat/completions"])
+        self.assertEqual(self.outside, [])
 
 
 if __name__ == "__main__":

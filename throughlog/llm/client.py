@@ -371,6 +371,26 @@ def _loopback_host(url: str) -> bool:
     return host in ("localhost", "127.0.0.1", "::1") or host.endswith(".localhost")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None                     # the 3xx then surfaces as an HTTPError
+
+
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+def open_url(req: Any, *, timeout: float) -> Any:
+    """``urlopen``, except that a request to this machine stays on it.
+
+    The plain opener sends even a loopback request to a proxy named in the environment,
+    prompt and all, and follows a redirect wherever it points. Other addresses keep both,
+    because a proxy can be the only way to reach a cloud model."""
+    url = req if isinstance(req, str) else req.full_url
+    if _loopback_host(url):
+        return _DIRECT.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 def _ensure_v1(endpoint: str) -> str:
     """Normalize a local endpoint to its OpenAI-compatible ``/v1`` root (Ollama, llama.cpp,
     LM Studio all serve there), so a bare ``http://localhost:11434`` works out of the box."""
@@ -412,7 +432,7 @@ class LLMClient:
         # The lasting record of what left for a model (``store.SendLog``). The app
         # supplies one; without it nothing is recorded.
         self.send_log = send_log
-        self._opener = opener or urllib.request.urlopen
+        self._opener = opener or open_url
         self._sleep = sleep
         self._mono = monotonic
         # Per-call metering log (observability only). Appended one row per chat();

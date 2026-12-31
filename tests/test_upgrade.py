@@ -24,7 +24,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from throughlog import appconfig, cli, keystore, retention, server, upgrade
+from throughlog import appconfig, cli, hooks, keystore, retention, server, upgrade
 from throughlog import config as cfgmod
 from throughlog.llm.client import LLMConfig
 from throughlog.safejson import UnreadableFile
@@ -74,6 +74,7 @@ STAGE_1 = copy.deepcopy(STAGE_0)
 for _key in ("capture_diffs", "clipboard_preview", "clipboard_preview_chars"):
     del STAGE_1["privacy"][_key]
 del STAGE_1["relay"], STAGE_1["sync"], STAGE_1["integrations"]
+STAGE_1["llm"].update(local_endpoint="http://127.0.0.1:11434", local_model="")
 STAGE_1["retention"]["auto_delete_agreed"] = ""
 
 # The first public release, before the privacy, capture and batching settings existed.
@@ -92,7 +93,8 @@ FIRST_RELEASE = {
     "paths": {"data_dir": "data", "diaries_dir": "diaries"},
 }
 
-RAISED = ["llm.model_fallback", "llm.reasoning_effort", "synthesis.entry_max_tokens"]
+RAISED = ["llm.model_fallback", "llm.reasoning_effort", "llm.local_endpoint",
+          "synthesis.entry_max_tokens"]
 REMOVED = ("relay", "sync", "privacy.capture_diffs", "privacy.clipboard_preview",
            "privacy.clipboard_preview_chars", "integrations.github")
 
@@ -114,6 +116,9 @@ class SettingsFile(unittest.TestCase):
             patch = mock.patch.object(cfgmod, target, value)
             patch.start()
             self.addCleanup(patch.stop)
+        home = mock.patch.object(hooks.Path, "home", return_value=self.tmp / "home")
+        home.start()
+        self.addCleanup(home.stop)
 
     def write(self, config) -> bytes:
         self.path.write_text(json.dumps(config), encoding="utf-8")
@@ -144,8 +149,8 @@ class EveryStage(SettingsFile):
         for name in REMOVED:
             self.assertIn(name, upgrade.notice(BEFORE_STAGE_0).removed)
 
-    def test_stage_0_names_only_the_removed_settings(self):
-        self.assertEqual(names(STAGE_0), [])
+    def test_stage_0_names_the_removed_settings_and_the_old_server_address(self):
+        self.assertEqual(names(STAGE_0), ["llm.local_endpoint"])
         for name in REMOVED:
             self.assertIn(name, upgrade.notice(STAGE_0).removed)
 
@@ -228,7 +233,17 @@ class Offering(unittest.TestCase):
         config["llm"].update(model_fallback="", reasoning_effort="high")
         config["synthesis"]["entry_max_tokens"] = 900
         config["privacy"]["commit_body"] = False
-        self.assertEqual(names(config), [])
+        self.assertEqual(names(config), ["llm.local_endpoint"])
+
+    def test_the_old_server_address_is_offered_only_with_the_old_model_name(self):
+        for model, endpoint, offered in (
+                ("local", "http://127.0.0.1:8080", True),
+                ("qwen2.5:3b", "http://127.0.0.1:8080", False),
+                ("", "http://127.0.0.1:8080", False),
+                ("local", "http://127.0.0.1:1234", False)):
+            config = {"llm": {"local_endpoint": endpoint, "local_model": model}}
+            self.assertEqual("llm.local_endpoint" in names(config), offered, config)
+        self.assertNotIn("llm.local_endpoint", names({"llm": {"local_model": "local"}}))
 
     def test_a_missing_model_is_not_filled_in(self):
         self.assertNotIn("llm.model_fallback", names({"llm": {"mode": "hybrid"}}))
@@ -369,6 +384,55 @@ class Command(SettingsFile):
         self.assertEqual(self.path.read_bytes(), before)
 
 
+class OldCursorHookIsNamed(SettingsFile):
+    """An installed Cursor hook points at a script that is gone, so it has to be said."""
+
+    def hook(self, text: str | None = None) -> Path:
+        path = self.tmp / "home" / ".cursor" / "hooks.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text if text is not None else json.dumps(
+            {"version": 1, "hooks": {"stop": [{"command": "python tl_hook.py"}]}}),
+            encoding="utf-8")
+        return path
+
+    def test_every_place_that_shows_the_notice_says_how_to_remove_it(self):
+        self.write(STAGE_1)
+        path = self.hook()
+        before = path.read_bytes(), self.path.read_bytes()
+        n = upgrade.current()
+        self.assertTrue(n)
+        for text in ("\n".join(upgrade.start_lines(n)), "\n".join(upgrade.text_lines(n, STAGE_1)),
+                     upgrade.card_html(n, STAGE_1, "")):
+            self.assertIn("tl hook disable cursor", text)
+        self.assertIn("Cursor", n.line)
+        self.assertNotIn("<button", upgrade.card_html(n, STAGE_1, ""))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["defaults"]), 0)
+        self.assertIn("tl hook disable cursor", out.getvalue())
+        self.assertEqual((path.read_bytes(), self.path.read_bytes()), before)
+
+    def test_it_stays_after_a_dismiss_and_goes_once_the_hook_is_gone(self):
+        self.write(BEFORE_STAGE_0)
+        self.hook()
+        upgrade.dismiss()
+        self.assertIn("tl hook disable cursor", "\n".join(upgrade.start_lines(upgrade.current())))
+        self.assertTrue(hooks.uninstall_hook("cursor")[0])
+        self.assertFalse(upgrade.current())
+
+    def test_it_is_said_without_a_settings_file(self):
+        self.hook()
+        self.assertTrue(upgrade.current())
+        self.assertFalse(self.path.exists())
+
+    def test_a_missing_or_unreadable_cursor_file_says_nothing(self):
+        self.write(STAGE_1)
+        self.assertFalse(upgrade.current())
+        for text in ("{", "[]", '{"hooks": 3}', '{"hooks": {"stop": [3]}}'):
+            self.hook(text)
+            self.assertFalse(upgrade.current(), text)
+
+
 class RunningDashboard(SettingsFile):
 
     def setUp(self):
@@ -410,22 +474,22 @@ class Dashboard(RunningDashboard):
 
     def test_the_first_page_and_settings_show_it_and_write_nothing(self):
         before = self.write(BEFORE_STAGE_0)
-        self.assertIn("3 new default settings are not active", self.get("/"))
+        self.assertIn("4 new default settings are not active", self.get("/"))
         page = self.get("/settings")
         for name in (*RAISED, *REMOVED):
             self.assertIn(name, page)
         card = page[page.index('id="new-defaults"'):].split("</section>")[0]
-        self.assertEqual(card.count('name="use"'), 3)
+        self.assertEqual(card.count('name="use"'), 4)
         self.assertNotIn("checked", card)
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_only_ticked_ones_are_applied(self):
         self.write(BEFORE_STAGE_0)
         code, page = self.post("/settings/defaults", ("action", "apply"),
-                               ("use", RAISED[1]), ("use", RAISED[2]))
+                               ("use", RAISED[1]), ("use", RAISED[3]))
         self.assertEqual(code, 200)
         self.assertIn("Now in use: llm.reasoning_effort, synthesis.entry_max_tokens", page)
-        self.assertEqual(names(self.saved()), RAISED[:1])
+        self.assertEqual(names(self.saved()), [RAISED[0], RAISED[2]])
 
     def test_dismissing_hides_it_everywhere(self):
         self.write(BEFORE_STAGE_0)
@@ -607,7 +671,7 @@ class Tray(SettingsFile):
     def test_the_menu_line_is_there_only_while_there_is_something_to_say(self):
         from throughlog import tray
         self.write(BEFORE_STAGE_0)
-        self.assertIn("3 new default settings", tray.upgrade_line())
+        self.assertIn("4 new default settings", tray.upgrade_line())
         upgrade.dismiss()
         self.assertEqual(tray.upgrade_line(), "")
 

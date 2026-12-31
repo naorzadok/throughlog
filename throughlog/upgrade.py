@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import html
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +47,7 @@ class Default:
     shipped: tuple[Any, ...] = ()   # what earlier example files had here
     warning: str = ""               # required if it sends more out or deletes anything
     limit: str = ""                 # the default that keeps this one within a size limit
+    only_with: tuple[str, Any] | None = None   # (key, value) its section must also hold
 
     @property
     def name(self) -> str:
@@ -71,6 +72,12 @@ DEFAULTS: tuple[Default, ...] = (
             absent="", shipped=("",)),
     Default("llm", "max_requests_per_min", 18, 1,
             "Spaces out requests so a free model does not refuse them.", absent=0),
+    # The old example named the server ThroughLog used to start. An address beside any
+    # other model name is the user's own server.
+    Default("llm", "local_endpoint", "http://127.0.0.1:11434", 1,
+            "Points the local model at Ollama's address, not at the server ThroughLog "
+            "used to start. Then choose the model under Settings > Local model.",
+            shipped=("http://127.0.0.1:8080",), only_with=("local_model", "local")),
     Default("privacy", "diff_digest", True, 1,
             "Records line counts and the names of the functions touched in each commit, "
             "never the code.", absent=False,
@@ -118,9 +125,10 @@ class Notice:
     """What to tell the user. False when there is nothing to say."""
     offers: tuple[Default, ...] = ()
     removed: str = ""               # settings in the file that no longer do anything
+    cursor: str = ""                # how to remove a hook that now fails
 
     def __bool__(self) -> bool:
-        return bool(self.offers or self.removed)
+        return bool(self.offers or self.removed or self.cursor)
 
     @property
     def line(self) -> str:
@@ -129,6 +137,8 @@ class Notice:
         parts = [f"{n} new default setting{'s are' if n != 1 else ' is'} not active."] if n else []
         if self.removed:
             parts.append("Some of your settings no longer do anything.")
+        if self.cursor:
+            parts.append("A Cursor hook needs removing.")
         return " ".join(parts)
 
 
@@ -147,6 +157,8 @@ def _inactive(d: Default, config: dict[str, Any]) -> bool:
         section = {}
     if not isinstance(section, dict):
         return False                # not ours to understand, so not ours to write into
+    if d.only_with and section.get(d.only_with[0]) != d.only_with[1]:
+        return False
     if d.key not in section:
         return d.absent is not None and d.absent != d.value
     current = section[d.key]
@@ -172,13 +184,33 @@ def notice(config: dict[str, Any]) -> Notice:
         removed=cfgmod.removed_settings_notice(config) if REMOVED_SINCE > seen else "")
 
 
-def current() -> Notice:
-    """The notice for ``config.json``, or an empty one when it is missing or unreadable:
-    whoever needs the file reports that, and a notice must never break a page or a tray."""
+def _old_cursor_hook() -> str:
+    """What to say while Cursor still runs our removed hook script, or ``""``.
+
+    It comes from Cursor's file, not from ``config.json``, so dismissing does not hide it:
+    it goes when the hook does. That file is only ever read here."""
     try:
-        return notice(cfgmod.load_config())
+        from throughlog import hooks
+        commands = [f"`tl hook disable cursor{flag}`"
+                    for scope, flag in (("user", ""), ("project", " --scope project"))
+                    if hooks.is_installed("cursor", hooks.settings_path("cursor", scope=scope))]
     except Exception:                                  # noqa: BLE001
-        return Notice()
+        return ""
+    if not commands:
+        return ""
+    return ("Cursor still runs a ThroughLog hook that no longer exists, and its work is "
+            "not recorded. Run " + " and ".join(commands) + ".")
+
+
+def current() -> Notice:
+    """The notice for ``config.json`` and Cursor's hooks. A missing or unreadable file
+    adds nothing: whoever needs it reports that, and a notice must never break a page or
+    a tray."""
+    try:
+        found = notice(cfgmod.load_config())
+    except Exception:                                  # noqa: BLE001
+        found = Notice()
+    return replace(found, cursor=_old_cursor_hook())
 
 
 def current_value(d: Default, config: dict[str, Any]) -> str:
@@ -263,16 +295,17 @@ def card_html(n: Notice, config: dict[str, Any], token_field: str) -> str:
     intro = ('<p class="empty" style="font-size:13px">These defaults are newer than your '
              'settings file, so they are not active. Nothing changes unless you choose '
              'it.</p>' if rows else "")
-    removed = f'<p class="note">{html.escape(n.removed)}</p>' if n.removed else ""
+    removed = "".join(f'<p class="note">{html.escape(text)}</p>'
+                      for text in (n.removed, n.cursor) if text)
     use = ('<button class="btn primary" name="action" value="apply">Use the ticked '
            'defaults</button> ' if rows else "")
     keep = "Keep my settings as they are" if rows else "Hide this notice"
+    body = "".join(rows) + removed
+    if n.offers or n.removed:       # the Cursor line has nothing to answer
+        body = ('<form method="post" action="/settings/defaults">' + token_field + body + use +
+                f'<button class="btn" name="action" value="dismiss">{keep}</button></form>')
     return ('<section class="card" id="new-defaults"><h2 class="sech" '
-            'style="margin-top:0">New in this version</h2>' + intro +
-            '<form method="post" action="/settings/defaults">' + token_field +
-            "".join(rows) + removed + use +
-            f'<button class="btn" name="action" value="dismiss">{keep}</button>'
-            '</form></section>')
+            'style="margin-top:0">New in this version</h2>' + intro + body + '</section>')
 
 
 def text_lines(n: Notice, config: dict[str, Any]) -> list[str]:
@@ -285,6 +318,8 @@ def text_lines(n: Notice, config: dict[str, Any]) -> list[str]:
             out.append(f"    {d.warning}")
     if n.removed:
         out.append(n.removed)
+    if n.cursor:
+        out.append(n.cursor)
     return out
 
 
@@ -296,4 +331,6 @@ def start_lines(n: Notice) -> list[str]:
                    "See `tl defaults`: " + ", ".join(d.name for d in n.offers) + ".")
     if n.removed:
         out.append(n.removed + " `tl defaults dismiss` hides this.")
+    if n.cursor:
+        out.append(n.cursor)
     return out

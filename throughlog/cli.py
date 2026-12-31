@@ -165,6 +165,10 @@ def _warn_cloud_window(cfg: dict[str, Any]) -> None:
               f"(half the window, from {source}).")
 
 
+_OLLAMA_HINT = ("Ollama uses http://127.0.0.1:11434; Settings > Local model can select "
+                "it.")
+
+
 def _warn_local_preflight(llm_cfg: Any, cfg: dict[str, Any] | None = None) -> None:
     """Say up front when a local-backed run is going to degrade.
 
@@ -180,12 +184,15 @@ def _warn_local_preflight(llm_cfg: Any, cfg: dict[str, Any] | None = None) -> No
         print(f"[tl] {problem}")
         return
     if llm_cfg.local_model_problem():
-        print(f"[tl] {llm_cfg.local_model_problem()}")
+        cloud = (llm_cfg.mode == "hybrid" and llm_cfg.model_fallback
+                 and llm_cfg.resolve_key())
+        print(f"[tl] {llm_cfg.local_model_problem()}"
+              + (" This run uses the cloud fallback." if cloud else ""))
         return
     host, port = _host_port(llm_cfg.local_endpoint)
     if not L.port_in_use(host, port):
         print(f"[tl] no local model server answering at {llm_cfg.local_endpoint} — "
-              f"start your model server (e.g. Ollama). This run will still produce the "
+              f"start your model server. {_OLLAMA_HINT} This run will still produce the "
               f"deterministic archive, but without model-written prose"
               + (", unless the cloud fallback picks it up (mode=hybrid)."
                  if llm_cfg.mode == "hybrid" else "."))
@@ -1380,7 +1387,6 @@ def cmd_ask(args: argparse.Namespace) -> int:
     return 0
 
 
-
 def cmd_capture(args: argparse.Namespace) -> int:
     """Run the live capture supervisor until Ctrl+C."""
     from throughlog.capture import run_capture
@@ -1465,7 +1471,10 @@ def cmd_local(args: argparse.Namespace) -> int:
     from throughlog.llm import local as L
     from throughlog.llm.client import LLMConfig, _loopback_host
 
-    cfg = load_config() or {}
+    try:
+        cfg = load_config()
+    except FileNotFoundError:
+        cfg = {}
     llm_cfg = LLMConfig.from_config(cfg)
     endpoint = llm_cfg.local_endpoint
     print(f"endpoint   : {endpoint}")
@@ -1474,7 +1483,7 @@ def cmd_local(args: argparse.Namespace) -> int:
     elif L.port_in_use(*_host_port(endpoint)):
         print("server     : answering")
     else:
-        print("server     : not answering (start your model server, e.g. Ollama)")
+        print(f"server     : not answering (start your model server). {_OLLAMA_HINT}")
     oll = L.ollama_models()
     print(f"ollama     : {'running' if oll else 'not detected'}")
     for r in oll:
@@ -1593,15 +1602,16 @@ def cmd_defaults(args: argparse.Namespace) -> int:
     except FileNotFoundError:
         config = None
     n = upgrade.current()
-    if config is None or not n:
+    if not n:
         print("[tl] There are no new defaults to review.")
         return 0
     print("[tl] New in this version. Nothing changes unless you choose it.")
-    for line in upgrade.text_lines(n, config):
+    for line in upgrade.text_lines(n, config or {}):
         print(f"  {line}")
     if n.offers:
         print("[tl] Use some of them: tl defaults apply NAME [NAME ...]")
-    print("[tl] Keep your settings and hide this: tl defaults dismiss")
+    if n.offers or n.removed:
+        print("[tl] Keep your settings and hide this: tl defaults dismiss")
     return 0
 
 

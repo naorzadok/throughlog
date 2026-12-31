@@ -95,11 +95,11 @@ except the text of an LLM prompt.
 
 ## 4. Before you start
 
-- **Operating system.** The analysis pipeline, dashboard, onboarding, report and pull
+- **Operating system.** The analysis pipeline, dashboard, onboarding and report
   run on **Windows, macOS, and Linux** (pure standard library). **Live capture** is
   most complete on **Windows** today; macOS/Linux focus-and-idle probes and the
   autostart/schedule mechanism (launchd / cron) are implemented but less battle-tested than
-  the Windows path. If you're on macOS/Linux you can always analyze, serve, report and pull;
+  the Windows path. If you're on macOS/Linux you can always analyze, serve and report;
   live capture is best-effort.
 - **Python 3.12+**. Check with `python --version`.
 - **(Optional) a free OpenRouter API key** for the journal prose. Without it, you still get
@@ -125,12 +125,12 @@ python -m venv venv
 > use it, run the capture commands with `.\venv\Scripts\python.exe -m throughlog.cli ...` (or
 > activate it as above). The plain `python` on this machine is the system interpreter and
 > does **not** have the capture libraries — it can still run analysis, the dashboard, the
-> report/pull commands, and the tests.
+> report command, and the tests.
 
 **Step 2 — install the package.**
 
 ```powershell
-pip install -e .            # core only: enough to analyze, serve, report, pull
+pip install -e .            # core only: enough to analyze, serve and report
 pip install -e .[capture]   # ALSO installs the live-capture + tray libraries
 ```
 
@@ -138,7 +138,7 @@ pip install -e .[capture]   # ALSO installs the live-capture + tray libraries
 (and the `tl` command) work from anywhere, and your edits take effect immediately. The
 `[capture]` extra adds `psutil`, `watchdog`, `keyboard`, `uiautomation`,
 `pystray`, and `Pillow` — needed only to record live and to show the tray icon. Everything
-else (synthesize, serve, report, pull) is pure standard library and needs no
+else (synthesize, serve, report) is pure standard library and needs no
 extras.
 
 **Step 3 — confirm it works, and see what it produces.**
@@ -280,6 +280,7 @@ The other sections (used only by the commands that need them):
 
 | Section | Used by | What it holds |
 |---|---|---|
+| `llm.local_endpoint` / `llm.local_model` | local mode | the model server you run, and the model to ask it for. Models an earlier version downloaded to `~/.throughlog/models` (about 1 GB each) are no longer used; you can delete them. |
 | `llm.circuit_breaker` | synthesis | `false` by default; `true` stops retrying a rate-limited model for the rest of a run. |
 | `privacy.allowlist_extra` | the gate | extra folders to watch beyond your projects' paths. |
 | `paths` | everything | where events (`data/`) and journal (`journal/`) are written. |
@@ -421,12 +422,65 @@ the `$TL_SLACK_WEBHOOK` / `$GITHUB_TOKEN` environment variable, then
 
 ---
 
-## 9. Run it hands-free (autostart + nightly schedule)
+## 9. AI-agent reports
 
-So you never have to remember. Each registers an independent OS scheduled job — **Windows
-Task Scheduler**, **macOS launchd**, or **Linux cron**, chosen automatically for your
-platform (no admin rights needed on Windows). They generate the task definition internally,
-so there's no fragile command-line quoting.
+Autonomous agents are a first-class source. There are two ways to feed an agent's work in;
+both end up validated, trust-classified, reconciled by the agent's own timestamp, and
+folded into the journal.
+
+**(a) Drop a JSON file** into `data/agent_drop/` — this works out of the box while `tl
+capture` is running (the supervisor watches that folder). A minimal report
+(`data/agent_drop/run-42.json`):
+
+```json
+{
+  "type": "AGENT_REPORT",
+  "source": { "kind": "agent", "adapter": "claude-code", "identity": "agent:claude-1" },
+  "ts_wall": "2026-06-22T02:14:00+03:00",
+  "payload": {
+    "project_hint": "throughlog",
+    "summary": "Refactored the capture supervisor; added cooperative shutdown.",
+    "files": ["throughlog/capture.py", "throughlog/tray.py"]
+  }
+}
+```
+
+**(b) Use the Agent SDK or the drop-in hook** (`throughlog/agent_sdk.py`, `integrations/`). The
+SDK's `AgentReporter` builds the same report and writes it into that folder. There is no network
+address to post to: only programs on this machine can write a report, and one written while
+capture is off simply waits. The ready-made **Claude Code** hook
+(`integrations/claude_code/tl_hook.py`) is the highest-leverage integration — add it and the
+tool writes itself into your work journal. Install it with the built-in installer, which
+safely merges into whatever's already in the settings file instead of overwriting it:
+
+```powershell
+python -m throughlog.cli hook enable claude-code
+python -m throughlog.cli hook status claude-code
+python -m throughlog.cli hook disable claude-code
+```
+
+Or install it as part of the **one guided command**, `tl setup` — an approval-gated
+walkthrough (hooks → project discovery → LLM key → nightly synthesis → capture-at-logon →
+launch), each step opt-in. It's also the flow an AI agent follows when it installs ThroughLog
+for you (see the repo-root `AGENTS.md`): `tl setup --plan` prints what it would do and changes
+nothing; a non-interactive run declines every step rather than acting without consent.
+
+The hook writes into `agent_drop/` inside the data folder. See `integrations/README.md`
+for the one documented JSON contract.
+
+The logger never trusts a report blindly: malformed reports are **rejected** (recorded as
+an audit stub, never silently dropped), and well-formed-but-suspicious ones (e.g. an
+unknown identity or a future-dated timestamp) are kept but flagged **low-trust**. Disable
+the local drop-folder source with `--no-agents`.
+
+---
+
+## 10. Run it hands-free (autostart + nightly schedule)
+
+So you never have to remember. Capture-at-logon is a **Startup folder** launcher on Windows
+and the nightly run is a **Task Scheduler** task; on macOS both use **launchd**, on Linux
+**cron**. The right one is chosen for your platform (no admin rights needed on Windows), and
+the definition is generated internally, so there's no fragile command-line quoting.
 
 ```powershell
 # Start capturing automatically every time you log in:
@@ -453,7 +507,7 @@ morning, open `journal/` or run `tl serve`.
 
 ---
 
-## 10. Command reference
+## 11. Command reference
 
 | Command | What it does |
 |---|---|
@@ -465,7 +519,7 @@ morning, open `journal/` or run `tl serve`.
 | `tl synthesize` | Build journal from captured events. Sources: `--date YYYYMMDD`, `--events FILE`, `--replay` (default: all of `data/events/`). `--no-llm` = deterministic only. `--journal-dir DIR` to override output. |
 | `tl serve` | Local read-only dashboard over the journal. Flags: `--host`, `--port` (default 8799), `--journal-dir`, `--data`, `--no-browser`. |
 | `tl report` | Push the daily/weekly standup. Target: `--stdout` (default), `--slack` (`--slack-webhook URL`), `--github OWNER/REPO#N` (`--github-token TOKEN`). Scope: `--date YYYY-MM-DD`, `--weekly`. |
-| `tl autostart {enable\|disable\|status}` | Capture-on-logon task (Win Task Scheduler / launchd / cron). `--tray`; `--no-agents` / `--no-git` / `--no-shell` pass through. |
+| `tl autostart {enable\|disable\|status}` | Capture on logon (Windows Startup folder / launchd / cron). `--tray`; `--no-agents` / `--no-git` / `--no-shell` pass through. |
 | `tl schedule {enable\|disable\|status}` | Nightly synthesis task. `--time HH:MM` (default 22:30); `--no-llm`. |
 | `tl hook {enable\|disable\|status} claude-code` | Install/remove the drop-in Claude Code hook in its settings file (`disable cursor` removes a Cursor hook installed by an earlier version). `--scope {user\|project}` (default `user`). |
 
@@ -474,7 +528,7 @@ capture/tray with `.\venv\Scripts\python.exe` so the capture libraries are prese
 
 ---
 
-## 11. Where everything lives
+## 12. Where everything lives
 
 ```
 throughlog/
@@ -515,7 +569,7 @@ keys, and your project list never leave the machine via git.
 
 ---
 
-## 12. Troubleshooting
+## 13. Troubleshooting
 
 | Symptom | Cause / fix |
 |---|---|
@@ -530,7 +584,7 @@ keys, and your project list never leave the machine via git.
 
 ---
 
-## 13. Verify the install is healthy
+## 14. Verify the install is healthy
 
 ```powershell
 python -m unittest discover -s tests -p "test_*.py"   # ~240 deterministic tests, expect OK
@@ -549,7 +603,7 @@ python -m throughlog.synthesize  --smoke   # Phase 2 archive + overview + exec s
 
 ---
 
-## 14. The mental model, in three sentences
+## 15. The mental model, in three sentences
 
 You tell it which folders and repos belong to which projects (`projects.json`, or let
 `tl init` draft it); it watches only those, scrubbing anything sensitive before it ever
