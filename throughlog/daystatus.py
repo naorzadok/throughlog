@@ -23,12 +23,15 @@ import json
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from throughlog import safejson
+from throughlog.lock import AlreadyRecording, CaptureLock
 from throughlog.store import Captured, Database, StoreError, database_beside, open_reader
 
 STATUS_FILE = "day_status.json"
+LOCK_FILE = ".day_status.lock"
+LOCK_WAIT_SEC = 5.0         # a change takes milliseconds
 
 PENDING = "pending"
 FACTS_ONLY = "facts only"
@@ -46,6 +49,10 @@ NOT_DUE = "waiting for the project's scheduled day"
 LOST = ("the journal was written from more than the database has now: the database is "
         "missing, was started again or is an older copy")
 UNKNOWN_MARK = "?"          # in no database: what the day was written from is not known
+
+NOT_SAVED = ("what became of the days written now could not be saved in day_status.json, so "
+             "a database that is lost before the next run would not be noticed")
+SAID = (PARTLY_READ, NOT_SAVED)     # problems the command line spells out
 
 MAX_REASON_CHARS = 200
 
@@ -68,20 +75,55 @@ def load(journal_dir: str | Path) -> dict[str, dict[str, Any]]:
     return {d: r for d, r in (data or {}).items() if isinstance(r, dict)}
 
 
-def save(journal_dir: str | Path, records: dict[str, dict[str, Any]]) -> None:
-    """Best effort: a status that cannot be saved must not fail the run it describes.
+def change(journal_dir: str | Path, edit: Callable[[dict[str, Any]], None], *,
+           set_aside: bool = True) -> bool:
+    """Let ``edit`` change the records as they are in the file now, and save them. False
+    when they could not be saved: that must not fail the run they describe.
+
+    One program at a time, because a journal run and an import both change this file, and
+    each would otherwise put back what the other had just changed. A lock that cannot be had
+    does not stop the save.
 
     Unlike settings, this file can be worked out again, so a damaged one is set aside
     and replaced rather than blocking every later run."""
     path = Path(journal_dir) / STATUS_FILE
+    lock = CaptureLock(journal_dir, LOCK_FILE)
+    try:
+        lock.acquire(wait_sec=LOCK_WAIT_SEC)
+    except (AlreadyRecording, OSError):
+        pass
     try:
         try:
-            safejson.read_object(path)
+            records = safejson.read_object(path) or {}
         except ValueError:
+            if not set_aside:
+                return False
             os.replace(path, path.with_name(path.name + ".damaged"))
+            records = {}
+        edit(records)
         safejson.write_atomic(path, dict(sorted(records.items())))
     except OSError:
-        pass
+        return False
+    finally:
+        lock.release()
+    return True
+
+
+def save(journal_dir: str | Path, records: dict[str, dict[str, Any]]) -> bool:
+    """Save the records of these days. Those of other days stay as the file has them."""
+    return change(journal_dir, lambda there: there.update(records))
+
+
+def save_marks(journal_dir: str | Path, marks: dict[str, str]) -> bool:
+    """Save which database these days are being written from, before the journal has any of
+    it: a run that is killed halfway must not leave a section nobody can trace. Nothing else
+    is said of the day. One without a record gets one without a status, which reads as not
+    written yet."""
+    def edit(there: dict[str, Any]) -> None:
+        for day, mark in marks.items():
+            old = there.get(day)
+            there[day] = {**(old if isinstance(old, dict) else {}), "database": mark}
+    return change(journal_dir, edit)
 
 
 def recorded(journal_dir: str | Path, database: Path | None
@@ -161,7 +203,13 @@ def before_writing(journal_dir: str | Path, paths: Iterable[Path],
         if damaged:
             save(journal_dir, records)
         gone = lost_days(records, [p.stem for p in days], database)
-        lost |= gone
+        # Marked by a run that was killed before the journal had anything of the day.
+        unwritten = {day for day in gone if not records[day].get("status")}
+        if unwritten:
+            from throughlog.synthesize import held_back
+            unwritten -= set().union(*held_back(Path(journal_dir), unwritten).values())
+        settled |= unwritten
+        lost |= gone - unwritten
         new = []
         with Captured(folder) as captured:
             for path in days:
@@ -199,9 +247,9 @@ def mark_uncovered(journal_dir: str | Path, day: str) -> None:
     to the journal, even if the day grows back to exactly the size it had."""
     records = load(journal_dir)
     if day in records:
-        records[day] = {**records[day], "size": 0}
-        records[day].pop("database", None)
-        save(journal_dir, records)
+        record = {**records[day], "size": 0}
+        record.pop("database", None)
+        save(journal_dir, {day: record})
 
 
 def project_status(record: dict[str, Any] | None, pid: str) -> dict[str, Any]:

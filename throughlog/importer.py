@@ -686,19 +686,17 @@ def _settle_size(setup: Setup, day: str, entry: dict[str, Any]) -> None:
     Done after the day is on record, and again by the next import if that was cut off or a
     journal run was writing the same file. A failure costs one more look at the day: its
     entry is known by its content."""
-    path = setup.journal / daystatus.STATUS_FILE
-    try:
-        if synthrun.is_running(synthrun.read_status(setup.data)):
-            return
-        records = safejson.read_object(path) or {}
+    def settle(records: dict[str, Any]) -> None:
         record = records.get(day)
-        size = entry["db_size"] + store.not_imported(entry["size"], entry)
-        if isinstance(record, dict) and "was" in entry and \
-                record.get("size") == entry["was"] != size:
+        if isinstance(record, dict) and record.get("size") == entry["was"]:
             record["size"] = size
-            safejson.write_atomic(path, records)
-    except (OSError, ValueError):
-        pass
+
+    size = entry["db_size"] + store.not_imported(entry["size"], entry)
+    if "was" not in entry or entry["was"] == size:
+        return
+    if (setup.journal / daystatus.STATUS_FILE).exists() \
+            and not synthrun.is_running(synthrun.read_status(setup.data)):
+        daystatus.change(setup.journal, settle, set_aside=False)
 
 
 # --------------------------------------------------------------------------- #

@@ -65,9 +65,10 @@ def _entries_on_disk(journal_dir: Path) -> dict[str, dict[str, bool]]:
 
 
 def adopt_existing(journal_dir: Path, days: set[str]) -> None:
-    """Give each of ``days`` that has an entry but no record a record of what is there."""
+    """Give each of ``days`` that has an entry but no result a record of what is there. A run
+    that was killed leaves a record that holds only the day's mark, which stays."""
     records = daystatus.load(journal_dir)
-    unknown = {d for d in days if d not in records}
+    unknown = {d for d in days if not (records.get(d) or {}).get("status")}
     if not unknown:
         return
     found = {d: p for d, p in _entries_on_disk(journal_dir).items() if d in unknown}
@@ -75,7 +76,7 @@ def adopt_existing(journal_dir: Path, days: set[str]) -> None:
         return
     state = synthesize._load_synth_state(journal_dir)
     for day, projects in found.items():
-        records[day] = daystatus.updated(None, {
+        records[day] = daystatus.updated(records.get(day), {
             pid: (daystatus.FACTS_ONLY, OLD_RAW) if raw else (daystatus.WRITTEN, OLD_ENTRY)
             for pid, raw in projects.items()}, tried=False)
         for pid, raw in projects.items():
@@ -85,7 +86,7 @@ def adopt_existing(journal_dir: Path, days: set[str]) -> None:
                 entered.setdefault(day, "")
                 entry["entered_days"] = entered
     synthesize._save_synth_state(journal_dir, state)
-    daystatus.save(journal_dir, records)
+    daystatus.save(journal_dir, {day: records[day] for day in found})
 
 
 # --------------------------------------------------------------------------- #
@@ -100,7 +101,7 @@ def owed(records: dict[str, dict[str, Any]], sizes: dict[str, int], *,
     for day, size in sizes.items():
         rec = records.get(day)
         status = daystatus.current_status(rec, size)
-        if status == daystatus.OUTDATED or not rec \
+        if status == daystatus.OUTDATED or not (rec or {}).get("status") \
                 or rec.get("reason") == daystatus.PARTLY_READ:
             # The last needs a day that can be read, not a model.
             out.append(day)
@@ -149,12 +150,11 @@ def run(files: dict[str, Path], *, journal_dir: Path, client: Any, options: Any,
             break
         day = queue[0]
         report.days.append(day)
-        prior = daystatus.load(journal_dir).get(day)
         try:
             got = run_day(files[day], {day: sizes[day]}, client if asking else None)
         except Exception as exc:              # noqa: BLE001 — one bad day, not the rest
             _record(journal_dir, day, daystatus.updated(
-                prior, {"": (daystatus.FAILED, f"{type(exc).__name__}: {exc}")},
+                daystatus.load(journal_dir).get(day), {"": (daystatus.FAILED, f"{type(exc).__name__}: {exc}")},
                 tried=True, size=sizes[day]))
             total.days_failed += 1
             report.problems.append(f"{day}: {type(exc).__name__}: {exc}")
@@ -185,9 +185,7 @@ def run(files: dict[str, Path], *, journal_dir: Path, client: Any, options: Any,
 
 
 def _record(journal_dir: Path, day: str, record: dict[str, Any]) -> None:
-    records = daystatus.load(journal_dir)
-    records[day] = record
-    daystatus.save(journal_dir, records)
+    daystatus.save(journal_dir, {day: record})
 
 
 def _mark_waiting(journal_dir: Path, day: str) -> None:

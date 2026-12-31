@@ -277,7 +277,8 @@ def _examine(path: Path, captured: store.Captured, sections: dict[str, set[str]]
     cand.journaled = {pid for pid, days in sections.items() if day in days}
 
     record = _record(statuses, day)
-    covered = bool(record) or bool(cand.journaled)
+    cut_off = bool(record.get("database")) and not record.get("status")
+    covered = (bool(record) and not cut_off) or bool(cand.journaled)
     recorded = record.get("size")
     before = (deleted or {}).get(day)
     unfinished = purged.same_attempt(before, cand.sizes)    # smaller, but nothing is new
@@ -296,6 +297,8 @@ def _examine(path: Path, captured: store.Captured, sections: dict[str, set[str]]
         cand.reason = "no journal section yet"
     elif day in lost:
         cand.reason = daystatus.LOST
+    elif cut_off:
+        cand.reason = "the run that wrote its journal section did not finish"
     elif isinstance(recorded, int) and not unfinished and recorded != captured.size(path):
         cand.reason = "it changed after its journal section was written"
     elif late and not isinstance(recorded, int):

@@ -445,6 +445,143 @@ class DatabaseLost(LostDatabase):
         self.assertWritten("throughlog evening")
 
 
+class Killed(BaseException):
+    """The program ends here: no handler for ordinary errors sees it."""
+
+
+class CutOff(LostDatabase):
+    """A run that is killed before its end, which is when it records what became of a day."""
+
+    def cut(self, when: str = "after", **how) -> None:
+        """Killed when the archive has been written, or right before that."""
+        point = "synthesize_project" if when == "after" else "_project_archive"
+        with mock.patch.object(synthesize, point, side_effect=Killed), \
+                self.assertRaises(Killed):
+            self.go(**how)
+
+    def test_a_first_run_then_the_database_is_lost(self) -> None:
+        for how in ({}, {"catch_up": True}, {"redo": True}):
+            with self.subTest(how):
+                self.stored([self.MORNING])
+                self.cut(**how)
+                self.lose()
+                self.stored([self.NOON])
+                archive = self.archive()
+                self.assertEqual(self.go().partial, [DAY])
+                self.assertKept()               # its shape is of what could be read
+                self.assertEqual(self.archive(), archive)
+                self.assertIn("throughlog morning", archive)
+                self.start_again()
+
+    def archive(self) -> str:
+        return "".join(p.read_text("utf-8") for p in self.journal.rglob("archive.md"))
+
+    def start_again(self) -> None:
+        self.lose()
+        for path in [*self.journal.rglob("*.*")]:
+            if path.is_file():
+                path.unlink()
+
+    def test_a_day_that_grew_then_an_older_copy_is_put_back(self) -> None:
+        self.stored([self.MORNING])
+        self.go()
+        copy = self.path.read_bytes()
+        self.stored([self.NOON])
+        self.cut()
+        self.lose()
+        self.path.write_bytes(copy)
+        self.assertKept()
+        self.assertIn("throughlog noon", self.text())
+
+    def test_with_its_database_the_day_is_written_as_usual(self) -> None:
+        for when in ("before", "after"):
+            for grown in (False, True):
+                with self.subTest(when, grown=grown):
+                    self.stored([self.MORNING])
+                    if grown:
+                        self.go()
+                        self.stored([self.NOON])
+                    was = self.record()
+                    self.cut(when)
+                    now = self.record()
+                    self.assertTrue(now.pop("database"))
+                    was.pop("database", None)
+                    self.assertEqual(now, was)          # nothing else is said of the day
+                    self.assertEqual(self.owed(), [DAY])
+                    self.assertWritten("throughlog noon" if grown else "throughlog morning")
+                    self.assertEqual(self.record()["reason"], daystatus.NO_MODEL)
+                    self.assertEqual(self.owed(), [])
+                    self.start_again()
+
+    def owed(self) -> list[str]:
+        from throughlog import catchup
+        return catchup.owed(daystatus.load(self.journal), daystatus.day_sizes([self.file]),
+                            has_model=False, writes_entries=True)
+
+    def test_a_day_that_never_reached_the_journal_has_nothing_to_keep(self) -> None:
+        self.stored([self.MORNING])
+        self.cut("before")
+        self.lose()
+        self.stored([self.NOON])
+        self.assertWritten("throughlog noon")
+        self.stored([self.EVENING])
+        self.assertWritten("throughlog evening")
+
+    def test_a_mark_that_cannot_be_saved_does_not_cost_the_archive(self) -> None:
+        self.stored([self.MORNING])
+        with mock.patch.object(daystatus.safejson, "write_atomic", side_effect=OSError("full")):
+            result = self.go()
+        self.assertIn("throughlog morning", self.text())
+        self.assertIn(daystatus.NOT_SAVED, result.problems)
+        self.assertEqual(self.go().problems, [])
+        self.assertTrue(self.record()["database"])
+
+    def test_the_owner_s_rebuild(self) -> None:
+        self.stored([self.MORNING])
+        self.go()
+        self.lose()
+        self.stored([self.NOON])
+        with mock.patch.object(synthesize, "synthesize_project", side_effect=Killed), \
+                self.assertRaises(Killed):
+            self.command("synthesize", "--date", DAY, "--rebuild-partial", answer="y")
+        self.assertNotIn("throughlog morning", self.text())
+        self.assertWritten("throughlog noon")
+        self.cut(redo=True)
+        self.lose()
+        self.stored([self.EVENING])
+        self.assertKept()
+
+    def test_retention_does_not_take_a_day_that_was_cut_off(self) -> None:
+        self.stored([focus(7)])                 # work in no project has no section
+        self.cut_off_record()
+        self.assertEqual([d.date for d in self.plan().days], [])
+        self.stored([self.MORNING])
+        self.cut()
+        self.assertEqual([d.date for d in self.plan().days], [])
+        self.go()
+        self.assertEqual([d.date for d in self.plan().days], [DAY])
+
+    def cut_off_record(self) -> None:
+        with self.db() as db:
+            daystatus.save(self.journal, {DAY: {"database": db.add_journal_mark()}})
+
+    def test_saving_a_day_does_not_undo_what_an_import_saved_of_another(self) -> None:
+        self.stored([self.MORNING])
+        daystatus.save(self.journal, {OTHER: {"status": "written", "size": 1}})
+        real = synthesize.synthesize_project
+
+        def meanwhile(*args, **kw):
+            path = self.journal / daystatus.STATUS_FILE
+            records = json.loads(path.read_text("utf-8"))
+            records[OTHER]["size"] = 2
+            path.write_text(json.dumps(records), "utf-8")
+            return real(*args, **kw)
+        with mock.patch.object(synthesize, "synthesize_project", side_effect=meanwhile):
+            self.go()
+        self.assertEqual(daystatus.load(self.journal)[OTHER]["size"], 2)
+        self.assertEqual(self.record()["status"], daystatus.FACTS_ONLY)
+
+
 class StatusDamaged(LostDatabase):
     """The record of the journaled days cannot be read, so neither can what they drew on."""
 

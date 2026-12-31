@@ -575,7 +575,7 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         f"{res.days_failed} failed, {res.days_skipped} already current"
         + (f", {len(res.partial)} not read completely" if res.partial else ""))
     for problem in res.problems:
-        if daystatus.PARTLY_READ in problem:
+        if any(said in problem for said in daystatus.SAID):
             say(f"[tl] {problem}.")
     for day, before in entries.items():
         for name, text in _day_entries(journal_dir, day).items():
@@ -843,7 +843,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
                            use_commit_bodies=diff_policy_from(cfg, projects).commit_body,
                            incomplete=partial, sources=[events_dir / f"{day}.jsonl"])
         for problem in res.problems:
-            if daystatus.PARTLY_READ in problem:
+            if any(said in problem for said in daystatus.SAID):
                 print(f"  {problem}.")
         hit = sum(1 for e in events
                   if e.attribution and e.attribution.project_id in

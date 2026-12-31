@@ -56,7 +56,7 @@ A bounded window never goes back, so a day missed while the machine was off stay
 
 - **A caught-up day writes only its own records** (`entries_only`): archive section, entry, shape and status, never the overview, `daily.md` or the executive summary. Otherwise old work reads as the current state. Affected period summaries are rebuilt once, and an existing one is replaced only by a successful model reply.
 - **It stops asking after two failures in a row** and still saves the remaining days as facts. It can never fail the main run. State: `journal/.catch_up.json`.
-- **`journal/day_status.json` holds what happened, not what was attempted**: only written or failed, with `pending`/`outdated` derived on read. A run whose model calls failed must not say "done"; the exit code stays 0.
+- **`journal/day_status.json` holds what happened, not what was attempted**: only written or failed, with `pending`/`outdated` derived on read. A run whose model calls failed must not say "done"; the exit code stays 0. A record with a `database` and no `status` is left by a run that was killed: the day is owed, and clean-up keeps it.
 - **A failed retry never replaces prose with a raw list** (`synthesize._keep_written_prose`). The events are in the archive anyway, and the day stays failed so it is retried.
 
 ## Every day is entried exactly once (`synthesize.py`)

@@ -1896,7 +1896,7 @@ def _record_day_statuses(journal_dir: Path, prior: dict[str, dict[str, Any]],
     failed, and owed until it can be read completely. ``marks`` is what
     ``daystatus.before_writing`` gave; a kept record keeps its own, unless the owner had the
     day written again (``rebuild``)."""
-    records = dict(prior)
+    records: dict[str, dict[str, Any]] = {}
     for day in sorted(seen.union(sizes or (), partial)):
         if sizes is not None and day not in sizes:
             continue
@@ -1908,7 +1908,7 @@ def _record_day_statuses(journal_dir: Path, prior: dict[str, dict[str, Any]],
         before = {pid: rec for pid, rec in before.items() if pid} \
             if isinstance(before, dict) else {}
         if day in partial:
-            if old and not got:
+            if old and old.get("status") and not got:
                 tries = old.get("attempts")
                 records[day] = {**old, "attempts": 1 + (tries if isinstance(tries, int) else 0)}
                 if day in rebuild and marks and day in marks:
@@ -1924,9 +1924,10 @@ def _record_day_statuses(journal_dir: Path, prior: dict[str, dict[str, Any]],
         rec = daystatus.updated(old, got, tried=day in tried,
                                 size=(sizes or {}).get(day), database=(marks or {}).get(day))
         if old and all(old.get(k) == rec.get(k) for k in {*old, *rec} if k != "updated"):
-            rec = old
+            continue
         records[day] = rec
-    daystatus.save(journal_dir, records)
+    if records and not daystatus.save(journal_dir, records):
+        result.problems.append(daystatus.NOT_SAVED)
 
     for day, got in outcomes.items():
         states = {s for s, _ in got.values()}
@@ -2166,6 +2167,15 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
             groups.pop(pid, None)
             if daily := (stored_state.get(pid) or {}).get("daily"):
                 paragraphs[pid] = daily
+    # Before the first archive: a run killed from here on leaves a journal whose days say
+    # which database they came from.
+    being_written = rebuild.union(_date_key(e.ts_wall) for evlist in groups.values()
+                                  for e in evlist)
+    new_marks = {d: marks[d] for d in being_written if (marks or {}).get(d)
+                 and marks[d] != (statuses.get(d) or {}).get("database")}
+    if new_marks and daystatus.save_marks(journal_dir, new_marks):
+        for d, mark in new_marks.items():
+            statuses[d] = {**statuses.get(d, {}), "database": mark}
     _empty_sections(journal_dir, rebuild, groups)
 
     for pid in sorted(groups):
