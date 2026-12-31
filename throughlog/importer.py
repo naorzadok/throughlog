@@ -683,10 +683,13 @@ def _settle_size(setup: Setup, day: str, entry: dict[str, Any]) -> None:
     Give a day that did not change since the size it has now. One that did keeps its old
     size, so it is still looked at.
 
-    Done after the day is on record, and again by the next import if that was cut off. A
-    failure costs one more look at the day: its entry is known by its content."""
+    Done after the day is on record, and again by the next import if that was cut off or a
+    journal run was writing the same file. A failure costs one more look at the day: its
+    entry is known by its content."""
     path = setup.journal / daystatus.STATUS_FILE
     try:
+        if synthrun.is_running(synthrun.read_status(setup.data)):
+            return
         records = safejson.read_object(path) or {}
         record = records.get(day)
         size = entry["db_size"] + store.not_imported(entry["size"], entry)

@@ -681,7 +681,7 @@ class Command(Importing):
         self.tl("--yes")
         self.tl("--delete-old-files", answer="y")
         code, text = self.tl("--export", str(self.dir / "back"))
-        self.assertEqual((code, "1 days written" in text), (0, True), text)
+        self.assertEqual((code, "1 day written" in text), (0, True), text)
         self.assertIn("in place of the ones with the same name. Keep the old ones aside", text)
         with contextlib.closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute("UPDATE events SET body = '{' WHERE event_id = 'focus-1'")
@@ -691,7 +691,7 @@ class Command(Importing):
     def test_going_back_does_not_call_a_day_of_the_database_alone_incomplete(self) -> None:
         self.stored([focus(3, 9)])
         code, text = self.tl("--export", str(self.dir / "back"))
-        self.assertEqual((code, "1 days written" in text), (0, True), text)
+        self.assertEqual((code, "1 day written" in text), (0, True), text)
         self.assertIn("There is no old file for 2026-06-24.", text)
         self.assertNotIn("not complete", text)
 

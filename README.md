@@ -70,7 +70,7 @@ The whole product lives in one clean package, `throughlog/` — a pure-stdlib an
 ### Pipeline
 
 ```
-sources/ (adapters) ─► privacy/gate ─► timeline (reconcile) ─► data/throughlog.db
+sources/ (adapters) ─► privacy/gate ─► data/throughlog.db ─► timeline (reconcile)
                                                                       │
    Phase 1  throughlog/categorize.py  signal stack (deterministic), LLM only for ambiguity
                                                                       │

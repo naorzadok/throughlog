@@ -1025,7 +1025,8 @@ def cmd_import(args: argparse.Namespace) -> int:
 def _import_export(setup: Any, args: argparse.Namespace) -> int:
     from throughlog import importer
     done = importer.export(setup, Path(args.export))
-    print(f"[tl] {len(done.written)} days written to {args.export}. To go back to an older "
+    count = len(done.written)
+    print(f"[tl] {count} day{'' if count == 1 else 's'} written to {args.export}. To go back to an older "
           "version, quit ThroughLog and put these files in data/events in place of the ones "
           "with the same name. Keep the old ones aside.")
     print("[tl] A day not written is complete in data/events already, unless it is named here. "

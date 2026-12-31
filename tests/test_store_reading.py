@@ -222,7 +222,7 @@ class Forgotten(Case):
         db.write_events([focus(1), save(1), focus(2)])
         self.assertEqual(db.day_counts(), {DAY: {"FOCUS_SESSION": 1}})
 
-    def test_the_bus_does_not_write_it_to_the_day_file_again(self) -> None:
+    def test_the_bus_does_not_take_it_again(self) -> None:
         db = self.db()
         bus = EventBus(Allowlist([REPO]), store=db)
         self.addCleanup(bus.close)

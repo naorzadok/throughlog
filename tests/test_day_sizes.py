@@ -119,6 +119,17 @@ class Converted(Sizes):
         self.assertEqual(self.one(self.run_import()).skipped, "done")
         self.assertEqual(self.status(), daystatus.WRITTEN)
 
+    def test_a_journal_run_that_starts_meanwhile_is_not_written_over(self) -> None:
+        self.day_file(self.sample())
+        self.recorded(self.size())
+        path = self.journal / daystatus.STATUS_FILE
+        before = path.read_bytes()
+        with mock.patch.object(importer.synthrun, "is_running", side_effect=[False, True]):
+            self.assertEqual(self.one(self.run_import()).problem, "")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.one(self.run_import()).skipped, "done")
+        self.assertEqual(self.status(), daystatus.WRITTEN)
+
     def test_a_record_that_cannot_be_read_or_saved_costs_only_a_look(self) -> None:
         self.day_file(self.sample())
         path = self.journal / daystatus.STATUS_FILE
