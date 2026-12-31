@@ -280,7 +280,13 @@ class _Cleaner:
     def waiting(self, file: Waiting) -> None:
         def new(raw: bytes) -> bytes | None:
             ev = store.parse_line(raw)
-            bare = self.cleaned(ev, _day_end(store.day_of(ev.get("ts_wall")))) if ev else None
+            if ev is None:                  # what it holds cannot be judged
+                empty = store.without_text(raw)
+                if self.cutoff is None and raw != empty:
+                    return empty
+                self.out.unreadable += 1
+                return None
+            bare = self.cleaned(ev, _day_end(store.day_of(ev.get("ts_wall"))))
             if bare is None:
                 return None
             self._count(bare)
@@ -409,6 +415,7 @@ def _clean(data_dir: Path, journal_dir: Path, now: datetime, everything: bool) -
     beside = store.database_beside(events_dir)
     if beside is not None:              # before the database, which these move into
         worker.waiting(store.waiting_beside(beside))
+        worker.waiting(store.damaged_beside(beside))
     if beside is not None and beside.exists():
         db = Database(beside)
         try:

@@ -35,7 +35,8 @@ Events the database could not take, one per line, exactly as they came out of th
 
 - **Moved over on the next good save**, by any program that opens the database to write. All of it goes in one transaction, and only then does the file let go of it. A crash in between leaves the events in both places, and their ids make them one. An event without an id gets one before it is set aside.
 - **Emptied, never deleted**: on Windows another program could add an event between closing and deleting it. Every change holds a lock on the file that the operating system releases when the program ends.
-- **One event the database cannot store stays** and does not hold up the others; `errors.database` goes on saying so. A line nobody can read is counted as lost and dropped when the rest moves.
+- **One event the database cannot store stays** and does not hold up the others; `errors.database` goes on saying so.
+- **A line nobody can read is never erased.** When the rest moves over, it goes to `data/throughlog.db.waiting.damaged` as it was, with the date in front: it is of no later day. The database warning on the dashboard and in the tray names that file, also after a restart, until the owner deletes it. A day the line names, or every day up to that date when it names none, is `incomplete`: its journal section stays and retention keeps it (`Captured._lacks_damaged`).
 - **Everything that reads or removes captured data must reach it.** `Captured` includes it in a day, its size and `texts`; `store.WaitingDays` gives its lines by day. Forgetting, retention and the title rule: [privacy-and-deletion.md](privacy-and-deletion.md).
 - **Read it before the database**, never after: an event moved in between is then seen twice and counted once, not missed.
 
@@ -69,6 +70,7 @@ Copies `data/events/*.jsonl` into the database. It never deletes a day file, nev
 | `data/throughlog.db` | the database above: everything captured |
 | `data/events/YYYYMMDD.jsonl` | day files older versions wrote; a new install has none |
 | `data/throughlog.db.waiting` | events the database could not take yet |
+| `data/throughlog.db.waiting.damaged` | lines from there that nobody can read; the owner may delete it |
 | `data/import_record.json`, `journal/import_record.json` | when old day files were first imported and what became of each day, no captured text |
 | `data/diffs/<sha256>.patch` | exists only in stores written by older versions; still purgeable |
 | `data/demo/` | the regenerated demo store and journal |

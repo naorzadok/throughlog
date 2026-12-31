@@ -35,6 +35,7 @@ class Waits(Case):
         super().setUp()
         self.events = self.dir / "events"
         self.file = self.dir / (store.DB_NAME + ".waiting")
+        self.spoiled = self.dir / (store.DB_NAME + ".waiting.damaged")
         self.opts = {"busy_sec": 0.05, "retry_sec": 0.0}
 
     def held(self) -> list[dict]:
@@ -251,7 +252,9 @@ class OnlyOnce(Waits):
         with self.db() as db:
             db.flush()
             self.assertEqual(db.day_counts(), {DAY: {FOCUS_SESSION: 2}})
-            self.assertEqual(db.health()["lost"], 1)
+            self.assertEqual(db.health()["lost"], 0)
+        self.assertEqual(self.file.read_bytes(), b"")
+        self.assertIn(b'{"event_id":"half', self.spoiled.read_bytes())
 
     def test_a_file_that_cannot_be_read_is_not_taken_for_empty(self) -> None:
         self.set_aside(focus(1))
@@ -268,6 +271,144 @@ class OnlyOnce(Waits):
             captured.read(self.events / f"{DAY}.jsonl")
             self.assertTrue(captured.problem)
             self.assertIn(DAY, captured.incomplete)
+
+
+class DamagedLines(Waits):
+    """What nobody can read is kept, shown, and counts against the days it may be of."""
+
+    def move(self) -> None:
+        with self.db() as db:
+            self.assertEqual(db.drain(), "")
+
+    def damage(self, *lines: bytes) -> None:
+        with open(self.file, "ab") as f:
+            f.write(b"\n".join(lines) + b"\n")
+
+    def utf16(self, *events: dict) -> None:
+        """As an editor may save the file."""
+        self.set_aside(*events)
+        self.file.write_bytes(self.file.read_text("utf-8").encode("utf-16"))
+
+    def lacking(self, *days: int) -> list[bool]:
+        """Whether each day, counted from DAY, is read as a part only."""
+        out = []
+        for n in days:
+            path = self.events / f"{store.day_of(at(n * 86400))}.jsonl"
+            with Captured(self.events) as captured:
+                captured.read(path)
+                self.assertEqual(path.stem in captured.incomplete, bool(captured.problem))
+                out.append(path.stem in captured.incomplete)
+        return out
+
+    def test_a_file_saved_as_utf16_loses_nothing_and_says_so_from_then_on(self) -> None:
+        self.db().write_events([focus(1), focus(2, 86400)])
+        self.utf16(focus(3), focus(4, 5))
+        self.assertEqual(self.lacking(0, 1), [True, False])
+        for _ in range(2):              # and after a restart
+            self.move()
+            kept = self.spoiled.read_bytes().replace(b"\0", b"")
+            self.assertEqual((kept.count(b"window 3"), kept.count(b"window 4")), (1, 1))
+            self.assertEqual(self.lacking(0, 1), [True, False])
+            with self.db() as db:
+                self.assertIn(self.spoiled.name, db.health()["warning"])
+                self.assertTrue(db.health()["ok"])
+                status = {"stats": {"database": db.health()}}
+            self.assertIn(self.spoiled.name, store.problem_line(status))
+        self.assertTrue(ownerfile.is_restricted(self.spoiled))
+        self.spoiled.unlink()           # the owner dealt with it
+        self.assertEqual(self.lacking(0, 1), [False, False])
+
+    def test_one_whose_day_cannot_be_told_counts_for_every_day_up_to_then(self) -> None:
+        now = (datetime.now().astimezone() - datetime.fromisoformat(at(0))).days
+        self.db().write_events([focus(1), focus(2, 86400), focus(3, (now + 3) * 86400)])
+        self.damage(b'{"event_id":"half')
+        self.move()
+        self.assertEqual(self.lacking(0, 1, now + 3), [True, True, False])
+
+    def test_killed_before_the_file_lets_go_of_them(self) -> None:
+        self.set_aside(focus(1))
+        self.damage(b'{"event_id":"half')
+        p = subprocess.run([sys.executable, "-c", _KILLED, str(ROOT), str(self.path)],
+                           timeout=60)
+        self.assertEqual(p.returncode, 9)
+        self.assertIn(b"half", self.file.read_bytes())
+        self.move()
+        self.assertEqual(self.file.read_bytes(), b"")
+        self.assertEqual(self.spoiled.read_bytes().count(b"half"), 1)
+        self.assertEqual(len(list(self.reader().events())), 1)
+
+    def test_they_stay_where_they_are_when_they_cannot_be_put_by(self) -> None:
+        self.set_aside(focus(1))
+        self.damage(b'{"event_id":"half')
+        self.spoiled.mkdir()
+        with self.db(**self.opts) as db:
+            db.add_event(focus(2))
+            db.add_event(focus(3))
+            self.assertEqual(len(list(db.events())), 3)
+            self.assertIn(self.spoiled.name, db.health()["error"])
+        self.assertEqual(self.file.read_bytes().split(), [b'{"event_id":"half'])
+        self.spoiled.rmdir()
+        self.move()
+        self.assertEqual(self.file.read_bytes(), b"")
+        self.assertIn(b"half", self.spoiled.read_bytes())
+
+    def test_retention_keeps_only_the_days_they_may_be_of(self) -> None:
+        folder = self.dir / "journal" / "project_shop"
+        folder.mkdir(parents=True)
+        (folder / "archive.md").write_text("## 2026-06-24\n\n## 2026-06-25\n", "utf-8")
+        self.db().write_events([focus(1), focus(2, 86400)])
+        self.utf16(focus(3))
+        for _ in range(2):
+            shown = retention.plan_retention(
+                self.dir, self.dir / "journal", retention.RetentionPolicy(raw_days=30),
+                today=date(2026, 12, 1), projects=[])
+            self.assertEqual([d.date for d in shown.held], [DAY])
+            self.assertIn(self.file.name, shown.held[0].reason)
+            self.assertEqual([d.date for d in shown.days], ["20260625"])
+            self.move()
+
+    def test_forget_says_what_it_cannot_search_and_a_whole_day_takes_them(self) -> None:
+        self.db().write_events([focus(1)])
+        self.utf16(focus(3), focus(4, 86400))
+        self.damage(b'{"event_id":"half')
+        for moved in (False, True):
+            if moved:
+                self.move()
+            name = (self.spoiled if moved else self.file).name
+            shown = forget.format_plan(*(lambda c: (forget.plan_forget(self.events, c), c))(
+                forget.Criteria(texts=("window 3",))))
+            self.assertIn("nothing matches", shown)
+            self.assertIn(f"{name} has 3 damaged", shown)
+        day = forget.Criteria(dates=(DAY,))
+        planned = forget.plan_forget(self.events, day)
+        self.assertEqual([(d.date, d.matched, d.total) for d in planned.days], [(DAY, 2, 2)])
+        out = forget.apply_forget(self.events, day)
+        self.assertEqual((out.removed, out.errors), (2, []))
+        left = self.spoiled.read_bytes().replace(b"\0", b"")
+        self.assertNotIn(b"window 3", left)
+        self.assertIn(b"window 4", left)
+        self.assertIn(b"half", left)
+        self.assertIn(f"{self.spoiled.name} has 2 damaged",
+                      forget.format_outcome(out, planned))
+        # A day of which nothing else is left is found too.
+        out = forget.apply_forget(self.events, forget.Criteria(dates=("20260625",)))
+        self.assertEqual(out.removed, 1)
+        self.assertNotIn(b"window", self.spoiled.read_bytes().replace(b"\0", b""))
+
+    def test_a_diff_one_of_them_names_is_still_named(self) -> None:
+        self.utf16(save(1, diff_ref="a" * 64))
+        self.assertEqual(store.referenced_diffs(self.events), {"a" * 64})
+        self.move()
+        self.assertEqual(store.referenced_diffs(self.events), {"a" * 64})
+
+    def test_an_export_names_them(self) -> None:
+        self.db().write_events([focus(1)])
+        self.damage(b'{"event_id":"half')
+        shop = [{"id": "shop", "name": "Shop", "paths": [f"{REPO}/shop"]}]
+        out = importer.export(importer.Setup(self.dir, self.dir / "journal", shop),
+                              self.dir / "back")
+        self.assertIn(self.spoiled.name, " ".join(out.problems))
+        self.assertEqual([p.stem for p in out.written], [DAY])
 
 
 class Reading(Waits):
@@ -437,6 +578,31 @@ class Titles(Waits):
         self.clean(everything=True)
         self.assertEqual(bytes_holding(self.dir, "window "), [])
         self.assertEqual(self.ids(), ["focus-1", "focus-2"])
+
+    def test_privacy_mode_reaches_what_nobody_can_read(self) -> None:
+        text = self.file.read_text("utf-8")
+        self.file.write_bytes(text.encode("utf-16") + b'\n{"event_id":"half')
+        self.clean(everything=False)
+        self.assertIn("window 1", self.file.read_bytes().replace(b"\0", b"").decode("utf-8", "replace"))
+        self.assertEqual(titles.read_status(self.dir)["unreadable_lines_kept"], 3)
+        for moved in (False, True):
+            if moved:                       # the same once they were put by
+                self.path.unlink()
+                self.file.write_bytes(text.encode("utf-16") + b'\n{"event_id":"half')
+                with self.db() as db:
+                    db.write_events([focus(5)])
+                    db.flush()
+                self.assertIn(b"window", self.spoiled.read_bytes().replace(b"\0", b""))
+            for _ in range(2):
+                self.clean(everything=True)
+            for path in (self.file, self.spoiled) if moved else (self.file,):
+                left = path.read_bytes().replace(b"\0", b"")
+                self.assertNotIn(b"window", left)
+                self.assertNotIn(b"half", left)
+            aside = store.WaitingDays(self.events)
+            aside.read()
+            self.assertEqual(aside.damaged, 3)      # that something is lost is still known
+            self.assertTrue(aside.may_lack(DAY))
 
     def test_a_file_that_cannot_be_cleaned_is_named(self) -> None:
         with mock.patch.object(waiting, "_read_all", side_effect=OSError("bad sector")):

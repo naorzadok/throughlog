@@ -1221,6 +1221,9 @@ def export(setup: Setup, folder: Path) -> Exported:
         if waiting.size():
             out.problems.append("Some events could not be stored in the database yet. They are "
                                 f"only in {waiting.path.name}, not in any file written here.")
+    if store.damaged_beside(setup.database).size():
+        out.problems.append(f"{store.damaged_beside(setup.database).path.name} holds damaged "
+                            "records nobody can read. They are not in any file written here.")
     with _reader(setup) as db:
         db._rows("BEGIN")       # one moment for all of it, while the app may be recording
         held = set(db.days())

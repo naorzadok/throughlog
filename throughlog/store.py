@@ -61,6 +61,7 @@ from throughlog.waiting import Waiting
 # NUL included: a power cut can leave a run of them where the last write should be.
 BLANK = b" \t\r\n\x00"
 _MUST_BE_DICT = ("source", "payload", "attribution")
+_TIME = re.compile(rb'"ts_wall"\s*:\s*"(\d{4}-\d\d-\d\d)')
 _SHA256 = re.compile(rb"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])")
 
 
@@ -156,8 +157,9 @@ def referenced_diffs(events_dir: Path | str) -> set[str] | None:
                 refs.add(ref)
     if database is not None:                # first, or an event moved meanwhile is missed
         try:
-            for raw in waiting_beside(database).lines():
-                refs.update(m.decode("ascii") for m in _SHA256.findall(raw))
+            for raw in waiting_beside(database).lines() + damaged_beside(database).lines():
+                refs.update(m.decode("ascii")
+                            for m in _SHA256.findall(raw.replace(b"\0", b"")))
         except OSError:
             return None
     if database is not None and database.exists():
@@ -639,6 +641,7 @@ class Database:
         self._pending: deque[dict[str, Any]] = deque()
         self._health_rows: dict[str, tuple[str, str, str]] = {}
         self.waiting = waiting_beside(self.path)
+        self.spoiled = damaged_beside(self.path)
         self._claimed = False                   # the file of waiting events is restricted
         self._next_try = 0.0                    # the database
         self._next_file = 0.0                   # the file of waiting events
@@ -876,10 +879,13 @@ class Database:
                         if ev is not None and (problem := self._refused(ev)):
                             batch.keep.append(raw)
                             problems.append(problem)
-            if damaged := sum(ev is None for _, ev in events):
-                self._lost += damaged
-                self._say(f"{damaged} damaged lines in {self.waiting.path.name} could not "
-                          "be read")
+                if damaged := [raw for raw, ev in events if ev is None]:
+                    try:
+                        self._put_by(damaged)
+                    except OSError as exc:
+                        batch.keep += damaged
+                        problems.append(f"damaged, and {self.spoiled.path.name} cannot be "
+                                        f"written ({exc.strerror or exc})")
             if not batch.keep:
                 return True
             self._error = f"{len(batch.keep)} events could not be stored: {problems[0]}"
@@ -889,6 +895,26 @@ class Database:
         self._next_file = time.monotonic() + self.retry_sec
         self._say(self._error)
         return False
+
+    def _put_by(self, damaged: list[bytes]) -> None:
+        """Keep lines nobody can read, each with today's date: it is of no later day."""
+        there = {_spoiled_line(line)[1] for line in self.spoiled.lines()}
+        if not self.spoiled.path.exists():
+            self._claim(self.spoiled.path)
+        today = datetime.now().strftime("%Y%m%d ").encode()
+        self.spoiled.append([today + raw for raw in dict.fromkeys(damaged)
+                             if raw not in there])
+        self._say(self._spoiled_text())
+
+    def _spoiled_text(self) -> str:
+        """Asked of the file, so it is still said after a restart."""
+        try:
+            n = len(self.spoiled.lines()) if self.spoiled.size() else 0
+        except OSError:
+            return f"{self.spoiled.path.name} could not be read"
+        return "" if not n else (
+            f"{n} damaged record(s) could not be read. They are kept in "
+            f"{self.spoiled.path.name}; delete that file when you do not need them")
 
     def _refused(self, ev: dict[str, Any]) -> str:
         """Store one event. "" or why that failed in a way nobody foresaw."""
@@ -1277,11 +1303,13 @@ class Database:
 
     def health(self) -> dict[str, Any]:
         """``pending`` events are in memory only, ``waiting`` is the size of the file with
-        those the database could not take, and ``lost`` counts events nothing holds."""
+        those the database could not take, and ``lost`` counts events nothing holds.
+        ``warning`` also names records that are kept but that nobody can read."""
         error = self._error
         if error and self._file_error:
             error = f"{error.rstrip('.')}. Events are held in memory only"
-        return {"ok": not error, "error": error, "warning": self._warning,
+        warning = ". ".join(filter(None, (self._warning, self._spoiled_text())))
+        return {"ok": not error, "error": error, "warning": warning,
                 "pending": len(self._pending), "waiting": self.waiting.size(),
                 "lost": self._lost}
 
@@ -1632,6 +1660,36 @@ def waiting_beside(database: Path | str) -> Waiting:
     return Waiting(path.with_name(path.name + ".waiting"))
 
 
+def damaged_beside(database: Path | str) -> Waiting:
+    """Lines from there that nobody can read, kept until the owner deletes the file."""
+    path = Path(database)
+    return Waiting(path.with_name(path.name + ".waiting.damaged"))
+
+
+def _spoiled_line(line: bytes) -> tuple[str, bytes]:
+    """``(last day it may be of, the damaged line)``."""
+    found = re.match(rb"(\d{8}) ", line)
+    return (found[1].decode(), line[9:]) if found else ("99999999", line)
+
+
+def told_day(raw: bytes) -> str:
+    """The day a damaged line still names as its own, or "" when that cannot be told. Text
+    saved as UTF-16 is read too."""
+    days = {m.decode("ascii") for m in _TIME.findall(raw.replace(b"\0", b""))}
+    try:
+        return datetime.fromisoformat(*days).strftime("%Y%m%d")
+    except (TypeError, ValueError):         # none, several, or no real date
+        return ""
+
+
+def without_text(raw: bytes) -> bytes:
+    """A damaged line with nothing left but its day, so the loss stays known."""
+    until, _ = _spoiled_line(raw)
+    head = b"" if until == "99999999" else raw[:9]
+    day = told_day(raw)
+    return head + (f'{{"ts_wall":"{day[:4]}-{day[4:6]}-{day[6:]}"' if day else "{").encode()
+
+
 def size_of(waiting: list[tuple[bytes, dict[str, Any]]]) -> int:
     """In characters, like ``Database.day_size``."""
     return sum(len(raw.decode("utf-8")) for raw, _ in waiting)
@@ -1643,24 +1701,53 @@ class WaitingDays:
     def __init__(self, events_dir: Path | str) -> None:
         database = database_beside(events_dir)
         self.file = waiting_beside(database) if database is not None else None
-        self.damaged = 0                        # lines nobody can read
-        self._lines: list[bytes] = []
+        self.spoiled = damaged_beside(database) if database is not None else None
+        self._seen: tuple[list[bytes], list[bytes]] = [], []
+        self._unsure: list[tuple[str, str]] = []    # (its day or "", the last day it may be)
         self._days: dict[str, list[tuple[bytes, dict[str, Any]]]] = {}
 
     def read(self) -> dict[str, list[tuple[bytes, dict[str, Any]]]]:
         """``(line, event)`` by day. Raises ``OSError``. Read this before the database: an
         event moved over in between is then seen twice, and counted once, rather than not
-        at all."""
-        lines = self.file.lines() if self.file is not None else []
-        if lines != self._lines:
-            self._lines, self._days, self.damaged = lines, {}, 0
+        at all. The damaged ones that were put by come second for the same reason."""
+        if self.file is None:
+            return self._days
+        lines, spoiled = self.file.lines(), self.spoiled.lines()
+        if (lines, spoiled) != self._seen:
+            self._days, self._unsure = {}, []
             for raw in lines:
                 ev = parse_line(raw)
                 if ev is None:
-                    self.damaged += 1
+                    self._unsure.append((told_day(raw), "99999999"))
                 else:
                     self._days.setdefault(day_of(ev.get("ts_wall")), []).append((raw, ev))
+            self._unsure += [(told_day(raw), _spoiled_line(raw)[0]) for raw in spoiled]
+            self._seen = lines, spoiled
         return self._days
+
+    @property
+    def damaged(self) -> int:
+        """Lines nobody can read, as of the last ``read``."""
+        return len(self._unsure)
+
+    @property
+    def damaged_in(self) -> str:
+        """The name of the file that holds them."""
+        return (self.spoiled if len(self._seen[1]) == self.damaged else self.file).path.name
+
+    def damaged_of(self, day: str) -> int:
+        """How many of them name this day."""
+        return sum(told == day for told, _ in self._unsure)
+
+    def may_lack(self, day: str) -> bool:
+        """Whether one of them is of this day, or may be."""
+        return any(told == day if told else day <= last for told, last in self._unsure)
+
+    def remove_damaged(self, day: str) -> int:
+        """Remove those that name this day. Raises ``OSError``."""
+        def new(raw: bytes) -> bytes | None:
+            return b"" if parse_line(raw) is None and told_day(raw) == day else None
+        return self.file.change(new) + self.spoiled.change(new)
 
 
 def not_imported(size: int, entry: dict[str, Any] | None) -> int:
@@ -1747,9 +1834,15 @@ class Captured:
         except OSError:
             self.problem = f"{self._aside.file.path.name} could not be read"
             return None
-        if self._aside.damaged:
-            self.problem = f"{self._aside.file.path.name} holds a damaged line"
         return days
+
+    def _lacks_damaged(self, day: str) -> bool:
+        """After ``_waiting``: whether a line nobody can read is or may be of this day."""
+        if not self._aside.may_lack(day):
+            return False
+        self.problem = (f"{self._aside.damaged_in} holds damaged records that are or may be "
+                        "of this day. Delete that file when you do not need them")
+        return True
 
     def _entry(self, day: str) -> dict[str, Any] | None:
         """What the import record says of a day, whatever the database says. The copy in
@@ -1851,6 +1944,8 @@ class Captured:
     def texts(self, path: Path | str) -> list[tuple[str, dict[str, Any] | None]]:
         """``Database.texts`` for the day a path names, and what still waits for it."""
         day = Path(path).stem
+        self._waiting()
+        self._lacks_damaged(day)
         return [*((raw.decode("utf-8"), ev) for raw, ev in (self._waiting() or {}).get(day, [])),
                 *(self._ask(lambda db: list(db.texts(day))) or [])]
 
@@ -1861,7 +1956,7 @@ class Captured:
         lines: list[dict[str, Any]] = []
         damaged, missing, entry = 0, None, None
         aside = self._waiting()
-        if aside is None:
+        if aside is None or self._lacks_damaged(day):
             self.incomplete.add(day)
         waits = [ev for _, ev in (aside or {}).get(day, [])]
         try:
