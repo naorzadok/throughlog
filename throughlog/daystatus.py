@@ -46,13 +46,13 @@ DELETED_RAW = "its captured events were deleted"
 PARTLY_READ = "its captured events could not be read completely"
 NOT_DUE = "waiting for the project's scheduled day"
 
-LOST = ("the journal was written from more than the database has now: the database is "
-        "missing, was started again or is an older copy")
+LOST = ("this is not the database the journal was written from, or it could not be read, so "
+        "ThroughLog cannot tell whether anything is missing")
 UNKNOWN_MARK = "?"          # in no database: what the day was written from is not known
 
 NOT_SAVED = ("what became of the days written now could not be saved in day_status.json, so "
              "a database that is lost before the next run would not be noticed")
-SAID = (PARTLY_READ, NOT_SAVED)     # problems the command line spells out
+SAID = (PARTLY_READ, LOST, NOT_SAVED)       # problems the command line spells out
 
 MAX_REASON_CHARS = 200
 
@@ -76,7 +76,7 @@ def load(journal_dir: str | Path) -> dict[str, dict[str, Any]]:
 
 
 def change(journal_dir: str | Path, edit: Callable[[dict[str, Any]], None], *,
-           set_aside: bool = True) -> bool:
+           set_aside: bool = False) -> bool:
     """Let ``edit`` change the records as they are in the file now, and save them. False
     when they could not be saved: that must not fail the run they describe.
 
@@ -84,8 +84,8 @@ def change(journal_dir: str | Path, edit: Callable[[dict[str, Any]], None], *,
     each would otherwise put back what the other had just changed. A lock that cannot be had
     does not stop the save.
 
-    Unlike settings, this file can be worked out again, so a damaged one is set aside
-    and replaced rather than blocking every later run."""
+    A damaged file is left alone, because it held days that ``edit`` knows nothing of. Only
+    ``before_writing``, which has worked out all of them again, has it set aside."""
     path = Path(journal_dir) / STATUS_FILE
     lock = CaptureLock(journal_dir, LOCK_FILE)
     try:
@@ -95,8 +95,8 @@ def change(journal_dir: str | Path, edit: Callable[[dict[str, Any]], None], *,
     try:
         try:
             records = safejson.read_object(path) or {}
-        except ValueError:
-            if not set_aside:
+        except ValueError as exc:
+            if not set_aside or _busy(exc):
                 return False
             os.replace(path, path.with_name(path.name + ".damaged"))
             records = {}
@@ -107,6 +107,11 @@ def change(journal_dir: str | Path, edit: Callable[[dict[str, Any]], None], *,
     finally:
         lock.release()
     return True
+
+
+def _busy(exc: ValueError) -> bool:
+    """The file could not be read just now, which says nothing of what is in it."""
+    return isinstance(exc.__cause__, OSError)
 
 
 def save(journal_dir: str | Path, records: dict[str, dict[str, Any]]) -> bool:
@@ -128,25 +133,23 @@ def save_marks(journal_dir: str | Path, marks: dict[str, str]) -> bool:
 
 def recorded(journal_dir: str | Path, database: Path | None
              ) -> tuple[dict[str, dict[str, Any]], bool]:
-    """``load``, and whether the file was damaged. Then the records are the database's copy
-    of them. Without a copy nothing says which days were written from what, so every day
-    that has a section gets a record that keeps it until the owner decides."""
+    """``load``, and whether the file is damaged and these records are to replace it. They
+    are the database's copy of them. Without a copy nothing says which days were written from
+    what, so every day that has a section gets a record that keeps it until the owner decides.
+    When the file or the database could not be read just now, that holds for this run only:
+    the next one may find what this one could not."""
     try:
         safejson.read_object(Path(journal_dir) / STATUS_FILE)
         return load(journal_dir), False
-    except OSError:
-        damaged = False
-    except ValueError:
-        damaged = True
-    if database is None:
-        return {}, False
+    except ValueError as exc:
+        damaged = not _busy(exc)
     copy: dict[str, dict[str, Any]] = {}
-    if database.exists():
+    if database is not None and database.exists():
         try:
             with open_reader(database) as db:
                 copy = {d: r for d, r in db.day_results().items() if isinstance(r, dict)}
         except StoreError:
-            pass
+            damaged = False
     if not copy:
         from throughlog import retention
         copy = {day: updated(None, {"": (FAILED, PARTLY_READ)}, tried=False,
@@ -156,8 +159,8 @@ def recorded(journal_dir: str | Path, database: Path | None
 
 
 def lost_days(records: dict[str, Any], days: Iterable[str], database: Path | None) -> set[str]:
-    """Those of ``days`` whose journal was written from more than ``database`` has: it does
-    not know the mark the day was written with. A size could not tell, because a day can
+    """Those of ``days`` whose journal was not written from ``database``, as far as can be
+    told, and may hold more than it has: it does not know the mark the day was written with. A size could not tell, because a day can
     grow back to the size it had. A day without a mark was written from its old file, or
     before there were marks, when that file had everything."""
     marks = {day: str(rec["database"]) for day in days
@@ -197,11 +200,11 @@ def before_writing(journal_dir: str | Path, paths: Iterable[Path],
             folders.setdefault(path.parent, []).append(path)
     for folder, days in folders.items():
         database = database_beside(folder)
-        if database is None:
-            continue
         records, damaged = recorded(journal_dir, database)
         if damaged:
-            save(journal_dir, records)
+            change(journal_dir, lambda there: there.update(records), set_aside=True)
+        if database is None:
+            continue
         gone = lost_days(records, [p.stem for p in days], database)
         # Marked by a run that was killed before the journal had anything of the day.
         unwritten = {day for day in gone if not records[day].get("status")}

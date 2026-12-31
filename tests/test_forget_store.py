@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import sqlite3
+import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -59,6 +60,19 @@ class Forgetting(Reading):
         files = [p for p in self.dir.rglob("*") if p.is_file()]
         self.assertIn(self.path, files)
         return b"".join(p.read_bytes() for p in files)
+
+
+class AnotherFolder(unittest.TestCase):
+    """A folder of day files that is not a data folder has no database and no other files."""
+
+    def test_a_whole_day_goes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / f"{DAY}.jsonl"
+            file.write_text(json.dumps(titled(1, PHRASE)) + "\n", "utf-8")
+            out = apply_forget(Path(tmp), Criteria(dates=[DAY]))
+            self.assertEqual((out.errors, out.removed), ([], 1))
+            self.assertNotIn(PHRASE, "".join(p.read_text("utf-8")
+                                             for p in Path(tmp).rglob("*") if p.is_file()))
 
 
 class TwoPlaces(Forgetting):

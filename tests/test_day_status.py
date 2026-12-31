@@ -130,6 +130,7 @@ class DayResults(_Temp):
     def test_a_damaged_status_file_is_set_aside_not_fatal(self):
         path = self.tmp / daystatus.STATUS_FILE
         path.write_text("{not json", encoding="utf-8")
+        daystatus.before_writing(self.tmp, [self.tmp / "events" / "20260620.jsonl"])
         self.run_days(None)
         self.assertEqual(len(self.statuses()), 3)
         self.assertEqual((self.tmp / (daystatus.STATUS_FILE + ".damaged"))

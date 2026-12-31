@@ -325,6 +325,20 @@ class DamagedLines(Waits):
         self.move()
         self.assertEqual(self.lacking(0, 1, now + 3), [True, True, False])
 
+    def test_the_same_line_once_more_counts_up_to_the_later_day(self) -> None:
+        now = (datetime.now().astimezone() - datetime.fromisoformat(at(0))).days
+        self.db().write_events([focus(1), focus(2, 86400), focus(3, (now + 3) * 86400)])
+        self.damage(b"{")
+        self.move()
+        self.spoiled.write_bytes(store.day_of(at(0)).encode() + b" {\n99990101 other\n")
+        self.damage(b"{")
+        self.move()
+        today = datetime.now().strftime("%Y%m%d").encode()
+        self.assertEqual(self.spoiled.read_bytes().splitlines(),
+                         [today + b" {", b"99990101 other"])
+        self.spoiled.write_bytes(today + b" {\n")
+        self.assertEqual(self.lacking(0, 1, now + 3), [True, True, False])
+
     def test_killed_before_the_file_lets_go_of_them(self) -> None:
         self.set_aside(focus(1))
         self.damage(b'{"event_id":"half')

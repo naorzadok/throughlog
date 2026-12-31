@@ -268,8 +268,8 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
 
     ``incomplete`` names the days ``gather_events`` could only read in part, and
     ``rebuild`` those the owner asked to have written again all the same. ``sources`` are
-    the days ``events`` came from. The journal may have been written from more of them than
-    the database has now, and such a day is treated as one read in part.
+    the days ``events`` came from. When this is not the database the journal of a day was
+    written from, the day is treated as one read in part.
     """
     lost, marks = daystatus.before_writing(journal_dir, sources or [], rebuild or ())
     attribute(events, projects, client=client, use_commit_bodies=use_commit_bodies)
@@ -278,12 +278,18 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
                             day_sizes=day_sizes, catch_up=catch_up,
                             incomplete={*(incomplete or ()), *lost}, rebuild=rebuild,
                             marks=marks)
-    for day in sorted(lost.intersection(result.partial).difference(rebuild or ())):
-        result.problems = [
-            p if not p.startswith(f"{_label(day)}: {daystatus.PARTLY_READ}") else
-            f"{p}. Why: {daystatus.LOST}. If you have the newer database, put it back. To "
-            f"write the day from what is there: tl synthesize --date {day} --rebuild-partial"
-            for p in result.problems]
+    for day in sorted(lost.intersection(result.partial)):
+        said = f"{_label(day)}: {daystatus.PARTLY_READ}"
+        at = next((i for i, p in enumerate(result.problems) if p.startswith(said)), None)
+        if at is None:
+            continue
+        what = result.problems[at][len(said):]
+        why = daystatus.LOST if day not in (incomplete or ()) else \
+            f"{daystatus.PARTLY_READ}, and {daystatus.LOST}"
+        result.problems[at] = f"{_label(day)}: {why}{what}" + (
+            "" if day in (rebuild or ()) else
+            ". If you have the database it was written from, put it back. To write the day "
+            f"from what is there: tl synthesize --date {day} --rebuild-partial")
     return result
 
 
@@ -379,8 +385,8 @@ def _label(day: str) -> str:
 
 
 def _kept_by_journal(events_dir: Path, journal_dir: Path, day: str) -> tuple[list[str], str]:
-    """The projects whose journal keeps its section of ``day`` because the day cannot be
-    read completely, and what can be read of it, in words. No project when it can."""
+    """The projects whose journal keeps its section of ``day`` because the day may
+    not be complete, and what can be read of it, in words. No project when it is."""
     notes: list[str] = []
     count = damaged = 0
     database = store.database_beside(events_dir)
@@ -425,10 +431,10 @@ def _may_rebuild(args: argparse.Namespace, cfg: dict[str, Any],
     if not projects:
         print(f"[tl] nothing the journal has of {_label(day)} would be lost: an ordinary run.")
         return set(), None
-    print(f"[tl] {_label(day)} cannot be read completely: {readable}.\n"
+    print(f"[tl] {_label(day)} may not be complete: {readable}.\n"
           f"[tl] Its section in archive.md will be replaced for: {', '.join(projects)}.\n"
-          "[tl] What only the unreadable records held is then lost from the journal too, "
-          "for good. If you can restore the database from a backup, do that first.\n"
+          "[tl] Anything of that day that only the journal has is then lost for good. "
+          "If you can restore the database from a backup, do that first.\n"
           "[tl] The day's entries/ are only written again by a working model. The overview, "
           "daily.md and the weekly and monthly summaries are not changed. Any of them may "
           "still mention what you forgot.")
@@ -573,7 +579,7 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         _keep_day_results(ddir, journal_dir, say)
     say(f"[tl] days: {res.days_written} written, {res.days_facts_only} saved as facts only, "
         f"{res.days_failed} failed, {res.days_skipped} already current"
-        + (f", {len(res.partial)} not read completely" if res.partial else ""))
+        + (f", {len(res.partial)} may not be complete" if res.partial else ""))
     for problem in res.problems:
         if any(said in problem for said in daystatus.SAID):
             say(f"[tl] {problem}.")

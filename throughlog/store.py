@@ -906,9 +906,16 @@ class Database:
     def _put_by(self, damaged: list[bytes]) -> None:
         """Keep lines nobody can read, each with today's date: it is of no later day."""
         there = {_spoiled_line(line)[1] for line in self.spoiled.lines()}
+        lines = set(damaged)
         if not self.spoiled.path.exists():
             self._claim(self.spoiled.path)
         today = datetime.now().strftime("%Y%m%d ").encode()
+
+        def newer(line: bytes) -> bytes | None:
+            """The same line once more may be of any day up to now."""
+            last, raw = _spoiled_line(line)
+            return today + raw if raw in lines and last < today.decode().strip() else None
+        self.spoiled.change(newer)
         self.spoiled.append([today + raw for raw in dict.fromkeys(damaged)
                              if raw not in there])
         self._say(self._spoiled_text())
@@ -1767,6 +1774,9 @@ class WaitingDays:
 
     def remove_damaged(self, day: str) -> int:
         """Remove those that name this day. Raises ``OSError``."""
+        if self.file is None:
+            return 0
+
         def new(raw: bytes) -> bytes | None:
             return b"" if parse_line(raw) is None and told_day(raw) == day else None
         return self.file.change(new) + self.spoiled.change(new)

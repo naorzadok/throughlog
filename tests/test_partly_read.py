@@ -6,7 +6,9 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import sqlite3
 from datetime import date, datetime
+from pathlib import Path
 from unittest import mock
 
 from tests.test_database import DAY, focus
@@ -235,7 +237,8 @@ class LostDatabase(PartlyRead):
             result = self.go(**how)
             self.assertEqual(self.written(), before)
             self.assertEqual(result.partial, [DAY])
-            self.assertIn(f"{LABEL}: {daystatus.PARTLY_READ}", "\n".join(result.problems))
+            self.assertIn(f"{LABEL}: {daystatus.LOST}", "\n".join(result.problems))
+            self.assertNotIn(daystatus.PARTLY_READ, "\n".join(result.problems))
             self.assertIn("--rebuild-partial", "\n".join(result.problems))
 
     def assertWritten(self, words: str) -> None:
@@ -518,6 +521,21 @@ class CutOff(LostDatabase):
         return catchup.owed(daystatus.load(self.journal), daystatus.day_sizes([self.file]),
                             has_model=False, writes_entries=True)
 
+    def test_what_is_said_of_a_day_that_waits(self) -> None:
+        self.stored([self.MORNING])
+        self.go()
+        self.lose()
+        self.stored([self.MORNING])             # it came back complete
+        code, said = self.command("synthesize", "--date", DAY)
+        self.assertIn(daystatus.LOST, said)
+        asked = self.command("synthesize", "--date", DAY, "--rebuild-partial", answer="n")[1]
+        self.assertIn(daystatus.LOST, asked)
+        for text in (said, asked):
+            for claim in ("not read completely", "cannot be read completely",
+                          "could not be read completely", "unreadable records",
+                          "written from more"):
+                self.assertNotIn(claim, text)
+
     def test_a_day_that_never_reached_the_journal_has_nothing_to_keep(self) -> None:
         self.stored([self.MORNING])
         self.cut("before")
@@ -616,6 +634,45 @@ class StatusDamaged(LostDatabase):
                                       answer="y")[0], 0)
         self.stored([self.EVENING])
         self.assertWritten("throughlog evening")
+
+    def test_one_failed_read_of_the_database_settles_nothing(self) -> None:
+        self.stored([self.MORNING])
+        self.command("synthesize", "--date", DAY)
+        for with_copy in (True, False):
+            with self.subTest(with_copy):
+                if not with_copy:
+                    with contextlib.closing(sqlite3.connect(self.path)) as db, db:
+                        db.execute("DELETE FROM day_results")
+                self.spoil()
+                files = self.kept_files()
+                with mock.patch.object(daystatus, "open_reader",
+                                       side_effect=store.StoreError("busy")):
+                    self.assertKept()
+                self.assertEqual(self.kept_files(), files)
+        with self.db() as db:                   # it can be read again, and has its copy
+            db.save_day_results({DAY: {"status": "facts only", "size": 1,
+                                       "database": db.journal_marks()[-1]}})
+        self.stored([self.NOON])
+        self.assertWritten("throughlog noon")
+
+    def test_one_failed_read_of_the_record_itself_settles_nothing(self) -> None:
+        self.stored([self.MORNING])
+        self.command("synthesize", "--date", DAY)
+        self.stored([self.NOON])
+        files, real = self.kept_files(), Path.read_text
+
+        def busy(path, *args, **kw):
+            if path.name == daystatus.STATUS_FILE:
+                raise PermissionError(13, "in use")
+            return real(path, *args, **kw)
+        with mock.patch.object(Path, "read_text", busy):
+            self.assertIn(daystatus.NOT_SAVED, self.go().problems)
+        self.assertEqual(self.kept_files(), files)
+        self.stored([self.EVENING])
+        self.assertWritten("throughlog evening")
+
+    def kept_files(self) -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in self.journal.glob("day_status.json*")}
 
     def test_a_missing_one_holds_nothing_back(self) -> None:
         self.stored([self.MORNING])

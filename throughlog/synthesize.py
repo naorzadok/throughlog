@@ -2340,7 +2340,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     kept_days = set().union(*not_written.values())
     result.problems += [
         f"{_date_label(d)}: {daystatus.PARTLY_READ}. " + (
-            "It was written again from the part that could be, as you asked" if d in rebuild
+            "It was written again from what could be read, as you asked" if d in rebuild
             else "What the journal has of that day was kept" if d in kept_days
             else "The part that could be read was written" if outcomes.get(d)
             else "Nothing was written of it")

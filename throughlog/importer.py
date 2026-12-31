@@ -696,7 +696,7 @@ def _settle_size(setup: Setup, day: str, entry: dict[str, Any]) -> None:
         return
     if (setup.journal / daystatus.STATUS_FILE).exists() \
             and not synthrun.is_running(synthrun.read_status(setup.data)):
-        daystatus.change(setup.journal, settle, set_aside=False)
+        daystatus.change(setup.journal, settle)
 
 
 # --------------------------------------------------------------------------- #
