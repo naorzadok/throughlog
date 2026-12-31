@@ -32,7 +32,7 @@ from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from throughlog import config as cfgmod
-from throughlog import diskcrypt, keystore, retention, store, titles, upgrade
+from throughlog import diskcrypt, keystore, oldtime, retention, store, titles, upgrade
 from throughlog.timeline import save_count
 from throughlog.config import BASE_DIR, data_dir, load_config, load_projects
 from throughlog.safejson import UnreadableFile
@@ -499,6 +499,12 @@ def week_shapes(data_dir_path: Path, journal_dir_path: Path,
     return out
 
 
+def _hours_note(folder: Path, days: list[str]) -> str:
+    """Why the hours of ``days`` are missing or low, where the old recorder counted them."""
+    text = oldtime.note(folder, days)
+    return f'<p class="mut small">{html.escape(text)}</p>' if text else ""
+
+
 def board_html(journal_dir: Path, projects: list[tuple[str, str]], *,
                data_dir_path: Path | None = None, today: str = "") -> str:
     """The project board: per project, time this week, what is open, buttons."""
@@ -528,7 +534,8 @@ def board_html(journal_dir: Path, projects: list[tuple[str, str]], *,
             and any((pdir / "entries").glob("*.md")),
             has_archive=(pdir / "archive.md").exists(),
         ))
-    return journal_view.render_board(cards, measured=bool(shapes))
+    note = _hours_note(journal_dir, labels) if shapes else ""
+    return note + journal_view.render_board(cards, measured=bool(shapes))
 
 
 def overview_html(journal_dir: Path, projects: list[tuple[str, str]], *,
@@ -590,7 +597,8 @@ def project_html(journal_dir: Path, pid: str) -> str:
     # never be the thing that 500s a page whose prose is sitting right there.
     try:
         leftoff = journal_view.render_leftoff(
-            journal_view.build_leftoff(_read(pdir / "archive.md"), overview))
+            journal_view.build_leftoff(
+                oldtime.without_hours(_read(pdir / "archive.md"), journal_dir), overview))
     except Exception:
         leftoff = ""
     return leftoff + render_overview(overview, extra_html=links_html)
@@ -602,9 +610,11 @@ def archive_html(journal_dir: Path, pid: str, *, expand: bool = False) -> str:
         return '<section class="card"><p class="empty">No archive yet.</p></section>'
     pid_q = html.escape(pid, quote=True)
     back = f'<p><a href="/project/{pid_q}">← back to overview</a></p>'
-    body = render_day_page(archive, expand=expand, base=f"/archive/{quote(pid)}",
+    body = render_day_page(oldtime.without_hours(archive, journal_dir), expand=expand,
+                           base=f"/archive/{quote(pid)}",
                            empty="No archive yet.")
-    return f"{back}{body}"
+    note = _hours_note(journal_dir, re.findall(r"(?m)^## (\d{4}-\d{2}-\d{2})", archive))
+    return f"{back}{note}{body}"
 
 
 def entries_html(journal_dir: Path, pid: str, month: str | None = None, *,
@@ -625,7 +635,8 @@ def entries_html(journal_dir: Path, pid: str, month: str | None = None, *,
         (f'<strong>{html.escape(m)}</strong>' if m == sel
          else f'<a href="/entries/{pid_q}/{html.escape(m, quote=True)}">{html.escape(m)}</a>')
         for m in months)
-    body = render_day_page(_read(entries_dir / f"{sel}.md"), expand=expand,
+    body = render_day_page(oldtime.without_hours(_read(entries_dir / f"{sel}.md"), journal_dir),
+                           expand=expand,
                            base=f"/entries/{quote(pid)}/{quote(sel)}",
                            empty="No detailed entries yet.")
     return (f'{back}<section class="card"><p>Entry periods: {nav}</p></section>{body}')
@@ -1002,6 +1013,10 @@ def _was_deleted(journal_dir_path: Path | None, date_key: str) -> bool:
         return False
 
 
+def _iso_day(date_key: str) -> str:
+    return f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:]}"
+
+
 def day_shape_html(data_dir_path: Path, date_key: str, days: list[str], *,
                    projects: list[dict[str, Any]] | None = None,
                    expand: bool = False,
@@ -1026,7 +1041,9 @@ def day_shape_html(data_dir_path: Path, date_key: str, days: list[str], *,
             return (f'{nav}<section class="card"><p class="empty">No captured events '
                     "yet.</p></section>")
         if saved is not None and saved.blocks:
-            return _saved_shape_html(saved, date_key, plist, nav, expand=expand)
+            return _saved_shape_html(
+                saved, date_key, plist, nav, expand=expand,
+                hours_note=_hours_note(journal_dir_path, [_iso_day(date_key)]))
     names = {str(p.get("id")): str(p.get("name") or p.get("id"))
              for p in plist or [] if p.get("id")}
     fold = blocksmod.day_fold(date_key, events)
@@ -1042,7 +1059,7 @@ def day_shape_html(data_dir_path: Path, date_key: str, days: list[str], *,
             + f' · {len(events)} events'
             + (f' · <span class="mut">{html.escape(journal_view.fmt_dur(shape.machine_sec))}'
                " machine activity</span>" if shape.machine_sec else "")
-            + "</p>")
+            + "</p>" + _hours_note(data_dir_path, [_iso_day(date_key)]))
     return journal_view.render_day_shape(
         fold, row_fn=_event_row,
         base_day=f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:]}",
@@ -1060,7 +1077,7 @@ class _SavedFold:
 
 
 def _saved_shape_html(shape: Any, date_key: str, plist: list[dict[str, Any]],
-                      nav: str, *, expand: bool = False) -> str:
+                      nav: str, *, expand: bool = False, hours_note: str = "") -> str:
     """Draw a day whose raw events are gone, and say that is why it is thin.
 
     The distinction matters more than it looks: a day with no rows because
@@ -1073,7 +1090,7 @@ def _saved_shape_html(shape: Any, date_key: str, plist: list[dict[str, Any]],
             if shape.active_sec else "")
     head = ('<p class="dayhead">' + lead + f"{len(shape.blocks)} blocks"
             + ' · <span class="mut">from the saved shape — the raw events for this '
-              "day have aged out of <code>data/</code></span></p>")
+              "day have aged out of <code>data/</code></span></p>" + hours_note)
     return journal_view.render_day_shape(
         _SavedFold(shape), row_fn=lambda ev: "",
         base_day=f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:]}",
@@ -1121,7 +1138,7 @@ def project_durations(events: list[Any],
                 if sysproc.is_machine_session(ev.payload):
                     continue
                 try:
-                    secs += int((ev.payload or {}).get("duration_sec") or 0)
+                    secs += int(oldtime.seconds(ev.payload) or 0)
                 except (TypeError, ValueError):
                     pass
         if secs > 0:

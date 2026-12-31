@@ -16,7 +16,7 @@ Read before changing `throughlog/store.py`, `bus.py`, `safejson.py`, `ownerfile.
 
 ## The database (`throughlog/store.py`, `data/throughlog.db`)
 
-Written beside the day files, which are still written too. Only `store.py` opens it, and only `bus.py` hands it captured events; `tests/test_database.py::OneWayIn` fails otherwise.
+Written beside the day files, which are still written too. Only `store.py` opens it, and only `bus.py` hands it captured events (`importer.py` hands it old day files); `tests/test_database.py::OneWayIn` fails otherwise.
 
 - **One reader rule** (`store.Captured`, used by synthesis, the pages, `adopt`, `forget`, retention and the audit): a day is what the database holds for it, plus every line of its day file the database does not know, minus everything forgotten. A day in only one place, or half in the database, is read whole and never counted twice. If the database cannot be used the day files remain, and `Captured.problem` says so.
 - **Readers get spans and counts, not one event per save.** A `FILE_CHANGE` they receive stands for one file on one day (`saves`, spans, actions). Count with `timeline.save_count`, never with `len(events)`.
@@ -29,6 +29,27 @@ Written beside the day files, which are still written too. Only `store.py` opens
 - **Only the owner's account can open it**, side files included (`ownerfile.py`). When that cannot be set it warns and keeps recording.
 - **`model_sends` records what left for a model**: when, why, which model and host, how much, and the result, never the text. The row is written before the send. `LLMClient(send_log=...)` is optional; the app supplies it, library callers and tests do not.
 
+## Importing old day files (`throughlog/importer.py`, `tl import`)
+
+Copies `data/events/*.jsonl` into the database. It never deletes a day file, never changes a journal page and never uses a model.
+
+- **One transaction per day.** The day is stored, read back and compared (`verify`) before it becomes real. A failed check undoes the day, names it, and leaves its day file in use. Stop it at any point and run it again: finished days are skipped and nothing is doubled.
+- **It may run while the app records.** Capture waits in memory for the moment a day takes. A second import is refused (`import.lock`), and so is an import during a synthesis run.
+- **An imported day is read from the database.** `Captured` reads only what was added to its file after the import (`read` in the record). That needs both the import record and the database's own mark for the day; without either, the whole file is read again.
+- **A damaged import record only touches days it could be about.** The copy in the other folder stands in (`oldtime.read_record`; found when `journal/` lies beside or inside `data/`). With both damaged, a day with a whole file works as if never imported, unless the database holds its mark or does not answer. Importing itself refuses, because it would write the record again. If both copies and the database are gone, nothing can tell that an old file was deleted.
+- **A database that cannot be read is said, never hidden.** `Captured` then reads the whole old file, makes up for single damaged records from it, and reports the problem. A day that neither can give in full is in `Captured.incomplete`: nothing already written about it is replaced (see [synthesis.md](synthesis.md)) and clean-up keeps it.
+- **A day does not look changed.** The record keeps the file's size and the database's size, and `Captured.size` maps one to the other once the file is gone. Where titles or secrets were left out, the day's hash in `.synth_state.json` would no longer match, so it is emptied ("written, whatever it looks like"). That happens only for a project whose entry was up to date with the old file (`_finished`). A day still owed an entry stays owed. The old hash comes back if the day is not stored after all.
+- **An event without an id gets one** from its day, its text and its place among equal lines (`store.line_id`), so a second import finds it.
+- **Every difference is counted and named**: titles left out, text scrubbed, clipboard refused, forgotten events, repeats, damaged lines by number, and saves turned into spans.
+- **Events are compared whole**, by the import before a day counts and again before a file is deleted (`_is_held`). The only differences allowed are the ones the import or the clean-up makes, worked out with their own code: secrets and private programs through `gate.rescrub` on both sides, titles through `titles.trim`. A title that belongs to a project today may not be missing. File records must count every save, at its time and by its action, and keep the last one whole.
+- **Two different events with one id are a clash**, in one file or two: the database keeps one, the result names the day and line, and that old file is never offered for deletion. Another delivery of the same event (`_copy_of`) is only a repeat.
+- **One odd line costs only itself.** A line of an unexpected shape counts as damaged and stays in its old file; the other lines and days go on. What must not come back is in [privacy-and-deletion.md](privacy-and-deletion.md#importing-old-days).
+- **An unreadable or empty `projects.json` stops the import**, because every old title would look like one outside a project.
+- **The way back** is `tl import --export FOLDER`: the days since the switch as day files, one line per file span, never over an existing file and never into `data/events`. The importer recognises those span lines (`store.summary_of`), so copying them back and importing gives the same counts. Where it cannot, the day is refused (`CountsDiffer`), in the preview too.
+- **An old file is offered for deletion only when the database gives back every line of it** (`_not_held`), compared when listing and again right before each file goes. An unchanged size proves nothing: a record can be damaged or lost later. Importing again repairs a damaged record from the file, or names the day. A readable record that says something else than the file is not overwritten; the file stays.
+
+`data/import_record.json` and `journal/import_record.json` hold when the first import began, and per day its sizes, counts, differences and damaged lines. No captured text. A record that cannot be saved is reported and the day counts as not imported. The start time also decides which hours count (`oldtime.py`, see [derived-meaning.md](derived-meaning.md)).
+
 ## Files on disk
 
 `data/` and `journal/` are gitignored runtime output, so nothing captured lands in the repo.
@@ -37,6 +58,7 @@ Written beside the day files, which are still written too. Only `store.py` opens
 |---|---|
 | `data/events/YYYYMMDD.jsonl` | the live day file |
 | `data/throughlog.db` | the database above |
+| `data/import_record.json`, `journal/import_record.json` | when old day files were first imported and what became of each day, no captured text |
 | `data/diffs/<sha256>.patch` | exists only in stores written by older versions; still purgeable |
 | `data/demo/` | the regenerated demo store and journal |
 | `data/synth_status.json`, `data/synthesize.log` | the last run's status and output |

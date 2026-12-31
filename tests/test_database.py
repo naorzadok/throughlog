@@ -628,6 +628,11 @@ class OneWayIn(unittest.TestCase):
                  if isinstance(node, ast.Attribute) and node.attr in self.WRITE_CALLS}
         self.assertEqual(users - {"throughlog/store.py"}, {"throughlog/bus.py"})
 
+    def test_only_the_importer_hands_old_days_to_it(self) -> None:
+        users = {name for name, tree in self.trees() for node in ast.walk(tree)
+                 if isinstance(node, ast.Attribute) and node.attr == "import_day"}
+        self.assertEqual(users, {"throughlog/importer.py"})
+
 
 if __name__ == "__main__":
     unittest.main()

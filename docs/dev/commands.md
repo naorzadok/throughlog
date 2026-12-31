@@ -25,6 +25,7 @@ python -m throughlog.cli synthesize --days 22 --redo       # rewrite 22 days, ig
 python -m throughlog.cli synthesize --all                  # every day on disk (expensive)
 python -m throughlog.cli synthesize --replay --no-llm      # deterministic; uses the demo day if there is no corpus
 python -m throughlog.cli synthesize --date 20260506        # data/events/<date>.jsonl
+python -m throughlog.cli synthesize --date 20260506 --rebuild-partial   # a day that can only be read in part; asks first
 python -m throughlog.cli synthesize --events path/to/log.jsonl
 # What the last run did (also in the dashboard control bar):
 #   data/synth_status.json and data/synthesize.log
@@ -58,6 +59,14 @@ python -m throughlog.cli adopt --project checkout --no-resynth   # backfill only
 # Retroactive redaction: previews and asks. A run with no filter is refused, not treated as "all"
 python -m throughlog.cli forget --last 1h                  # also --since 14:00 / --until / --date 20260807
 python -m throughlog.cli forget --app whatsapp --yes       # --title TEXT / --project ID; repeatable
+
+# Old day files into the database. Previews and asks; deletes nothing
+python -m throughlog.cli import --preview                  # writes nothing
+python -m throughlog.cli import                            # safe to stop and to repeat
+python -m throughlog.cli import --export FOLDER            # the way back: days since the switch as day files
+python -m throughlog.cli import --old-files                # old copies still on disk; --delete-old-files asks first
+python -m throughlog.cli import --purged-days              # days an older version deleted without noting it
+python -m throughlog.cli import --data D --journal J --projects P [--config C]   # a named copy, not the live store
 
 # Retention: the raw store ages out, journal/ never does
 python -m throughlog.cli retention --status                # what would go; deletes nothing

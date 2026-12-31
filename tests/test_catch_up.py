@@ -207,10 +207,10 @@ class WhenTheModelIsNotThere(_Home):
         self.capture(OLD[0], OLD[1], LAST)
         real = cli.gather_events
 
-        def gather(paths):
+        def gather(paths, *rest):
             if [p.stem for p in paths] == [OLD[1]]:
                 raise RuntimeError("cannot read")
-            return real(paths)
+            return real(paths, *rest)
         with mock.patch.object(cli, "gather_events", side_effect=gather):
             self.synthesize(_Model())
         self.assertEqual(self.statuses(),
@@ -270,14 +270,16 @@ class SummariesThatIncludeTheDay(_Home):
                     summary_cadence="monthly", write_entries=True),
                 limit=3, model_ok=True, run_day=self.one_day,
                 total=SimpleNamespace(days_written=0, days_skipped=0, days_failed=0,
-                                      days_facts_only=0, problems=[], summaries=[]))
+                                      days_facts_only=0, problems=[], partial=[],
+                                      summaries=[]))
 
     def one_day(self, path, sizes, client):
         status = ("written", "") if client else ("facts only", daystatus.NO_MODEL)
         catchup._record(self.journal, path.stem, daystatus.updated(
             None, {"logger": status}, tried=bool(client), size=sizes[path.stem]))
         return SimpleNamespace(days_written=1, days_skipped=0, days_failed=0,
-                               days_facts_only=0, problems=[], projects=["logger"])
+                               days_facts_only=0, problems=[], partial=[],
+                               projects=["logger"])
 
     def existing(self):
         self.capture(OLD[0])

@@ -1,7 +1,7 @@
 # Derived meaning: activity, system runs, build output, day shape
 
-Covers the four modules that decide what captured events *mean*, each answering one question for every reader.
-Read before changing `throughlog/activity.py`, `sysproc.py`, `generated.py` or `blocks.py`, or anything that counts hours or files.
+Covers the five modules that decide what captured events *mean*, each answering one question for every reader.
+Read before changing `throughlog/activity.py`, `sysproc.py`, `oldtime.py`, `generated.py` or `blocks.py`, or anything that counts hours or files.
 
 They read events rather than changing them, so a better rule improves every day already on disk. Do not copy their lists elsewhere: when two copies drift, one file is work on one page and noise on the next.
 
@@ -25,6 +25,16 @@ A `LONG_RUN` is "≥50% CPU for ≥30 minutes, nobody at the keyboard". That fit
 - **The model never sees one.** `summarize_event` returns `""`, as for idle: an eight-hour block is the largest number in the prompt, so the prose reaches for it.
 - **Precision over recall, more sharply than in `app_policy.py`.** A false positive silently deletes the real unattended compute this event type exists to catch. Matching is **exact on the stem** (`system-monitor.py` is not `system`), every entry names a specific OS, security or indexing daemon, and `explorer`/`chrome`/`python` are deliberately absent. `SYSTEM_PREFIXES` is the one prefix rule, kept to numbered kernel-thread families where an exact list is impossible, and matched against the **raw** name: `kworker/3:1H` contains a slash that a path split would reduce to `3:1h`.
 - **The rule is an instance attribute, not a config key** (`LongRunTracker.is_system`). A user who could widen it would be turning idle back into hours.
+
+## Hours from before the switch do not count (`throughlog/oldtime.py`)
+
+The old recorder counted the lock screen and system programs as time at work, and a stored event does not say so. Everything before the first import (`switched` in the import record) is therefore left out of totals, dashboard pages and prompts. Never out of `journal/`.
+
+- **Applied on reading, never on disk.** `gather_events` and `load_events` mark old sessions with a transient (`_old_time`), so events and their hashes stay as they were. `oldtime.seconds` gives 0 for them; add up hours only through it.
+- **What is written to `journal/` keeps every duration**, archive sections and day shapes included, also when a section is written again. A recorded time is never replaced by a label: the raw events may be gone by then.
+- **Prompts and pages say "not timed", never "0s".** `build_archive_section(for_model=True)` does it for text sent to a model; `without_hours` for a written archive that a page, `tl ask` or a summary reads; `oldtime.shape` for a saved shape.
+- **On the day of the switch**, lines and blocks that started before it lose their time, and the day's totals and machine time are not shown, because they mix both. Hours inside written prose stay.
+- **The timeline, board and archive pages say** which hours are not counted and why (`oldtime.note`).
 
 ## Files the machine wrote (`throughlog/generated.py`)
 

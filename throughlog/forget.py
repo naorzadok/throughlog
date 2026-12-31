@@ -59,7 +59,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
-from throughlog import store
+from throughlog import safejson, store
 from throughlog.store import Database, DayRows, FileRow, Known, StoreError, referenced_diffs
 from throughlog.timeline import effective_dt
 
@@ -329,15 +329,29 @@ def _decide(day: str, lines: list[_Line], rows: DayRows, known: Known,
         out.total += 1
         take(line)
 
-    # Events: a match in either copy removes every copy.
-    gone = {store.fingerprint(line.ev) for line in whole
+    # Events: a match in either copy removes every copy. An import gives an event without an
+    # id one made from its content. That id says which row is the line's copy, also when the
+    # row no longer has the title the line matches by.
+    in_rows = {eid for _, eid, _ in rows.events if eid}
+    nth: Counter[str] = Counter()
+    marks: list[bytes] = []
+    for line in whole:
+        mark = store.fingerprint(line.ev)
+        if not line.ev.get("event_id"):
+            first = store.line_id(day, line.ev, 0)
+            eid = store.line_id(day, line.ev, nth[first]) if nth[first] else first
+            nth[first] += 1
+            if eid in in_rows:
+                mark = store.fingerprint({"event_id": eid})
+        marks.append(mark)
+    gone = {mark for mark, line in zip(marks, whole)
             if _hit(line.ev, criteria) or store.fingerprint(line.ev) in known.forgotten}
     gone |= {store.fingerprint(ev) for _, _, ev in rows.events
              if ev is not None and _hit(ev, criteria)}
-    in_file = {store.fingerprint(line.ev) for line in whole}
-    for line in whole:
+    in_file = set(marks)
+    for mark, line in zip(marks, whole):
         out.total += 1
-        if store.fingerprint(line.ev) in gone:
+        if mark in gone:
             take(line)
             if line.ev.get("event_id"):
                 out.ids.add(str(line.ev["event_id"]))
@@ -372,7 +386,8 @@ def _decide(day: str, lines: list[_Line], rows: DayRows, known: Known,
             row = None
         spans: list[list[Any]] = list(row.spans) if row else []
         for line in here:
-            spans = store.add_span(spans, store.save_span(line.ev))
+            summary = store.summary_of(line.ev)
+            spans = store.add_span(spans, summary.span if summary else store.save_span(line.ev))
         in_row = list(store.file_events(day, path, row)) if row else []
         removed: list[list[Any]] = []
         for span in spans:
@@ -406,7 +421,9 @@ def _decide(day: str, lines: list[_Line], rows: DayRows, known: Known,
         counted_n = sum(store.fingerprint(line.ev) in known.counted for line in here)
         only_stored = max((count.saves if count else 0) - counted_n, 0)
         out.total += len(here) + only_stored
-        direct = [line for line in here if _hit(line.ev, criteria)]
+        direct = [line for line in here if _hits_between(
+            line.ev, line.ev["ts_wall"], line.ev["payload"].get("until") or line.ev["ts_wall"],
+            criteria)]
         summary = store.folder_event(day, folder, count) if count else None
         if not direct and not (summary and _hits_between(
                 summary, count.first, count.last, criteria)):
@@ -607,6 +624,15 @@ def _referenced_diffs(events_dir: Path) -> set[str] | None:
     return referenced_diffs(events_dir)
 
 
+def _was_imported(path: Path) -> bool:
+    try:
+        record = safejson.read_object(path.parent.parent / store.IMPORT_RECORD) or {}
+    except (OSError, ValueError):
+        return True                     # keeping the blanks is always safe
+    days = record.get("days")
+    return isinstance(days, dict) and path.stem in days
+
+
 def _remove_lines(path: Path, lines: list[_Line], out: ForgetOutcome) -> None:
     """Overwrite ``lines`` with spaces where they stand, then close the gaps."""
     if not lines:
@@ -625,7 +651,11 @@ def _remove_lines(path: Path, lines: list[_Line], out: ForgetOutcome) -> None:
         return                      # capture may be adding to it: the blanks can stay
     keep = [raw for raw, _ in store.iter_lines(path.read_bytes())]
     try:
-        if keep:
+        if keep and _was_imported(path):
+            # The import record says how far this file was read, so its lines stay put.
+            with open(path, "ab") as f:
+                f.write(b"\n")
+        elif keep:
             tmp = path.with_suffix(path.suffix + ".tmp")
             tmp.write_bytes(b"\n".join(keep) + b"\n")
             tmp.replace(path)
@@ -847,23 +877,32 @@ def apply_forget(events_dir: Path | str, criteria: Criteria, *,
     return out
 
 
-def format_outcome(outcome: ForgetOutcome, plan: ForgetPlan) -> str:
+def format_outcome(outcome: ForgetOutcome, plan: ForgetPlan,
+                   still: Iterable[str] = ()) -> str:
+    """``still`` names the changed days whose journal section no ordinary run writes again,
+    because the day can no longer be read completely."""
     out = [f"[tl] forgot {outcome.removed} event(s); "
            f"{outcome.files_rewritten} file(s) rewritten, "
            f"{outcome.files_deleted} removed, "
            f"{outcome.sidecars_removed} diff sidecar(s) deleted."]
     if outcome.reports_removed:
         out.append(f"[tl] {outcome.reports_removed} processed agent report(s) deleted.")
-    days = sorted({d.date for d in plan.days})
+    still = sorted(still)
+    if still:
+        out.append("[tl] NOT forgotten in the journal: it still has the text for the day(s) "
+                   "below. They can no longer be read completely, so an ordinary run leaves "
+                   "them as they are. This writes one again from what can be read; it says "
+                   "what is lost and asks first:")
+        out += [f"       python -m throughlog.cli synthesize --date {d} --rebuild-partial"
+                for d in still]
+    days = sorted({d.date for d in plan.days} - set(still))
     if days:
         # Say this plainly. The journal is derived from these events but is not
         # rewritten here, and a "forget" that leaves the text in archive.md would be
         # a false assurance rather than a partial one.
-        shown = " ".join(f"--date {d}" for d in days[:3])
         out.append("[tl] journal/ is not rewritten by this command. Re-synthesize the "
                    "affected day(s) to rebuild their deterministic archive sections:")
-        out.append(f"       python -m throughlog.cli synthesize {shown}"
-                   + (" …" if len(days) > 3 else ""))
+        out += [f"       python -m throughlog.cli synthesize --date {d}" for d in days]
         out.append("[tl] LLM prose already written (overview.md, entries/) is not "
                    "regenerated without a key — check it if it may mention this.")
     if outcome.damaged_kept:

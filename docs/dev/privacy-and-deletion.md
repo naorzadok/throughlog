@@ -100,7 +100,7 @@ The gate only looks forward; `forget` is the only way to change your mind afterw
 - **It removes from every copy**: the day file, the database, processed agent reports and old sidecars. A match in one copy of an event removes the other. Forgetting a period removes every save span that touches it, and `saves`/`last_event` follow. `tests/test_forget_store.py::NothingLeftBehind` searches the raw bytes of every file for a planted phrase; keep it passing.
 - **`_referenced_diffs` returns `None`, not `set()`, when a day file is unreadable.** An empty set reads as "nothing is referenced" and would delete every sidecar. The caller skips the sweep and records it.
 - **Running it again finishes an interrupted one.** Processed agent reports are counted in the preview, and with any filter the clean-up and sweeps run even when nothing matches (`finish_forget`). Capture may write while it runs, so each day is read again until nothing matches; a day where that never happens (after `_MAX_ROUNDS`) is reported as an error.
-- **`journal/` is not rewritten**, and `format_outcome` says so with the exact `synthesize --date` follow-up. Silently leaving the text in `archive.md` would be a false assurance.
+- **`journal/` is not rewritten**, and `format_outcome` says so with the exact `synthesize --date` follow-up. Silently leaving the text in `archive.md` would be a false assurance. A day that can only be read in part is not written again by an ordinary run, so for such a day the output says the text is **not** forgotten in the journal, gives the `synthesize --date D --rebuild-partial` command, and `tl forget` exits 1.
 
 ## Retention: `data/` ages out, `journal/` never does (`throughlog/retention.py`)
 
@@ -117,6 +117,17 @@ Captured events and old sidecars are the most sensitive data held and the least 
 - **Sidecars go on age or orphanhood**, whichever comes first, but never one that a held day still names.
 - **It removes from every copy**, like `forget`: database first, then the day file, then the day's processed agent reports.
 - **The nightly clean-up lives in `cli.cmd_synthesize`, not `nightly.py`.** Every scheduled route (in-process timer, schtasks, tray) goes through that command, seconds after the archive sections that make ageing safe were written. `retention_notice` returns `None` on a quiet day on purpose: a line printed every night is not read on the night it matters.
+
+## Importing old days
+
+`tl import` (`throughlog/importer.py`) reads files written under older rules, so today's rules apply to every line again.
+
+- **Scrubbed again** (`gate.rescrub`): secrets, home paths, stored content, the app denylist; clipboard events are refused. Today's allowlist is not applied, so a folder no longer tracked keeps its past.
+- **Titles outside projects** older than 7 days, or any age in privacy mode, are not imported (`titles.py`, the same rule as the daily clean-up). The time and the app are.
+- **Forgotten events do not come back.** `forget` on an imported day empties the lines in the old file without moving the others, because readers continue from a position in it. An event without an id is found by the id the import gave it (`store.line_id`).
+- **Deleted days are skipped** (`purged.days`). On `Unknown` nothing is imported. Days an older version deleted without noting it are listed by `tl import --purged-days` and noted only after a yes.
+- **A day that could not be read in full is kept by retention**, and `forget` says that it saw only part of it (`Captured.incomplete`, `problem`).
+- **Old day files and old backups under `data/` stay** until the owner asks: `tl import --old-files` lists them, `--delete-old-files` asks for a typed yes, which `--yes` does not replace. Each file is compared with the database again right before it goes, and a file with lines nobody could read is named as such in the question. Until then the old files still hold the older titles and text.
 
 ## The data inventory (`throughlog/privacy/inventory.py`)
 
