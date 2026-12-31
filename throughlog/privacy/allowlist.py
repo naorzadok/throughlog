@@ -41,8 +41,8 @@ class Allowlist:
         return False
 
     def allows_remote(self, remote: str) -> bool:
-        """True if ``remote`` is the git address of a tracked project. Agent reports and
-        pulled pull requests name one instead of a folder."""
+        """True if ``remote`` is the git address of a tracked project. Agent reports can
+        name one instead of a folder."""
         return self._remote(remote) in self._remotes
 
     @staticmethod

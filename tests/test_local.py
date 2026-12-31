@@ -1,21 +1,28 @@
-"""Local-backend tests — the no-key, in-machine LLM path (client wiring + `tl local` core +
-dashboard model management). All offline: a fake `opener` stands in for Hugging Face / Ollama /
-the model server, so nothing here touches the network."""
+"""Local-backend tests — the no-key, in-machine LLM path: connecting to a model server the user
+runs (client wiring, context window, `tl local status`, the Settings card). All offline: a fake
+`opener` stands in for Ollama / the model server, so nothing here touches the network."""
 
+import contextlib
 import io
 import json
 import os
+import socket
 import sys
-import time
+import threading
 import unittest
 import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from throughlog.llm.client import LLMConfig, LLMClient, LLMError
 from throughlog.llm import local as L
+from throughlog import cli
+from throughlog import config as cfgmod
 from throughlog import server as S
 
 
@@ -217,69 +224,31 @@ class ContextWindow(unittest.TestCase):
     so every Phase-2 call overflowed — and because llama.cpp truncates the *reply* silently,
     the journal simply came out looking like a keyless run."""
 
-    def test_serve_command_always_passes_n_ctx(self):
-        cmd = L.serve_command("m.gguf")
-        self.assertIn("--n_ctx", cmd)
-        self.assertEqual(cmd[cmd.index("--n_ctx") + 1], str(L.DEFAULT_N_CTX))
-        self.assertGreater(L.DEFAULT_N_CTX, 2048, "must beat llama.cpp's own default")
-        self.assertEqual(L.serve_command("m.gguf", n_ctx=4096)[-1], "4096")
-
-    def test_n_threads_is_a_passthrough_not_a_default(self):
-        self.assertNotIn("--n_threads", L.serve_command("m.gguf"))
-        cmd = L.serve_command("m.gguf", n_threads=10)
-        self.assertEqual(cmd[cmd.index("--n_threads") + 1], "10")
-
-    def test_ram_warning_only_when_it_will_not_fit(self):
-        self.assertEqual(L.ram_warning(8192, 2.8, total_gb=32.0), "")
-        warn = L.ram_warning(32768, 14.0, total_gb=16.0)
-        self.assertIn("16.0 GB RAM", warn)
-        self.assertEqual(L.ram_warning(8192, 0.0, total_gb=8.0), "")   # unknown size -> quiet
-
-    def test_probe_context_reads_our_own_launch(self):
-        with TemporaryDirectory() as td:
-            p = Path(td) / ".serve_status.json"
-            L.write_serve_status({"pid": os.getpid(), "endpoint": "http://127.0.0.1:8080",
-                                  "n_ctx": 8192}, p)
-            self.assertEqual(
-                L.probe_context("http://127.0.0.1:8080/v1", status_path=p), 8192)
-            # a different endpoint must not inherit that window
-            self.assertEqual(
-                L.probe_context("http://127.0.0.1:9999/v1", status_path=p,
-                                opener=_chat_opener()), 0)
-
     def test_probe_context_reads_ollama(self):
-        with TemporaryDirectory() as td:
-            self.assertEqual(
-                L.probe_context("http://127.0.0.1:11434/v1", "qwen3:4b",
-                                opener=_chat_opener(context_length=40960),
-                                status_path=Path(td) / "none.json"), 40960)
+        self.assertEqual(
+            L.probe_context("http://127.0.0.1:11434/v1", "qwen3:4b",
+                            opener=_chat_opener(context_length=40960)), 40960)
 
     def test_resolve_context_falls_back_low_never_high(self):
-        with TemporaryDirectory() as td:
-            none = Path(td) / "none.json"
-            self.assertEqual(L.resolve_context("http://127.0.0.1:8080", opener=_chat_opener(),
-                                               status_path=none), L.CONSERVATIVE_N_CTX)
-            self.assertEqual(L.resolve_context("http://127.0.0.1:8080", override=16384,
-                                               opener=_chat_opener(), status_path=none), 16384)
+        self.assertEqual(L.resolve_context("http://127.0.0.1:8080", opener=_chat_opener()),
+                         L.CONSERVATIVE_N_CTX)
+        self.assertEqual(L.resolve_context("http://127.0.0.1:8080", override=16384,
+                                           opener=_chat_opener()), 16384)
 
     def test_an_assumed_window_is_reported_as_assumed(self):
         """A bare llama.cpp server cannot report its window, so we guess low — and the guess
         has to be visible, or a user silently runs an 8192 server at a quarter capacity."""
-        with TemporaryDirectory() as td:
-            none = Path(td) / "none.json"
-            self.assertEqual(
-                L.resolve_context_detail("http://127.0.0.1:8080", opener=_chat_opener(),
-                                         status_path=none),
-                (L.CONSERVATIVE_N_CTX, "assumed"))
-            self.assertEqual(
-                L.resolve_context_detail("http://127.0.0.1:8080", override=16384,
-                                         opener=_chat_opener(), status_path=none),
-                (16384, "config"))
-            self.assertEqual(
-                L.resolve_context_detail("http://127.0.0.1:11434/v1", "qwen3:4b",
-                                         opener=_chat_opener(context_length=40960),
-                                         status_path=none),
-                (40960, "server"))
+        self.assertEqual(
+            L.resolve_context_detail("http://127.0.0.1:8080", opener=_chat_opener()),
+            (L.CONSERVATIVE_N_CTX, "assumed"))
+        self.assertEqual(
+            L.resolve_context_detail("http://127.0.0.1:8080", override=16384,
+                                     opener=_chat_opener()),
+            (16384, "config"))
+        self.assertEqual(
+            L.resolve_context_detail("http://127.0.0.1:11434/v1", "qwen3:4b",
+                                     opener=_chat_opener(context_length=40960)),
+            (40960, "server"))
 
     def test_max_tokens_clamped_so_prompt_plus_reply_fits(self):
         cap = []
@@ -521,46 +490,6 @@ class ReplyHygieneAndRetry(unittest.TestCase):
         self.assertEqual(len(hits), 3)                 # cloud retry unchanged
 
 
-class ServeLifecycle(unittest.TestCase):
-    def test_status_round_trip_and_dead_pid_reads_as_stopped(self):
-        with TemporaryDirectory() as td:
-            p = Path(td) / ".serve_status.json"
-            self.assertEqual(L.read_serve_status(p), {})
-            L.write_serve_status({"pid": os.getpid(), "n_ctx": 8192}, p)
-            self.assertTrue(L.read_serve_status(p)["running"])
-            L.write_serve_status({"pid": 999999999, "n_ctx": 8192}, p)
-            self.assertFalse(L.read_serve_status(p)["running"])
-            L.clear_serve_status(p)
-            self.assertEqual(L.read_serve_status(p), {})
-
-    def test_stop_is_a_no_op_when_nothing_of_ours_runs(self):
-        with TemporaryDirectory() as td:
-            p = Path(td) / ".serve_status.json"
-            L.write_serve_status({"pid": 999999999}, p)
-            self.assertFalse(L.stop_server(path=p))    # never signals a pid we didn't record
-
-    def test_serve_refuses_a_port_already_in_use(self):
-        """The dashboard's Serve button had no guard: each click spawned another 2.6 GB
-        loader that then failed to bind — detached, so the failure was invisible."""
-        if not L.have_llama_cpp():
-            self.skipTest("llama-cpp-python not installed")
-        import socket
-        s = socket.socket()
-        s.bind(("127.0.0.1", 0))
-        s.listen(16)                                   # room for the probes, not just one
-        port = s.getsockname()[1]
-        try:
-            self.assertTrue(L.port_in_use("127.0.0.1", port))
-            with TemporaryDirectory() as td:
-                gguf = Path(td) / "m.gguf"
-                gguf.write_bytes(b"x")
-                with self.assertRaises(L.LocalError) as ctx:
-                    L.serve(gguf, port=port, status_path=Path(td) / ".serve_status.json")
-                self.assertIn("already in use", str(ctx.exception))
-        finally:
-            s.close()
-
-
 class DeadLocalModelDegradesWithoutEgress(unittest.TestCase):
     """The whole pipeline against a local server that isn't running, with a cloud key and a
     fallback model sitting right there in config.
@@ -678,75 +607,9 @@ class BuildClientKeylessLocal(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-# Registry + reference resolution (pure)
+# Finding and choosing the user's own server
 # --------------------------------------------------------------------------- #
-class ResolveSpec(unittest.TestCase):
-    def test_curated_alias(self):
-        spec = L.resolve_spec("nemotron-3-nano-4b")
-        self.assertEqual(spec.repo, "nvidia/NVIDIA-Nemotron-3-Nano-4B-GGUF")
-        self.assertIn("q4_k_m", spec.gguf_pattern.lower())
-
-    def test_escape_hatch_with_and_without_prefix_and_quant(self):
-        self.assertEqual(L.resolve_spec("hf.co/foo/bar:Q5_K_M").repo, "foo/bar")
-        self.assertEqual(L.resolve_spec("hf.co/foo/bar:Q5_K_M").gguf_pattern, "*q5_k_m*.gguf")
-        self.assertEqual(L.resolve_spec("foo/bar").repo, "foo/bar")
-        self.assertEqual(L.resolve_spec("https://huggingface.co/a/b").repo, "a/b")
-
-    def test_explicit_quant_overrides_curated_pattern(self):
-        self.assertEqual(L.resolve_spec("nemotron-3-nano-4b", quant="Q8_0").gguf_pattern,
-                         "*q8_0*.gguf")
-
-    def test_bad_ref_raises(self):
-        with self.assertRaises(L.LocalError):
-            L.resolve_spec("not-an-alias-and-no-slash")
-
-    def test_pick_gguf_prefers_pattern_and_keeps_split_set(self):
-        files = ["README.md", "m-Q4_K_M.gguf", "m-Q8_0.gguf",
-                 "big-Q4_K_M-00001-of-00002.gguf", "big-Q4_K_M-00002-of-00002.gguf"]
-        picks = L._pick_gguf(files, "*q4_k_m*.gguf")
-        self.assertIn("m-Q4_K_M.gguf", picks)
-        self.assertIn("big-Q4_K_M-00001-of-00002.gguf", picks)
-        self.assertNotIn("m-Q8_0.gguf", picks)
-
-    def test_pick_gguf_falls_back_to_any_gguf(self):
-        self.assertEqual(L._pick_gguf(["only.gguf", "x.txt"], "*nomatch*.gguf"), ["only.gguf"])
-
-
-# --------------------------------------------------------------------------- #
-# Download + Ollama detection (stdlib, injected opener)
-# --------------------------------------------------------------------------- #
-class DownloadAndDetect(unittest.TestCase):
-    def _hf_opener(self, files: list[str], blob: bytes = b"GGUF" * 8):
-        def opener(req, timeout=None):
-            if "/api/models/" in req.full_url:
-                return _Resp(json.dumps(
-                    {"siblings": [{"rfilename": f} for f in files]}).encode())
-            if req.full_url.endswith(".gguf"):
-                return _Resp(blob, headers={"Content-Length": str(len(blob))})
-            raise AssertionError(req.full_url)
-        return opener
-
-    def test_pull_downloads_matching_gguf_with_progress(self):
-        with TemporaryDirectory() as d:
-            seen = []
-            p = L.pull("foo/bar", dest_dir=Path(d),
-                       opener=self._hf_opener(["m-Q4_K_M.gguf", "x.md"]),
-                       progress=lambda a, b: seen.append((a, b)))
-            self.assertEqual(Path(p).name, "m-Q4_K_M.gguf")
-            self.assertTrue(Path(p).is_file())
-            self.assertEqual(seen[-1][0], seen[-1][1])       # progress reached total
-
-    def test_pull_no_matching_file_raises(self):
-        with TemporaryDirectory() as d:
-            with self.assertRaises(L.LocalError):
-                L.pull("foo/bar", dest_dir=Path(d), opener=self._hf_opener(["only.txt"]))
-
-    def test_list_repo_files_network_error_raises_localerror(self):
-        def opener(req, timeout=None):
-            raise urllib.error.URLError("down")
-        with self.assertRaises(L.LocalError):
-            L.list_repo_files("foo/bar", opener=opener)
-
+class DetectAndConfigure(unittest.TestCase):
     def test_ollama_models_parses(self):
         def opener(req, timeout=None):
             return _Resp(json.dumps({"models": [{"name": "qwen2.5:3b", "size": 2_000_000_000},
@@ -758,13 +621,6 @@ class DownloadAndDetect(unittest.TestCase):
         def opener(req, timeout=None):
             raise urllib.error.URLError("refused")
         self.assertEqual(L.ollama_models(opener=opener), [])
-
-    def test_installed_models_folds_split_parts(self):
-        with TemporaryDirectory() as d:
-            for name in ("a-00001-of-00002.gguf", "a-00002-of-00002.gguf", "solo.gguf"):
-                (Path(d) / name).write_bytes(b"x" * 10)
-            names = {m["name"] for m in L.installed_models(Path(d))}
-            self.assertEqual(names, {"a-00001-of-00002.gguf", "solo.gguf"})
 
     def test_configure_writes_provider_local(self):
         with TemporaryDirectory() as d:
@@ -778,7 +634,7 @@ class DownloadAndDetect(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-# Dashboard model management
+# The Settings card
 # --------------------------------------------------------------------------- #
 class DashboardLocal(unittest.TestCase):
     def _ollama_opener(self, tags):
@@ -786,58 +642,224 @@ class DashboardLocal(unittest.TestCase):
             return _Resp(json.dumps({"models": [{"name": t} for t in tags]}).encode())
         return opener
 
-    def test_local_model_choices_lists_downloaded_and_ollama(self):
+    def test_choices_are_the_models_ollama_has(self):
+        cfg = _cfg(mode="local", provider="local", local_model="q:3b",
+                   local_endpoint="http://127.0.0.1:11434")
+        choices = S.local_model_choices(cfg, opener=self._ollama_opener(["q:3b", "r:1b"]))
+        self.assertEqual([c["value"] for c in choices], ["ollama::q:3b", "ollama::r:1b"])
+        self.assertEqual([c["active"] for c in choices], [True, False])
+
+    def test_the_card_offers_no_download_or_server(self):
+        card = S.local_settings_card(_cfg(), "tok", opener=self._ollama_opener(["q:3b"]))
+        self.assertIn("/settings/local/use", card)
+        for gone in ("/settings/local/pull", "/settings/local/serve", "/settings/local/stop",
+                     "Download", "throughlog[local]"):
+            self.assertNotIn(gone, card)
+
+    def test_another_server_can_still_be_tested(self):
+        """With no Ollama there is nothing to pick, but the configured server can be checked."""
+        card = S.local_settings_card(
+            _cfg(mode="local", local_model="m", local_endpoint="http://127.0.0.1:8080"), "tok",
+            opener=self._ollama_opener([]))
+        self.assertIn("/settings/local/test", card)
+
+
+# --------------------------------------------------------------------------- #
+# A server the user runs, and nothing else
+# --------------------------------------------------------------------------- #
+class NewAndOldSettings(unittest.TestCase):
+    def test_a_new_config_points_at_ollama_and_names_no_model(self):
+        example = json.loads((cfgmod.BASE_DIR / "config.example.json").read_text(encoding="utf-8"))
+        self.assertEqual(example["llm"]["local_endpoint"], L.DEFAULT_OLLAMA)
+        self.assertEqual(example["llm"]["local_model"], "")
+
+    def test_an_empty_model_is_said_plainly(self):
+        client = LLMClient(LLMConfig.from_config(_cfg(mode="local")),
+                           opener=_chat_opener(), sleep=lambda _: None)
+        with self.assertRaises(LLMError) as ctx:
+            client.chat("s", "u")
+        self.assertIn("llm.local_model is empty", str(ctx.exception))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.build_client(_cfg(mode="local"), enable=True)
+        self.assertIn("llm.local_model is empty", out.getvalue())
+
+    def test_status_reads_the_config_and_never_rewrites_it(self):
+        old = json.dumps(_cfg(mode="local", provider="local", local_model="local",
+                              local_endpoint="http://127.0.0.1:8080"))
         with TemporaryDirectory() as d:
-            (Path(d) / "nano-Q4_K_M.gguf").write_bytes(b"x" * 100)
-            cfg = _cfg(provider="local", local_model="local",
-                       local_endpoint="http://127.0.0.1:8080")
-            choices = S.local_model_choices(cfg, Path(d), opener=self._ollama_opener(["q:3b"]))
-            kinds = {c["kind"] for c in choices}
-            self.assertEqual(kinds, {"bundled", "ollama"})
-            bundled = next(c for c in choices if c["kind"] == "bundled")
-            self.assertTrue(bundled["active"])               # matches current config
-            self.assertTrue(bundled["value"].startswith("bundled::"))
+            path = Path(d) / "config.json"
+            path.write_text(old, encoding="utf-8")
+            out = io.StringIO()
+            with mock.patch.object(cfgmod, "CONFIG_PATH", path), \
+                    mock.patch.object(L, "port_in_use", return_value=False), \
+                    mock.patch.object(L, "ollama_models", return_value=[]), \
+                    mock.patch("throughlog.llm.client.open_url", side_effect=urllib.error.URLError("off")), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["local", "status"]), 0)
+                cli.build_client(cfgmod.load_config(), enable=True)
+            self.assertIn("http://127.0.0.1:8080", out.getvalue())
+            self.assertEqual(path.read_text(encoding="utf-8"), old)
 
-    def test_local_settings_card_renders_download_options(self):
+    def test_only_status_is_left(self):
+        for gone in ("pull", "serve", "stop", "list"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                cli.build_parser().parse_args(["local", gone])
+
+
+class LocalModeOpensNothingOffThisMachine(unittest.TestCase):
+    def test_no_metadata_request_to_a_remote_endpoint(self):
+        cfg = _cfg(mode="local", local_model="nano", local_endpoint="http://192.0.2.7:11434")
+        seen: list[str] = []
+
+        def refuse(*a, **k):
+            seen.append(str(a[:1]))
+            raise OSError("no network in tests")
+
         with TemporaryDirectory() as d:
-            card = S.local_settings_card(_cfg(provider="openrouter"), "tok",
-                                         models_dir=Path(d), opener=self._ollama_opener([]))
-            self.assertIn("Local model", card)
-            self.assertIn("nemotron-3-nano-4b", card)        # curated option present
-            self.assertIn("/settings/local/pull", card)
+            path = Path(d) / "config.json"
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            with mock.patch.object(cfgmod, "CONFIG_PATH", path), \
+                    mock.patch("throughlog.llm.client.open_url", side_effect=refuse), \
+                    mock.patch("socket.create_connection", side_effect=refuse), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                cfgmod.local_input_budget(cfg)
+                cli.main(["local", "status"])
+                cli.build_client(cfg, enable=True)
+        self.assertEqual([u for u in seen if "192.0.2.7" in u], [])
+        self.assertEqual([u for u in seen if "Request" in u], [])
 
-    def test_background_pull_writes_status_transitions(self):
-        orig = L.pull
-        try:
-            def fake_pull(ref, *, quant=None, dest_dir=None, progress=None, **kw):
-                if progress:
-                    progress(5, 10)
-                p = Path(dest_dir) / "m.gguf"
-                p.write_bytes(b"x")
-                return p
-            L.pull = fake_pull
-            with TemporaryDirectory() as d:
-                md = Path(d)
-                self.assertTrue(S.start_background_pull("foo/bar", quant=None, models_dir=md))
-                for _ in range(200):                          # wait for the daemon thread
-                    st = S.read_pull_status(md)
-                    if st and st.get("state") == "done":
-                        break
-                    time.sleep(0.01)
-                self.assertEqual(S.read_pull_status(md)["state"], "done")
-                self.assertEqual(S.read_pull_status(md)["name"], "m.gguf")
-        finally:
-            L.pull = orig
 
-    def test_background_pull_single_flight(self):
-        # Hold the lock to simulate an in-flight pull; a second start is refused.
-        acquired = S._pull_lock.acquire(blocking=False)
-        try:
-            with TemporaryDirectory() as d:
-                self.assertFalse(S.start_background_pull("x/y", quant=None, models_dir=Path(d)))
-        finally:
-            if acquired:
-                S._pull_lock.release()
+class ThePreflightAndStatus(unittest.TestCase):
+    def preflight(self, **llm) -> str:
+        out = io.StringIO()
+        with mock.patch.object(L, "port_in_use", return_value=False), \
+                contextlib.redirect_stdout(out):
+            cli._warn_local_preflight(LLMConfig.from_config(_cfg(**llm)), _cfg(**llm))
+        return out.getvalue()
+
+    def test_no_answer_names_ollamas_address_and_where_to_pick_it(self):
+        said = self.preflight(mode="local", local_model="local",
+                              local_endpoint="http://127.0.0.1:8080")
+        self.assertIn(L.DEFAULT_OLLAMA, said)
+        self.assertIn("Settings > Local model", said)
+
+    def test_hybrid_without_a_local_model_says_the_cloud_is_used(self):
+        said = self.preflight(mode="hybrid", api_key="k", model_fallback="cloud/x")
+        self.assertIn("llm.local_model is empty", said)
+        self.assertIn("cloud fallback", said)
+        self.assertNotIn("cloud fallback", self.preflight(mode="local"))
+
+    def test_status_works_before_there_is_a_config_file(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / "config.json"
+            out = io.StringIO()
+            with mock.patch.object(cfgmod, "CONFIG_PATH", path), \
+                    mock.patch.object(L, "port_in_use", return_value=False), \
+                    mock.patch.object(L, "ollama_models", return_value=[]), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["local", "status"]), 0)
+            self.assertIn("endpoint", out.getvalue())
+            self.assertFalse(path.exists())
+
+
+# --------------------------------------------------------------------------- #
+# Proxies and redirects: a request to this machine stays on it
+# --------------------------------------------------------------------------- #
+class LoopbackRequestsStayHere(unittest.TestCase):
+    """Real loopback servers stand in for the model server and for a proxy. A connection
+    anywhere else is recorded and refused, so a failing test sends nothing out."""
+
+    def setUp(self):
+        self.outside: list = []
+        real = socket.create_connection
+
+        def guard(address, *a, **k):
+            if address[0] not in ("127.0.0.1", "localhost", "::1"):
+                self.outside.append(address)
+                raise OSError("tests stay on this machine")
+            return real(address, *a, **k)
+
+        for patch in (mock.patch("socket.create_connection", guard),
+                      mock.patch.object(urllib.request, "_opener", None),
+                      mock.patch.dict(os.environ)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        for name in list(os.environ):
+            if name.lower().endswith("_proxy"):
+                del os.environ[name]
+
+    def serve(self, redirect: str = "") -> tuple[str, list]:
+        seen: list = []
+        body = json.dumps({"choices": [{"message": {"content": "pong"}}],
+                           "model_info": {"llama.context_length": 9000},
+                           "models": [{"name": "q:3b"}]}).encode()
+
+        class Handler(BaseHTTPRequestHandler):
+            def answer(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                seen.append(self.path)
+                self.send_response(302 if redirect else 200)
+                if redirect:
+                    self.send_header("Location", redirect)
+                self.send_header("Content-Length", "0" if redirect else str(len(body)))
+                self.end_headers()
+                if not redirect:
+                    self.wfile.write(body)
+
+            do_GET = do_POST = answer
+
+            def log_message(self, *a):
+                pass
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return f"http://127.0.0.1:{httpd.server_address[1]}", seen
+
+    def chat(self, **llm) -> str:
+        cfg = LLMConfig.from_config(_cfg(local_model="m", local_context=4096, **llm))
+        return LLMClient(cfg, sleep=lambda _: None).chat("s", "u")
+
+    def use_proxy(self) -> list:
+        url, seen = self.serve()
+        os.environ["HTTP_PROXY"] = os.environ["http_proxy"] = url
+        return seen
+
+    def test_chat_does_not_go_through_a_proxy(self):
+        for mode in ("local", "hybrid"):
+            with self.subTest(mode=mode):
+                url, seen = self.serve()
+                proxied = self.use_proxy()
+                self.assertEqual(self.chat(mode=mode, local_endpoint=url), "pong")
+                self.assertEqual((proxied, seen), ([], ["/v1/chat/completions"]))
+
+    def test_the_window_probe_and_detection_do_not_go_through_a_proxy(self):
+        url, seen = self.serve()
+        proxied = self.use_proxy()
+        self.assertEqual(L.probe_context(url, "m"), 9000)
+        self.assertEqual([m["name"] for m in L.ollama_models(url)], ["q:3b"])
+        self.assertEqual((proxied, seen), ([], ["/api/show", "/api/tags"]))
+
+    def test_no_redirect_is_followed_off_this_machine(self):
+        url, seen = self.serve(redirect="http://elsewhere.invalid/x")
+        for mode in ("local", "hybrid"):
+            with self.subTest(mode=mode), self.assertRaises(LLMError):
+                self.chat(mode=mode, local_endpoint=url)
+        self.assertEqual(L.probe_context(url, "m"), 0)
+        self.assertEqual(L.ollama_models(url), [])
+        self.assertTrue(seen)
+        self.assertEqual(self.outside, [])
+
+    def test_a_cloud_model_still_goes_through_the_proxy(self):
+        proxied = self.use_proxy()
+        reply = self.chat(mode="cloud", api_key="k", base_url="http://model.invalid/v1",
+                          model="cloud/x")
+        self.assertEqual(reply, "pong")
+        self.assertEqual(proxied, ["http://model.invalid/v1/chat/completions"])
+        self.assertEqual(self.outside, [])
 
 
 if __name__ == "__main__":

@@ -146,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--summary", required=True, help="what the agent did (lands in the journal)")
     ap.add_argument("--identity", default="agent:unknown",
                     help="agent identity, e.g. agent:claude-code or agent:ci")
-    ap.add_argument("--tool", default="", help="tool name, e.g. claude-code / cursor / ci")
+    ap.add_argument("--tool", default="", help="tool name, e.g. claude-code / ci")
     ap.add_argument("--project", default=None, help="project hint (keyword signal)")
     ap.add_argument("--repo", default=None, help="repo path or git remote (attribution)")
     ap.add_argument("--file", action="append", dest="files", default=None,

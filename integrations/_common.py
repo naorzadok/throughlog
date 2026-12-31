@@ -1,4 +1,4 @@
-"""Shared plumbing for ThroughLog's drop-in agent hooks (Claude Code, Cursor, ...).
+"""Shared plumbing for ThroughLog's drop-in agent hooks (Claude Code).
 
 Every hook script is a thin adapter: read the host tool's own JSON payload off
 stdin, translate it into a ``(summary, fields)`` pair, then call ``send(...)``
@@ -36,7 +36,7 @@ def read_stdin_json() -> dict[str, Any]:
 
 def send(identity: str, tool: str, summary: str, **fields: Any) -> None:
     """Build and send an agent report. Wrapped so a journal hiccup can NEVER
-    block or crash the host tool (Claude Code, Cursor, ...) — any error here
+    block or crash the host tool — any error here
     is swallowed and the caller should always exit 0 regardless."""
     try:
         from throughlog.agent_sdk import AgentReporter

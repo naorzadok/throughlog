@@ -104,13 +104,13 @@ class LLMConfig:
     # Absent from config, it derives back-compatibly from `provider` (see `_derive_mode`).
     mode: str = "cloud"
     # Local backend (a fully in-machine OpenAI-compatible server: Ollama, llama.cpp,
-    # llama-cpp-python, LM Studio, …). Consulted in "local"/"hybrid" mode, where the
+    # LM Studio, …). Consulted in "local"/"hybrid" mode, where the
     # *primary* target becomes {local_endpoint (normalized to /v1), local_model} and no
     # API key is required. Defaults keep the wire byte-identical for a cloud config.
     local_endpoint: str = "http://localhost:11434"
     local_model: str = ""
     # The local server's context window in tokens. 0 = discover it (see
-    # `local.resolve_context`: our own launch records it, Ollama reports it, otherwise a
+    # `local.resolve_context`: Ollama reports it, otherwise a
     # conservative floor). A cloud model's window comes from the model registry instead;
     # a local one must be *established*, never assumed — assuming it is what silently
     # truncated every Phase-2 reply in the first cut of this backend.
@@ -189,6 +189,14 @@ class LLMConfig:
                     f"not this machine. Use a loopback address (127.0.0.1), or set "
                     f"llm.mode to \"hybrid\" if you meant to allow a remote model.")
         return ""
+
+    def local_model_problem(self) -> str:
+        """Why the local model cannot be asked for by name, or ``""``. A new config names
+        none, because only the user knows what their server has."""
+        if self.mode == "cloud" or self.local_model:
+            return ""
+        return ("llm.local_model is empty — set it to a model your local server has "
+                "(`tl local status` lists Ollama's).")
 
 
 # --------------------------------------------------------------------------- #
@@ -363,6 +371,26 @@ def _loopback_host(url: str) -> bool:
     return host in ("localhost", "127.0.0.1", "::1") or host.endswith(".localhost")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None                     # the 3xx then surfaces as an HTTPError
+
+
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+def open_url(req: Any, *, timeout: float) -> Any:
+    """``urlopen``, except that a request to this machine stays on it.
+
+    The plain opener sends even a loopback request to a proxy named in the environment,
+    prompt and all, and follows a redirect wherever it points. Other addresses keep both,
+    because a proxy can be the only way to reach a cloud model."""
+    url = req if isinstance(req, str) else req.full_url
+    if _loopback_host(url):
+        return _DIRECT.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 def _ensure_v1(endpoint: str) -> str:
     """Normalize a local endpoint to its OpenAI-compatible ``/v1`` root (Ollama, llama.cpp,
     LM Studio all serve there), so a bare ``http://localhost:11434`` works out of the box."""
@@ -404,7 +432,7 @@ class LLMClient:
         # The lasting record of what left for a model (``store.SendLog``). The app
         # supplies one; without it nothing is recorded.
         self.send_log = send_log
-        self._opener = opener or urllib.request.urlopen
+        self._opener = opener or open_url
         self._sleep = sleep
         self._mono = monotonic
         # Per-call metering log (observability only). Appended one row per chat();
@@ -475,7 +503,7 @@ class LLMClient:
             label=label, model=primary, target_host=last_host,
             latency_sec=round(self._mono() - t0, 4),
             attempts=attempts, fallback_used=len(targets) > 1, ok=False, error=last))
-        raise LLMError(last or "no model configured")
+        raise LLMError(last or self.cfg.local_model_problem() or "no model configured")
 
     def _live_targets(self, targets: list[_Target]) -> list[_Target]:
         """The targets to attempt this call: the full chain, minus any whose model the
@@ -805,7 +833,7 @@ def _classify_error(msg: str) -> tuple[str, int]:
         return ("CONFIG ERROR (404) - check llm.base_url and the model id.", SMOKE_HARD)
     if "network" in low or "urlopen" in low or "refused" in low or "timed out" in low:
         return ("UNREACHABLE - could not connect. If this is a local model, is the server "
-                "running (Ollama, or `tl local serve`)? Otherwise check llm.base_url.",
+                "running (e.g. Ollama)? Otherwise check llm.base_url.",
                 SMOKE_HARD)
     return (f"FAILED - {msg}", SMOKE_HARD)
 
@@ -857,8 +885,8 @@ def _smoke(argv: list[str] | None = None) -> int:
         return SMOKE_HARD
 
     if not targets:
-        print("\nRESULT: FAILED — no model configured (set llm.model / llm.local_model "
-              "in config.json)")
+        print("\nRESULT: FAILED — " + (cfg.local_model_problem()
+              or "no model configured (set llm.model in config.json)"))
         return SMOKE_HARD
 
     # Probe each target on its own (no fallback) so the report says exactly which
@@ -889,7 +917,7 @@ def _smoke(argv: list[str] | None = None) -> int:
                 print("    OK  full-size prompt answered completely")
             else:
                 print("    TRUNCATED — the reply was cut off. The window is too small for "
-                      "this pipeline; serve with a larger --n-ctx (see `tl local serve`).")
+                      "this pipeline; give your server a larger one.")
                 codes.append(SMOKE_HARD)
         except LLMError as exc:
             verdict, code = _classify_error(str(exc))

@@ -83,7 +83,7 @@ Per-project extras: `signals.entry_extract` (optional list) tunes what the entry
 
 ## `config.json`
 
-Gitignored; copy from `config.example.json`. Settings of removed features (`capture_diffs`, `clipboard_preview*`, `enable_clipboard`, relay/sync blocks) are ignored and named once, never errors. Several product defaults live in `config.example.json` while the dataclass/function default is off, so library callers and tests stay byte-identical.
+Gitignored; copy from `config.example.json`. Settings of removed features (`capture_diffs`, `clipboard_preview*`, `enable_clipboard`, relay/sync blocks, `integrations.github`) are ignored and named once, never errors. Several product defaults live in `config.example.json` while the dataclass/function default is off, so library callers and tests stay byte-identical.
 
 The dashboard writes through `appconfig.py` only: guarded, atomic, known keys only, one `update_*` per section, enums validated server-side.
 
@@ -92,8 +92,8 @@ The dashboard writes through `appconfig.py` only: guarded, atomic, known keys on
 A default added to `config.example.json` never reaches an existing `config.json`, so the app names it and offers it.
 
 - **`settings_version` means "the user has answered every notice up to this version".** Missing or junk counts as the oldest. A newer one loads, shows nothing and is never lowered. Loading never writes it.
-- **What is offered**: a default whose key is missing (when the code then does something else), or whose value is one that an earlier `config.example.json` shipped. Any other value is the user's own and is never offered or overwritten. An identical value the user chose by hand cannot be told apart, so it is offered, never changed.
-- **Where**: the Overview (one line), a card in Settings, a tray menu line, stderr of every command, and `tl defaults`. The removed-settings notice is shown in the same places.
+- **What is offered**: a default whose key is missing (when the code then does something else), or whose value is one that an earlier `config.example.json` shipped. Any other value is the user's own and is never offered or overwritten. `only_with` narrows an offer to a file that also holds another value: the old `local_endpoint` only beside `local_model: "local"`. An identical value the user chose by hand cannot be told apart, so it is offered, never changed.
+- **Where**: the Overview (one line), a card in Settings, a tray menu line, stderr of every command, and `tl defaults`. The removed-settings notice is shown in the same places, and so is the line for a Cursor hook that is still installed. That line is read from Cursor's own file (never written here), and stays until the hook is removed: dismissing does not hide it.
 - **Only `upgrade.apply` and `upgrade.dismiss` write**, both through `appconfig.apply_defaults`. It refuses a model key, where prompts go (`mode`, `provider`, `base_url`), `allowlist_extra` and `auto_delete_agreed`: an offer must never grant those.
 - **To add a default**: one `Default(...)` entry in `upgrade.DEFAULTS`, the same value in `config.example.json`, and the key in the matching `ALLOWED_*` set. If the current `VERSION` was already released, give the entry the next number in `since` and raise `settings_version` in the example. Write `warning` when it sends more out or deletes anything, and `limit` when it is only safe together with another default. If a Settings form has the key, add it to `appconfig.WITHOUT_KEY`. When a setting is removed, raise `REMOVED_SINCE` the same way.
 - **`synthesis.entry_batch` is never applied without a size limit.** Batching skips the step that shortens busy days, and with no `max_input_tokens` nothing limits a request. So applying it also applies `max_input_tokens` when that is still waiting (`Default.limit`), and it is not offered to someone who set the limit to `0`.

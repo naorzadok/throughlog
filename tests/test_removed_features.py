@@ -1,7 +1,7 @@
 """Features taken out of the product must stay out, without breaking an upgrade.
 
-Covers the clipboard, stored diff text and the network paths: an old settings
-file with all of them switched on still starts, names them once, and none of
+Covers the clipboard, stored diff text, the network paths and the GitHub download:
+an old settings file with all of them switched on still starts, names them once, and none of
 them runs.
 """
 from __future__ import annotations
@@ -35,10 +35,11 @@ OLD_SETTINGS = {
     "capture": {"enable_clipboard": True, "clipboard_check_interval_sec": 1},
     "relay": {"tokens": {"made-up-token": "account"}},
     "sync": {"endpoint": "https://relay.example.invalid", "token": "made-up"},
+    "integrations": {"github": {"token": "made-up"}},
 }
 NAMES = ("relay", "sync", "privacy.capture_diffs", "privacy.clipboard_preview",
          "privacy.clipboard_preview_chars", "capture.enable_clipboard",
-         "capture.clipboard_check_interval_sec")
+         "capture.clipboard_check_interval_sec", "integrations.github")
 DIFF = ("diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"
         "@@ -1 +1,2 @@\n x = 1\n+def added_name():\n")
 
@@ -241,6 +242,19 @@ class NoNetworkPath(unittest.TestCase):
         self.assertFalse(hasattr(agent_ingest, "serve_http"))
         source = Path(agent_ingest.__file__).read_text(encoding="utf-8")
         self.assertNotIn("http.server", source)
+
+
+class NoGitHubDownload(unittest.TestCase):
+    def test_no_pull_command(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            cli.build_parser().parse_args(["pull"])
+
+    def test_a_downloaded_commit_still_loads(self):
+        old = make_event("AGENT_REPORT", kind="remote", adapter="github_pull",
+                         identity="github:someone",
+                         payload={"repo": "github.com/example/demo",
+                                  "summary": "commit abc1234: made up"}).to_dict()
+        self.assertEqual(NormalizedEvent.from_dict(old).source.adapter, "github_pull")
 
 
 if __name__ == "__main__":

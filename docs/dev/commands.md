@@ -1,7 +1,7 @@
 # Commands, onboarding and launching
 
 Covers what each `tl` command does and the rules behind it, plus how the app is started and scheduled.
-Read before changing `throughlog/cli.py`, `onboard.py`, `adopt.py`, `setup_flow.py`, `ask.py`, `report.py`, `hooks.py`, `agent_sdk.py`, `deploy.py`, `lock.py`, `nightly.py`, `tray.py`, `demo.py`, `sources/github_pull.py` or `integrations/`.
+Read before changing `throughlog/cli.py`, `onboard.py`, `adopt.py`, `setup_flow.py`, `ask.py`, `report.py`, `hooks.py`, `agent_sdk.py`, `deploy.py`, `lock.py`, `nightly.py`, `tray.py`, `demo.py` or `integrations/`.
 
 `tl` is the installed name of `python -m throughlog.cli`.
 
@@ -73,7 +73,7 @@ python -m throughlog.cli retention --status                # what would go; dele
 python -m throughlog.cli retention --purge --yes           # both flags required
 python -m throughlog.cli retention --allow-auto            # agree once to automatic deletion; --stop-auto undoes it
 
-python -m throughlog.cli hook enable|disable|status claude-code|cursor [--scope user|project]
+python -m throughlog.cli hook enable|disable|status claude-code [--scope user|project]   # `disable|status cursor`: an old hook
 python -m throughlog.cli key status|move|remove            # where the model key is kept (never shows it)
 python -m throughlog.cli defaults [status]                 # new defaults your config.json does not use; changes nothing
 python -m throughlog.cli defaults apply NAME [NAME ...]    # use the named ones; `defaults dismiss` keeps your settings
@@ -111,9 +111,8 @@ Traps:
 - **`tl ask`** (`throughlog/ask.py`): read-only questions over the journals. Keyword retrieval over already-gated markdown picks passages; one **optional** model call answers strictly from them (scrubbed again in `client.chat`). With no key, `--no-llm` or `LLMError` it prints the passages. A cloud model gets only passages of tracked projects; when none may be sent, the passages are printed with a note. It never touches the bus and never writes. Prompt: `llm/prompts.py::build_ask_prompt`.
 - **`tl summarize`** (`synthesize.py::summarize_period`): builds or rebuilds one **cross-project weekly/monthly summary** (`journal/summaries/<period>.md`) from the written entries and archive sections. Read-only over other journal output, one model call, degrades to a deterministic concat of the per-project sections. The automatic path is `synthesize` with `synthesis.summary_cadence` on; this command is for on-demand use and backfill.
 - **`tl report`** (`throughlog/report.py`): sends the daily, weekly or **monthly** summary to stdout, a Slack webhook, or a GitHub issue/PR comment. Pure parsers and formatters over `daily.md` and `executive_summary.md`; `--weekly`/`--monthly` **prefer `summaries/<period>.md`** when it exists, else re-join the daily paragraphs. Thin transports with an injectable opener.
-- **`tl pull --github`** (`throughlog/sources/github_pull.py`): pulls tracked repos' commits, PRs and CI as events. **All of it becomes `AGENT_REPORT`** (not path-gated, unlike `GIT_COMMIT`). Bot/app author gives `kind=agent`, human gives `kind=remote`. Only repos in `projects.json` `git_remotes` are pulled.
 - **`tl hook`** (`throughlog/hooks.py`): safe, idempotent installer that merges into each tool's own settings file (`~/.claude/settings.json`, nested shape; `~/.cursor/hooks.json`, flat shape) without disturbing unrelated hooks.
-- **Agent SDK** (`throughlog/agent_sdk.py`, `integrations/`): `build_report()` makes the schema-v2 `AGENT_REPORT` that ingest validates; `AgentReporter` writes it to the drop folder `capture` watches (`integrations/_common.py`). There is no network address. The Claude Code (`integrations/claude_code/`) and Cursor (`integrations/cursor/`) hooks wrap this one contract. `categorize.py::_event_signals` has an `AGENT_REPORT` branch, so `repo`/`files`/`summary` attribute through the normal signal stack.
+- **Agent SDK** (`throughlog/agent_sdk.py`, `integrations/`): `build_report()` makes the schema-v2 `AGENT_REPORT` that ingest validates; `AgentReporter` writes it to the drop folder `capture` watches (`integrations/_common.py`). There is no network address. The Claude Code hook (`integrations/claude_code/`) wraps this one contract. A Cursor hook is no longer installed; `hooks.py` can still find and remove one (`RETIRED_TOOLS`). `categorize.py::_event_signals` has an `AGENT_REPORT` branch, so `repo`/`files`/`summary` attribute through the normal signal stack.
 - **`tl demo`** (`throughlog/demo.py`): generates a small, deterministic, synthetic corpus (two projects and a Claude Code agent thread), synthesizes it without a key and serves the dashboard. A keyless run produces no model tiers, so `seed_demo_journal()` also writes hand-authored, clearly labelled `overview.md` and `entries/<YYYY-MM>.md` samples to show all three tiers. Nothing personal or large is committed. `synthesize --replay` falls back to this day when there is no corpus.
 
 ## `tl setup` (`throughlog/setup_flow.py` + `cli.cmd_setup`)

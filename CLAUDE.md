@@ -21,7 +21,7 @@ The rest: `docs/dev/commands.md`. No linter or formatter: match the surrounding 
 
 Paths are in `throughlog/`; the files to read are in `docs/dev/`.
 
-- `commands.md`: `cli`, `onboard`, `adopt`, `setup_flow`, `ask`, `report`, `demo`, `hooks`, `agent_sdk`, `sources/github_pull`, root `integrations/`, `deploy`, `lock`, `nightly`, `tray`
+- `commands.md`: `cli`, `onboard`, `adopt`, `setup_flow`, `ask`, `report`, `demo`, `hooks`, `agent_sdk`, root `integrations/`, `deploy`, `lock`, `nightly`, `tray`
 - `synthesis.md`: `schema`, `timeline`, `categorize`, `intent/`, `synthesize`, `synthrun`, `catchup`, `daystatus`, entry prompts, watermarks, run windows
 - `privacy-and-deletion.md`: `privacy/`, `titles`, `forget`, `retention`, `purged`, `sources/agent_ingest`, privacy/retention settings, any new payload key or deletion
 - `storage-and-config.md`: `store`, `importer`, `bus`, `safejson`, `ownerfile`, `config`, `appconfig`, `upgrade`, example configs, reading events, new files or settings

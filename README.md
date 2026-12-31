@@ -95,7 +95,6 @@ sources/ (adapters) ─► privacy/gate ─► timeline (reconcile) ─► data/
 | `tl capture` / `tray` | Live capture supervisor (Windows/macOS/Linux), optionally behind a tray icon. |
 | `tl synthesize` | Turn a captured thin-log into per-project journals + daily + executive summary. |
 | `tl report [--slack\|--github OWNER/REPO#N]` | Push the daily standup / weekly summary to stdout, a Slack webhook, or a GitHub issue/PR comment. |
-| `tl pull --github` | Pull tracked repos' commits / PRs / CI — including **bot/agent-authored** PRs — as events, so cloud work that never touched this machine shows up. |
 | `tl autostart` / `schedule` | Capture at login (no admin — Startup folder on Windows; launchd/cron elsewhere) + nightly synthesis. |
 
 **Agent-native.** Any AI agent — local or in the cloud — writes itself into your journal with one POST. See [`integrations/`](integrations/) for the documented report contract, a Python/JS SDK (`throughlog.agent_sdk`), and a drop-in **Claude Code hook**: "add one hook and Claude Code writes itself into your work journal," trust-classified and attributed to the right project.
@@ -186,24 +185,20 @@ Save your key in the dashboard **Settings** or with `tl setup`. On Windows it is
 
 ### Run it fully locally (no key, no egress)
 
-The LLM client is OpenAI-compatible, so it can point at a model running **on your own machine** — closing the last egress path (nothing leaves the box) and removing keys and rate limits. Two on-ramps, both configured from the dashboard **Settings → Local model** card (pick a detected model, download one, test the connection) or the CLI:
+The LLM client is OpenAI-compatible, so it can point at a model server running **on your own machine** — closing the last egress path (nothing leaves the box) and removing keys and rate limits. You install and run the server; ThroughLog only connects to it.
 
 ```bash
-# Option A — Ollama (easiest): install Ollama, then
+# e.g. Ollama: install it, then
 ollama pull qwen2.5:3b
-# then set llm.mode="local", llm.local_endpoint="http://127.0.0.1:11434", llm.local_model="qwen2.5:3b"
-
-# Option B — bundled, self-contained (no extra app)
-pip install -e ".[local]"                       # llama-cpp-python[server] + a stdlib GGUF downloader
-#   No C/C++ compiler (e.g. stock Windows)? Grab a prebuilt CPU wheel instead of compiling:
-#   pip install -e ".[local]" --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
-#   (CUDA/Metal wheels: swap `cpu` for `cu124` / `metal` — see the llama-cpp-python install docs.)
-tl local list                                   # the curated shortlist (★ = recommended)
-tl local pull                                   # the default pick, ~1.1 GB into ~/.throughlog/models
-tl local serve --use                            # serve it + point config at it
-tl local status                                 # is it up, on what port, with what context window
+# then set llm.mode="local" and llm.local_model="qwen2.5:3b", or pick the model on the
+# dashboard under Settings → Local model
+tl local status                                 # is it answering, and with what context window
 python -m throughlog.llm.client --smoke         # a realistically-sized prompt, not a "pong"
 ```
+
+Any other OpenAI-compatible server works too: set `llm.local_endpoint` to its loopback address. Only Ollama reports its context window, so for another server set `llm.local_context` as well.
+
+If an earlier version downloaded models for you, they are still in `~/.throughlog/models`, about 1 GB each. ThroughLog no longer uses them, so you can delete that folder.
 
 **`llm.mode` decides where prompts may go, and it is enforced, not advisory:**
 
@@ -213,9 +208,7 @@ python -m throughlog.llm.client --smoke         # a realistically-sized prompt, 
 | `local` | **only** a loopback endpoint is ever contacted. A resolvable API key and a `model_fallback` in your config are deliberately ignored, a non-loopback `local_endpoint` is rejected at config load, and the client refuses the send even if a routing bug produced one. No prompt leaves the machine. |
 | `hybrid` | local primary, cloud fallback — you have to *ask* for it, because it means prompts can reach your cloud provider whenever the local model is down |
 
-Any GGUF works, including models released later: `tl local pull hf.co/<org>/<repo>[:Q4_K_M]`.
-
-**On model choice, honestly:** for this workload the bottleneck is *prompt* throughput, not generation, and the prebuilt no-compiler CPU wheel is an untuned generic build. Measured on a 12-thread AVX2 laptop with no GPU, one detailed-entry call takes **~3.8 min with qwen2.5-1.5b** and **~12.7 min with Nemotron-3-Nano-4B** (whose hybrid Mamba/SSM layers that build handles worst). So the default is the small one, and local synthesis is realistic as a **nightly batch** job rather than something you sit and wait for — `tl ask` in particular stays much nicer on cloud. With a GPU or a compiled llama.cpp, take the biggest model that fits and ignore that ordering.
+**On model choice, honestly:** for this workload the bottleneck is *prompt* throughput, not generation. On a laptop with no GPU one detailed-entry call takes minutes, so local synthesis is realistic as a **nightly batch** job rather than something you sit and wait for — `tl ask` in particular stays much nicer on cloud. With a GPU, take the biggest model that fits.
 
 Set expectations on *quality* too. At Q4 on a CPU, a 1.5B model frequently declines to narrate: on a real 440-event day it handed back a reformatted list of the event lines instead of a journal entry. ThroughLog detects that specific failure and falls back to the deterministic archive rather than passing it off as writing, but detection is not authorship — **the honest summary is that a small local model buys you privacy and costs you prose.** Nothing crashes either way: a local model that fumbles JSON or prose degrades exactly as the cloud path does. If the narrative tiers are what you came for, `mode="hybrid"` (or plain cloud) is the setup that delivers them; `mode="local"` is the setup that guarantees nothing leaves the machine.
 
@@ -241,7 +234,7 @@ The system watches your machine all day — active window titles, file saves, ke
 
 ## Full walkthrough
 
-`README.md` is the tour; [`instructions.md`](instructions.md) is the complete from-scratch guide — install, configure, capture, synthesize, serve, report, pull, autostart, and troubleshooting.
+`README.md` is the tour; [`instructions.md`](instructions.md) is the complete from-scratch guide — install, configure, capture, synthesize, serve, report, autostart, and troubleshooting.
 
 ## License
 

@@ -25,7 +25,6 @@ import os
 import re
 import secrets
 import sys
-import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1295,143 +1294,43 @@ def answer_html(ans: Any) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# Local model management (Settings): pure detection + a single-flight downloader
+# The local model (Settings): what the user's own server offers
 # --------------------------------------------------------------------------- #
-_BUNDLED_ENDPOINT = "http://127.0.0.1:8080"   # where `tl local serve` binds by default
-_pull_lock = threading.Lock()
-
-
-def _pull_status_path(models_dir: Path) -> Path:
-    return models_dir / ".pull_status.json"
-
-
-def read_pull_status(models_dir: Path) -> dict[str, Any] | None:
-    """The current/last background download's progress, or None. Written by the pull thread,
-    read by the settings page so the browser can watch it. Never raises."""
-    try:
-        return json.loads(_pull_status_path(models_dir).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-
-
-def _write_pull_status(models_dir: Path, data: dict[str, Any]) -> None:
-    try:
-        models_dir.mkdir(parents=True, exist_ok=True)
-        _pull_status_path(models_dir).write_text(json.dumps(data), encoding="utf-8")
-    except OSError:
-        pass
-
-
-def start_background_pull(ref: str, *, quant: str | None, models_dir: Path) -> bool:
-    """Download a GGUF in a daemon thread, tracking progress in ``.pull_status.json`` so the
-    synchronous dashboard stays responsive. Single-flight: returns False if one is already
-    running. The thread never raises out (a failure is recorded as ``state=error``)."""
-    from throughlog.llm import local as L
-    if not _pull_lock.acquire(blocking=False):
-        return False
-    _write_pull_status(models_dir, {"ref": ref, "state": "downloading", "done": 0, "total": 0})
-
-    def _run() -> None:
-        try:
-            def prog(done: int, total: int) -> None:
-                _write_pull_status(models_dir, {"ref": ref, "state": "downloading",
-                                                "done": done, "total": total})
-            path = L.pull(ref, quant=quant, dest_dir=models_dir, progress=prog)
-            _write_pull_status(models_dir, {"ref": ref, "state": "done",
-                                            "file": str(path), "name": Path(path).name})
-        except Exception as exc:                     # never crash the daemon thread
-            _write_pull_status(models_dir, {"ref": ref, "state": "error", "error": str(exc)})
-        finally:
-            _pull_lock.release()
-
-    threading.Thread(target=_run, daemon=True).start()
-    return True
-
-
-def local_model_choices(cfg: dict[str, Any], models_dir: Path, *,
-                        opener: Any = None) -> list[dict[str, Any]]:
-    """The local models the user can pick from — downloaded GGUFs (served via `tl local serve`)
-    and any a running Ollama exposes. Pure over the filesystem + an injected opener, so it is
-    unit-testable with no network. Each option's value encodes both the endpoint and the model
-    id, so choosing it is unambiguous."""
+def local_model_choices(cfg: dict[str, Any], *, opener: Any = None) -> list[dict[str, Any]]:
+    """The models a running Ollama has, for the user to pick from. Pure over an injected
+    opener, so it is unit-testable with no network."""
     from throughlog.llm import local as L
     llm = cfg.get("llm") or {}
     is_local = str(llm.get("provider", "")).lower() == "local"
     cur_model = str(llm.get("local_model", ""))
     cur_endpoint = str(llm.get("local_endpoint", "")).rstrip("/")
-    out: list[dict[str, Any]] = []
-    for r in L.installed_models(models_dir):
-        active = is_local and cur_model == L.DEFAULT_ALIAS and "8080" in cur_endpoint
-        out.append({"value": f"bundled::{r['file']}", "kind": "bundled",
-                    "endpoint": _BUNDLED_ENDPOINT, "model": L.DEFAULT_ALIAS, "file": r["file"],
-                    "label": f"{r['name']} — {r['size_bytes'] / 1e9:.1f} GB (downloaded)",
-                    "active": active})
-    for r in L.ollama_models(opener=opener):
-        active = is_local and cur_model == r["name"] and "11434" in cur_endpoint
-        out.append({"value": f"ollama::{r['name']}", "kind": "ollama",
-                    "endpoint": L.DEFAULT_OLLAMA, "model": r["name"],
-                    "label": f"{r['name']} — Ollama", "active": active})
-    return out
+    return [{"value": f"ollama::{r['name']}", "label": f"{r['name']} — Ollama",
+             "active": is_local and cur_model == r["name"] and "11434" in cur_endpoint}
+            for r in L.ollama_models(opener=opener)]
 
 
-def local_settings_card(cfg: dict[str, Any], token: str, *,
-                        models_dir: Path | None = None, opener: Any = None) -> str:
-    """The "Local model" settings card: pick a detected model, download a new one (background,
-    with progress), test the connection. Composes the pure detectors above + the shared form
-    helpers; config writes go through the same guarded ``appconfig.update_llm`` chokepoint."""
-    from throughlog.llm import local as L
+def local_settings_card(cfg: dict[str, Any], token: str, *, opener: Any = None) -> str:
+    """The "Local model" settings card: pick a model Ollama has and test the connection.
+    Config writes go through the same guarded ``appconfig.update_llm`` chokepoint."""
     from throughlog.llm.client import _derive_mode
-    md = models_dir or L.models_dir()
     llm = cfg.get("llm") or {}
     is_local = _derive_mode(llm.get("mode"), str(llm.get("provider", "") or "")) != "cloud"
-    choices = local_model_choices(cfg, md, opener=opener)
-    reg = L.load_registry()
-    status = read_pull_status(md)
-    srv = L.server_status()
+    choices = local_model_choices(cfg, opener=opener)
 
     parts = ['<section class="card"><h2 class="sech" style="margin-top:0">Local model '
              '<span class="empty" style="font-weight:400">(no key — nothing leaves your '
              'machine)</span></h2>'
              '<p class="empty" style="font-size:13px">Run the model on this computer instead '
-             'of the cloud. Easiest: install <b>Ollama</b> and its models appear below. Or '
-             'download a small model here (served by <code>tl local serve</code>).</p>']
+             'of the cloud. Install and run a model server yourself; <b>Ollama</b>\'s models '
+             'appear below. For any other server, set <code>llm.local_endpoint</code> and '
+             '<code>llm.local_model</code> in config.json.</p>']
 
     cur = (f' → <code>{html.escape(str(llm.get("local_model", "")))}</code> at '
            f'<code>{html.escape(str(llm.get("local_endpoint", "")))}</code>' if is_local else "")
     parts.append(f'<p class="meta">Backend now: '
                  f'<code>{html.escape(str(llm.get("provider", "openrouter")))}</code>{cur}</p>')
 
-    # Live server state. Without this the Serve button was fire-and-forget: a detached
-    # process with no visible outcome, so the only way to know it had failed was that the
-    # journal quietly came out deterministic.
-    if srv["running"]:
-        parts.append(
-            f'<p class="ok">Model server running (pid {srv["pid"]}) at '
-            f'<code>{html.escape(srv["endpoint"])}/v1</code> — context window '
-            f'<b>{srv["n_ctx"]}</b> tokens.'
-            '<form method="post" action="/settings/local/stop" style="display:inline">'
-            + _hidden_token(token) +
-            '<button class="btn" style="margin-left:8px">Stop server</button></form></p>')
-    elif srv["foreign"]:
-        parts.append(f'<p class="note">Something is already listening on port '
-                     f'{srv["port"]} that we did not start — we will not touch it. '
-                     f'If that is your own model server, point the endpoint at it above.</p>')
-
-    if status and status.get("state") == "downloading":
-        done, total = int(status.get("done", 0)), int(status.get("total", 0))
-        pct = (done / total * 100) if total else 0
-        parts.append(
-            f'<p class="note">Downloading <code>{html.escape(str(status.get("ref", "")))}</code> — '
-            f'{done / 1e9:.2f}/{(total / 1e9 if total else 0):.2f} GB ({pct:.0f}%)… '
-            'this page refreshes automatically.'
-            '<script>setTimeout(function(){location.href="/settings";},2500);</script></p>')
-    elif status and status.get("state") == "error":
-        parts.append(f'<p class="note">Last download failed: '
-                     f'{html.escape(str(status.get("error", "")))}</p>')
-    elif status and status.get("state") == "done":
-        parts.append(f'<p class="ok">Downloaded <code>{html.escape(str(status.get("name", "")))}'
-                     '</code> — select it below and click <b>Use</b>.</p>')
-
+    test = ('<button class="btn" formaction="/settings/local/test">Test connection</button>')
     if choices:
         opts = "".join(
             f'<option value="{html.escape(c["value"], quote=True)}"'
@@ -1442,34 +1341,13 @@ def local_settings_card(cfg: dict[str, Any], token: str, *,
             '<form method="post" action="/settings/local/use">' + _hidden_token(token) +
             '<span class="fld"><label for="choice">Detected models</label>'
             f'<select id="choice" name="choice">{opts}</select></span>'
-            '<button class="btn primary">Use selected</button> '
-            '<button class="btn" formaction="/settings/local/test">Test connection</button>'
-            + ('' if srv["running"] else
-               ' <button class="btn" formaction="/settings/local/serve">'
-               'Start local server</button>') +
-            '</form>')
+            '<button class="btn primary">Use selected</button> ' + test + '</form>')
     else:
-        parts.append('<p class="empty" style="font-size:13px">No local models detected yet — '
-                     'download one below, or install Ollama and pull a model.</p>')
-
-    mopts = "".join(
-        f'<option value="{html.escape(m["id"], quote=True)}">'
-        f'{html.escape(m.get("name", m["id"]))} — ~{m.get("approx_gb", "?")} GB — '
-        f'{html.escape(str(m.get("license", "")))}</option>'
-        for m in reg.get("models", []))
-    parts.append(
-        '<hr><form method="post" action="/settings/local/pull">' + _hidden_token(token) +
-        '<span class="fld"><label for="curated">Download a curated model</label>'
-        f'<select id="curated" name="curated">{mopts}</select></span>'
-        '<span class="fld"><label for="hf_ref">…or any Hugging Face GGUF (optional)</label>'
-        '<input type="text" id="hf_ref" name="hf_ref" autocomplete="off" '
-        'placeholder="hf.co/&lt;org&gt;/&lt;repo&gt;[:Q4_K_M]"></span>'
-        '<button class="btn">Download</button>'
-        '<span class="hint">Saves to ~/.throughlog/models and downloads in the background.</span>'
-        '</form>'
-        '<p class="empty" style="font-size:12px">Serving a downloaded model needs '
-        '<code>pip install "throughlog[local]"</code>; Ollama models need no serve step.</p>'
-        '</section>')
+        parts.append('<p class="empty" style="font-size:13px">No Ollama models detected.</p>')
+        if is_local:
+            parts.append('<form method="post" action="/settings/local/test">'
+                         + _hidden_token(token) + test + '</form>')
+    parts.append('</section>')
     return "".join(parts)
 
 
@@ -2407,15 +2285,8 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
                         raise ValueError("Nothing was changed. Use one of the buttons.")
                 elif path == "/settings/local/use":
                     self._handle_local_use(field("choice").strip())
-                elif path == "/settings/local/pull":
-                    ref = field("hf_ref").strip() or field("curated").strip()
-                    self._handle_local_pull(ref, field("quant").strip() or None)
                 elif path == "/settings/local/test":
                     self._handle_local_test()
-                elif path == "/settings/local/serve":
-                    self._handle_local_serve()
-                elif path == "/settings/local/stop":
-                    self._handle_local_stop()
                 elif path == "/settings/privacy":
                     patch = {
                         "diff_digest": "diff_digest" in form,
@@ -2513,31 +2384,15 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
 
         # -- POST helpers (local model) ------------------------------------- #
         def _handle_local_use(self, choice: str) -> None:
-            """Point config at a detected model. ``choice`` is ``kind::ref`` from the picker;
-            we translate it to provider=local + endpoint + model via the guarded chokepoint."""
+            """Point config at a detected model. ``choice`` is ``ollama::name`` from the
+            picker; it becomes provider=local + endpoint + model via the guarded chokepoint."""
             from throughlog.llm import local as L
             kind, _, ref = choice.partition("::")
-            if kind == "ollama" and ref:
-                L.configure(endpoint=L.DEFAULT_OLLAMA, model=ref)
-            elif kind == "bundled" and ref:
-                L.configure(endpoint=_BUNDLED_ENDPOINT, model=L.DEFAULT_ALIAS)
-            else:
+            if kind != "ollama" or not ref:
                 self._render_settings(error="Pick a model to use.", code=400)
                 return
+            L.configure(endpoint=L.DEFAULT_OLLAMA, model=ref)
             self._redirect("/settings?saved=model")
-
-        def _handle_local_pull(self, ref: str, quant: str | None) -> None:
-            if not ref:
-                self._render_settings(error="Choose a curated model or enter a "
-                                            "Hugging Face reference.", code=400)
-                return
-            from throughlog.llm import local as L
-            started = start_background_pull(ref, quant=quant, models_dir=L.models_dir())
-            if not started:
-                self._render_settings(error="A download is already running — let it finish.",
-                                      code=409)
-                return
-            self._redirect("/settings")
 
         def _handle_local_test(self) -> None:
             from throughlog.llm.client import (LLMConfig, LLMClient, LLMError,
@@ -2547,7 +2402,8 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
             client = LLMClient(c, send_log=store.SendLog(data_dir(cfg) / store.DB_NAME))
             targets = client._targets()
             if not targets:
-                self._render_settings(error="No model configured to test.", code=400)
+                self._render_settings(error=c.local_model_problem()
+                                      or "No model configured to test.", code=400)
                 return
             try:
                 out = client.probe(targets[0])
@@ -2556,44 +2412,6 @@ def build_handler(journal_dir: Path, data_dir_path: Path, registry: dict[str, st
             except LLMError as exc:
                 verdict, _ = _classify_error(str(exc))
                 self._render_settings(error=f"Test failed — {verdict}", code=200)
-
-        def _handle_local_serve(self) -> None:
-            """Launch the bundled server over the first downloaded model, so a non-technical
-            user can close the loop without a terminal.
-
-            ``L.serve`` refuses when the port is already taken — without that guard a second
-            click silently started another process that loaded ~2.6 GB and then failed to
-            bind, invisibly, because it is detached and its stderr goes nowhere."""
-            from throughlog.llm import local as L
-            srv = L.server_status()
-            if srv["running"]:
-                self._render_settings(
-                    note=f"A local server is already running (pid {srv['pid']}) at "
-                         f"{srv['endpoint']}/v1 with n_ctx={srv['n_ctx']}.")
-                return
-            inst = L.installed_models()
-            if not inst:
-                self._render_settings(error="No downloaded model to serve — download one first "
-                                            "(Ollama models need no serve step).", code=400)
-                return
-            try:
-                L.serve(inst[0]["file"], detach=True, n_ctx=L.DEFAULT_N_CTX)
-                L.configure(endpoint=_BUNDLED_ENDPOINT, model=L.DEFAULT_ALIAS)
-                self._render_settings(
-                    note=f"Starting local server for {Path(inst[0]['file']).name} at "
-                         f"{_BUNDLED_ENDPOINT}/v1 (n_ctx={L.DEFAULT_N_CTX}) — give it a moment "
-                         f"to load, then Test connection.")
-            except L.LocalError as exc:
-                self._render_settings(error=str(exc), code=400)
-
-        def _handle_local_stop(self) -> None:
-            """Stop a server we started. Only ever signals a pid we recorded ourselves, so a
-            model server the user runs in their own terminal is never killed from here."""
-            from throughlog.llm import local as L
-            if L.stop_server():
-                self._render_settings(note="Local model server stopped.")
-            else:
-                self._render_settings(error="No local server of ours is running.", code=400)
 
         # -- POST helpers --------------------------------------------------- #
         def _handle_ask(self, question: str) -> None:
