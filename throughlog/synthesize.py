@@ -2233,18 +2233,55 @@ def _titles_removed(state: dict[str, dict[str, Any]], evs: Sequence[NormalizedEv
     return out
 
 
+def _placed_unsorted(state: dict[str, dict[str, Any]], evs: Sequence[NormalizedEvent],
+                     groups: dict[str, list[NormalizedEvent]], untitled: set[str],
+                     unsorted: set[str], skip: set[str]
+                     ) -> dict[tuple[str, str], tuple[set[str], bool, bool]]:
+    """``{(project, day): (event ids, new, gone)}``: windows the journal has for the project
+    because a model placed them, that are still there, and that no model sorted in this run
+    (``unsorted``). Written now, the day would lose them. ``new`` is True when the project
+    has events the journal does not have yet, ``gone`` when one it was written from may have
+    been deleted."""
+    there: dict[str, dict[str, str]] = {}
+    for ev in evs:
+        there.setdefault(_date_key(ev.ts_wall), {})[_event_mark(ev.event_id)] = ev.event_id
+    out: dict[tuple[str, str], tuple[set[str], bool, bool]] = {}
+    for pid, entry in state.items() if unsorted else ():
+        placed = entry.get("placed") if isinstance(entry, dict) else None
+        for day, record in (placed if isinstance(placed, dict) else {}).items():
+            if day in skip or day not in there or not isinstance(record, dict):
+                continue
+            had = set(record.get("windows") or ())
+            ids = {there[day][m] for m in had & there[day].keys()} & unsorted
+            if not ids:
+                continue
+            windows, others = _placed([e for e in groups.get(pid, [])
+                                       if _date_key(e.ts_wall) == day], untitled)
+            before = record.get("others")
+            if isinstance(before, list):
+                known = had.union(before)
+                new, gone = bool((windows | others) - known), bool(known - there[day].keys())
+            else:                       # an older record cannot tell which of the two it is
+                new = not _same_others(before, others)
+                gone = new or bool(had - there[day].keys())
+            out[pid, day] = ids, new, gone
+    return out
+
+
 def _left_empty(journal_dir: Path, state: dict[str, dict[str, Any]],
                 statuses: dict[str, dict[str, Any]], evs: Sequence[NormalizedEvent],
                 groups: dict[str, list[NormalizedEvent]], skip: set[str],
                 whole: set[str], silent: set[str]) -> dict[tuple[str, str], bool]:
     """``{(project, day): forgotten}``: days a project's journal has a section of although
-    none of the day's events belongs to it now, and at least one was deleted (True), or may
-    have been (False). The loop over the projects never comes to these.
+    none of the day's events belongs to it now, and all it was written from were deleted
+    (True), or some were or may have been (False). The loop over the projects never comes to
+    these.
 
     An event whose title aged out is still there, and so is one that another project has
-    now. So an event of the record that is missing from a day in ``whole``, a day read
-    completely, was deleted. Without a record nothing tells, and in a day in ``silent`` a
-    model may still be to say what belongs to whom."""
+    now, or that nobody has since the project was paused. Only when every event of the record
+    is missing from a day in ``whole``, a day read completely, is nothing left of what the
+    section tells. Without a record nothing tells, and in a day in ``silent`` a model may
+    still be to say what belongs to whom."""
     there: dict[str, set[str]] = {}
     for ev in evs:
         there.setdefault(_date_key(ev.ts_wall), set()).add(_event_mark(ev.event_id))
@@ -2259,13 +2296,11 @@ def _left_empty(journal_dir: Path, state: dict[str, dict[str, Any]],
             record = placed.get(day) if isinstance(placed, dict) else None
             if isinstance(record, dict):
                 others = record.get("others")
-                known = set(record.get("windows") or ())
-                if isinstance(others, list):
-                    known |= set(others)
-                if known - there[day]:
-                    found[pid, day] = day in whole
-                elif not isinstance(others, list) and not _same_others(others, set()):
-                    found[pid, day] = False
+                all_known = isinstance(others, list) or _same_others(others, set())
+                known = set(record.get("windows") or ()).union(
+                    others if isinstance(others, list) else ())
+                if known - there[day] or not all_known:
+                    found[pid, day] = all_known and day in whole and not known & there[day]
             elif day in whole and day not in silent and daystatus.project_status(
                     statuses.get(day), pid).get("status") in (daystatus.WRITTEN,
                                                               daystatus.FACTS_ONLY):
@@ -2318,7 +2353,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         marks: dict[str, str] | None = None, lost: set[str] | None = None,
         untitled: set[str] | None = None,
         unsorted: set[str] | None = None, unparsed: set[str] | None = None,
-        given_up: set[str] | None = None) -> SynthesisRun:
+        given_up: set[str] | None = None, unasked: set[str] | None = None) -> SynthesisRun:
     """Synthesize a batch of CATEGORIZED events into overview/archive/entries/daily/exec
     files.
 
@@ -2344,6 +2379,8 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     the ids of events the model was asked about without a usable answer: their day is owed.
     ``unparsed`` are those of them it did reply about, which counts as a night
     (``daystatus.count_night``), and ``given_up`` the days it was not asked about any more.
+    ``unasked`` are the ids of events without a project that no model was asked about. A
+    project's day that was written with such a window, or an ``unsorted`` one, stays as it is.
 
     Raises ``RebuildRefused``, with the journal unchanged, when a ``rebuild`` could not be
     recorded first: killed halfway, nothing would show that the day is not finished.
@@ -2410,6 +2447,9 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     untitled = set(untitled or ())
     removed = _titles_removed(stored_state, evs, groups, untitled,
                               partial | set(deleted or ()))
+    unsorted_days = _placed_unsorted(stored_state, evs, groups, untitled,
+                                     {*(unsorted or ()), *(unasked or ())},
+                                     partial | set(deleted or ()))
     waiting = {_date_key(e.ts_wall) for e in evs if e.event_id in (unsorted or ())}
     unplaced = {_date_key(e.ts_wall) for e in evs
                 if e.event_id not in untitled and e.attribution is not None
@@ -2421,6 +2461,7 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     placed_now: dict[str, dict[str, Any]] = {}
     for (pid, day), forgotten in sorted(empty.items()):
         removed.pop((pid, day), None)
+        unsorted_days.pop((pid, day), None)
         said = f"{_date_label(day)}, {(by_id.get(pid) or {}).get('name', pid)}: "
         entry = stored_state.get(pid) or {}
         record = daystatus.project_status(statuses.get(day), pid)
@@ -2429,17 +2470,25 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
                 f"{said}{daystatus.STANDS}. What the journal has of it was kept, and may name "
                 f"what was deleted. You can edit it by hand: archive.md and entries in "
                 f"project_{pid}")
-            if deleted is not None and day in (day_sizes or {}):
-                placed_now.setdefault(pid, {})[day] = None      # said once
-            elif record.get("status"):
+            placed = entry.get("placed")
+            windows = set(placed[day].get("windows") or ()) \
+                if isinstance(placed, dict) and isinstance(placed.get(day), dict) else None
+            if windows is not None and day in (day_sizes or {}):
+                # The record stays: it protects the section when the project is back.
+                to_ask = client is None and any(
+                    _event_mark(e.event_id) in windows for e in evs
+                    if e.event_id not in untitled)
+                outcomes.setdefault(day, {})[pid] = (
+                    (daystatus.FACTS_ONLY, daystatus.NO_MODEL) if to_ask
+                    else (daystatus.WRITTEN, "")
+                    if record.get("status") == daystatus.WRITTEN
+                    else (daystatus.FACTS_ONLY, daystatus.STANDS))
+            elif record.get("status") and (deleted is None or day not in (day_sizes or {})):
+                # Else it is said once: the day's record has no such project from now on.
                 outcomes.setdefault(day, {})[pid] = (record["status"],
                                                      str(record.get("reason") or ""))
             continue
         _take_out(journal_dir, pid, day)
-        windows = set(entry["placed"][day].get("windows") or ())
-        if client is None and any(_event_mark(e.event_id) in windows for e in evs
-                                  if e.event_id not in untitled):
-            outcomes.setdefault(day, {})[pid] = (daystatus.FACTS_ONLY, daystatus.NO_MODEL)
         placed_now.setdefault(pid, {})[day] = None
         # Its daily paragraph would be shown again, and may be about what is gone.
         entry = {k: v for k, v in entry.items() if k not in ("synth_days", "daily")} | {
@@ -2450,32 +2499,43 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         result.problems.append(
             f"{said}{daystatus.FORGOTTEN}. What archive.md and any daily entry had of it "
             "was taken out. overview.md, daily.md and the summaries may still name it")
-    held_days = {key for key, (_, only) in removed.items() if only}
+    held_days = {key for key, (_, only) in removed.items() if only} | unsorted_days.keys()
     changed_days: dict[tuple[str, str], tuple[str, int, str]] = {}
     archive_stays: dict[str, set[str]] = {}     # an entry is still to come, but no section
-    for pid, day in sorted(removed):
-        ids, only = removed[pid, day]
-        said = f"{_date_label(day)}, {(by_id.get(pid) or {}).get('name', pid)}: " \
-               f"{daystatus.TITLES_GONE}. "
-        if not only and any(_date_key(e.ts_wall) == day for e in groups.get(pid, [])):
+    for pid, day in sorted({*removed, *unsorted_days}):
+        ids, only = removed.get((pid, day), (set(), True))
+        unsorted_ids, new, gone = unsorted_days.get((pid, day), (set(), False, False))
+        why = daystatus.KEPT_UNSORTED if unsorted_ids else daystatus.TITLES_GONE
+        said = f"{_date_label(day)}, {(by_id.get(pid) or {}).get('name', pid)}: {why}. "
+        if not unsorted_ids and not only and any(
+                _date_key(e.ts_wall) == day for e in groups.get(pid, [])):
             # What is said of it waits until it has happened.
             changed_days[pid, day] = (said, len(ids), _entry_text(journal_dir, pid, day))
             continue
         record = daystatus.project_status(statuses.get(day), pid)
         entered_before = _entered(stored_state.get(pid) or {})
-        if writes_entries and (day not in entered_before
-                               or record.get("reason") == daystatus.ENTRIES_OFF):
+        if writes_entries and not new and (
+                day not in entered_before
+                or record.get("reason") == daystatus.ENTRIES_OFF):
             archive_stays.setdefault(pid, set()).add(day)
             result.problems.append(said + "Its section in archive.md was kept as it is, and "
                                    "its entry can only be written from what is left")
             if not any(_date_key(e.ts_wall) == day for e in groups.get(pid, [])):
-                outcomes.setdefault(day, {})[pid] = (daystatus.FACTS_ONLY,
-                                                     daystatus.TITLES_GONE)
+                outcomes.setdefault(day, {})[pid] = (daystatus.FACTS_ONLY, why)
             continue
-        result.problems.append(said + "What the journal has of it was kept as it is")
+        result.problems.append(
+            said + "What the journal has of it was kept as "
+            + ("written" if unsorted_ids else "it is")
+            + (", and may name what was deleted" if gone else "")
+            + (". What came since is not in it yet" if new else ""))
         outcomes.setdefault(day, {})[pid] = (
             (record["status"], str(record.get("reason") or "")) if record.get("status")
             else (daystatus.WRITTEN, ""))
+        if new:         # owed until it is in there, so that its events are not cleaned up
+            outcomes[day][pid] = (daystatus.FAILED, daystatus.NOT_SORTED)
+            if client is not None:
+                worked.add(day)
+                tried.add(day)
         if pid in groups:
             groups[pid] = [e for e in groups[pid] if _date_key(e.ts_wall) != day]
             if not groups[pid]:
@@ -2686,8 +2746,8 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
     # per-project loop and above the reuse short-circuit below: a shape is
     # cross-project by nature (its blocks carry the attribution), it is cheap and
     # deterministic, and it must land on a run that re-bills nothing.
-    faded = {event_id: pid for (pid, day) in held_days
-             for event_id in removed[pid, day][0]}
+    faded = {event_id: pid for (pid, day) in held_days for found in (removed, unsorted_days)
+             if (pid, day) in found for event_id in found[pid, day][0]}
     shaped = [replace(e, attribution=replace(e.attribution, project_id=faded[e.event_id]))
               if e.event_id in faded and e.attribution else e for e in evs]
     result.shapes = _write_day_shapes(journal_dir, shaped, unsure | set(deleted or ())

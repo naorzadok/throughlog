@@ -68,7 +68,7 @@ def read_days(paths: list[Path], incomplete: set[str] | None = None
                     problems.append(captured.problem)
                 if incomplete is not None:
                     incomplete |= captured.incomplete
-            raw.extend(events)
+            raw.extend(store.with_ids(p.stem, events))
             if damaged:
                 notes.append(f"{p.name}: skipped {damaged} damaged line(s); "
                              f"the other {len(events)} event(s) were read.")
@@ -279,12 +279,13 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
                 and trim(ev.type, ev.payload, nothing_inside) is ev.payload}
     failed: set[str] = set()
     unparsed: set[str] = set()
+    unasked: set[str] = set()
     given_up: set[str] = set()
     if not (options and options.redo):
         given_up = {day for day, record in daystatus.load(journal_dir).items()
                     if daystatus.given_up(record, (day_sizes or {}).get(day))}
     attribute(events, projects, client=client, use_commit_bodies=use_commit_bodies,
-              failed=failed, unparsed=unparsed, not_asked={
+              failed=failed, unparsed=unparsed, unasked=unasked, not_asked={
                   ev.event_id for ev in events if store.day_of(ev.ts_wall) in given_up}
               if given_up else ())
     result = synthesize.run(events, projects, journal_dir=journal_dir,
@@ -293,7 +294,8 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
                             incomplete={*(incomplete or ()), *lost}, rebuild=rebuild,
                             marks=marks, lost=lost, untitled=untitled,
                             unsorted=failed - untitled,
-                            unparsed=unparsed - untitled, given_up=given_up)
+                            unparsed=unparsed - untitled, given_up=given_up,
+                            unasked=unasked - untitled)
     for day in sorted(lost.intersection(result.partial)):
         said = f"{_label(day)}: {daystatus.PARTLY_READ}"
         at = next((i for i, p in enumerate(result.problems) if p.startswith(said)), None)
@@ -312,7 +314,7 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
 def attribute(events: list[NormalizedEvent], projects: list[dict[str, Any]], *,
               client: Any, use_commit_bodies: bool = True,
               failed: set[str] | None = None, unparsed: set[str] | None = None,
-              not_asked: Collection[str] = ()) -> None:
+              not_asked: Collection[str] = (), unasked: set[str] | None = None) -> None:
     """Everything ``run_pipeline`` does to the events before they are written up. The
     import asks for it too, to tell whether a day's entry is up to date."""
     from throughlog import generated
@@ -322,7 +324,7 @@ def attribute(events: list[NormalizedEvent], projects: list[dict[str, Any]], *,
                 ev.payload.pop("body", None)
     generated.mark_generated(events)
     categorize_events(events, projects, client=client, failed=failed,
-                      unparsed=unparsed, not_asked=not_asked)
+                      unparsed=unparsed, not_asked=not_asked, unasked=unasked)
     _drop_outside_titles(events, projects)
 
 

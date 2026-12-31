@@ -216,6 +216,13 @@ def _unreadable(emitter, name: str) -> None:
                                 ["unreadable_report_file"], now_iso()))
 
 
+def left_over(folder: Path) -> list[Path]:
+    """Files in the drop folder that nobody will clean: those that could not be read, and
+    claimed ones whose reading was cut off or fails still. They may hold anything."""
+    return sorted(p for pattern in (f"{ASIDE}/*", "*.json" + CLAIMED)
+                  for p in folder.glob(pattern) if p.is_file())
+
+
 def _set_aside(folder: Path, path: Path, name: str) -> bool:
     """Move a file nobody could read out of the way. It is kept, because it may be the
     only copy of a report."""

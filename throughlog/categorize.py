@@ -410,10 +410,12 @@ def categorize_events(events: list[NormalizedEvent],
                       *, client: Any | None = None,
                       failed: set[str] | None = None,
                       unparsed: set[str] | None = None,
-                      not_asked: Collection[str] = ()) -> list[NormalizedEvent]:
+                      not_asked: Collection[str] = (),
+                      unasked: set[str] | None = None) -> list[NormalizedEvent]:
     """Fill `attribution` on every event in place; return the same list. ``failed``
     collects the ids of events the model was asked about and gave no usable answer for, and
     ``unparsed`` those of them it did reply about. Events in ``not_asked`` never go to it.
+    ``unasked`` collects those that are left without a project and no model was asked about.
 
     Deterministic first; ambiguous text-bearing residue batched to `client` (when
     given). With no client, or on any LLM failure, the residue is needs_review.
@@ -449,6 +451,9 @@ def categorize_events(events: list[NormalizedEvent],
         else:
             _mark_needs_review(ev)
 
+    if unasked is not None:
+        asked = {i for i, _ in llm_batch} if client is not None else set()
+        unasked.update(ev.event_id for i, ev in ambiguous if i not in asked)
     if not llm_batch:
         return events
     if client is None:

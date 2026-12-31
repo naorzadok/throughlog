@@ -283,6 +283,14 @@ class BadAndLocked(Folder):
         self.assertIn("not searched", said)
         self.assertIn(str(aside / "a.json"), said)
 
+    def test_forget_names_a_report_that_was_never_finished(self) -> None:
+        left = self.drop / ("b.json" + agent_ingest.CLAIMED)
+        left.write_text(json.dumps(self.raw(PHRASE)), "utf-8")
+        wanted = forget.Criteria(texts=(PHRASE,))
+        said = forget.format_plan(forget.plan_forget(self.data / "events", wanted), wanted)
+        self.assertIn("not searched", said)
+        self.assertIn(str(left), said)
+
 
 class Retention(Aged):
     """Reports as our own reporter writes them, without an id."""
@@ -326,6 +334,13 @@ class Retention(Aged):
         said = format_plan(self.plan(), RetentionPolicy())
         self.assertIn(str(aside), said)
         self.assertIn("as they were delivered", said)
+
+    def test_so_is_a_report_that_was_never_finished(self) -> None:
+        left = self.drop / ("b.json" + agent_ingest.CLAIMED)
+        left.write_text("{}", "utf-8")
+        said = format_plan(self.plan(), RetentionPolicy())
+        self.assertIn(str(left), said)
+        self.assertNotIn("_unreadable", said)
 
     def test_a_copy_left_behind_goes_on_the_next_run(self) -> None:
         apply_retention(self.plan())

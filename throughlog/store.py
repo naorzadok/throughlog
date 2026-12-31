@@ -327,6 +327,22 @@ def line_id(day: str, ev: dict[str, Any], nth: int) -> str:
     return "line-" + hashlib.blake2b(what.encode("utf-8"), digest_size=16).hexdigest()
 
 
+def with_ids(day: str, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``events`` with a ``line_id`` for those without an id. Read again, they are then the
+    same events and not new ones, also after an import."""
+    taken = {_text(ev["event_id"]) for ev in events if ev.get("event_id")}
+    out = []
+    for ev in events:
+        if not ev.get("event_id"):
+            nth = 0
+            while (eid := line_id(day, ev, nth)) in taken:
+                nth += 1
+            taken.add(eid)
+            ev = {**ev, "event_id": eid}
+        out.append(ev)
+    return out
+
+
 def _imported_mark(day: str) -> bytes:
     """Kept among the day's save marks, so that it is written with the day's events in one
     transaction and goes when the day does."""

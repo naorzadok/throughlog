@@ -60,7 +60,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from throughlog import safejson, store
-from throughlog.sources.agent_ingest import ASIDE
+from throughlog.sources.agent_ingest import left_over
 from throughlog.store import Database, DayRows, FileRow, Known, StoreError, referenced_diffs
 from throughlog.timeline import effective_dt
 from throughlog.waiting import Waiting
@@ -569,12 +569,12 @@ def plan_forget(events_dir: Path | str, criteria: Criteria, *,
 
 def _not_searched(root: Path) -> list[Path]:
     """Files that may hold the same text and that this command never opens: report files
-    that could not be read, and old copies of events in the data folder."""
+    that could not be read or whose reading was cut off, and old copies of events in
+    the data folder."""
     if store.database_beside(root) is None:     # a folder of its own, with nothing beside it
         return []
     from throughlog import importer     # only needed for this
-    aside = root.parent / "agent_drop" / ASIDE
-    return sorted({p for p in aside.glob("*") if p.is_file()}
+    return sorted(set(left_over(root.parent / "agent_drop"))
                   | set(importer.old_copies(root.parent)))
 
 

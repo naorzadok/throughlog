@@ -55,11 +55,13 @@ NOT_SAVED = ("what became of the days written now could not be saved in day_stat
 TITLES_GONE = ("the titles of windows a model had given to this project were deleted after "
                "7 days")
 FORGOTTEN = "events it was written from were deleted, and none of that day is left for it"
+KEPT_UNSORTED = "windows a model had given to this project could not be sorted this time"
 STANDS = "no event of that day belongs to it any more"
 NEEDS_REVIEW = ("the model gave no usable answer on 3 nights, so some windows stay without a "
                 "project")
 # Problems the command line spells out.
-SAID = (PARTLY_READ, LOST, NOT_SAVED, TITLES_GONE, FORGOTTEN, STANDS, NEEDS_REVIEW)
+SAID = (PARTLY_READ, LOST, NOT_SAVED, TITLES_GONE, FORGOTTEN, STANDS, KEPT_UNSORTED,
+        NEEDS_REVIEW)
 
 NOT_SORTED = "the model did not say which project some windows belong to"
 NIGHTS = 3                  # so often a model that answers without an answer is asked
