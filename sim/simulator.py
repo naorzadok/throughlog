@@ -219,20 +219,6 @@ def _run_agents(spec: dict, bus: EventBus) -> None:
         bus.emit(ingest_report(raw, now=now, cfg=cfg, first_party=first_party))
 
 
-def _run_github(spec: dict, bus: EventBus) -> None:
-    """Replay captured GitHub API payloads through the real transformers + bus."""
-    from throughlog.sources.github_pull import (
-        commit_to_event, pull_request_to_event, workflow_run_to_event,
-    )
-    remote = spec.get("repo_remote", "")
-    for c in spec.get("commits", []):
-        bus.emit(commit_to_event(c, remote))
-    for pr in spec.get("pulls", []):
-        bus.emit(pull_request_to_event(pr, remote))
-    for wf in spec.get("workflow_runs", []):
-        bus.emit(workflow_run_to_event(wf, remote))
-
-
 def _run_narration(spec: dict, bus: EventBus) -> None:
     """Emit human narration notes (whisper floor) through the gate into the bus."""
     for note in spec.get("notes", []):
@@ -290,8 +276,6 @@ def run_scenario(scn: dict) -> tuple[bool, list[str]]:
             _run_shell(scn["shell"], bus)
         if "agents" in scn:
             _run_agents(scn["agents"], bus)
-        if "github" in scn:
-            _run_github(scn["github"], bus)
         if "narration" in scn:
             _run_narration(scn["narration"], bus)
         if "clipboard" in scn:

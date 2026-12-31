@@ -95,7 +95,6 @@ sources/ (adapters) ─► privacy/gate ─► timeline (reconcile) ─► data/
 | `tl capture` / `tray` | Live capture supervisor (Windows/macOS/Linux), optionally behind a tray icon. |
 | `tl synthesize` | Turn a captured thin-log into per-project journals + daily + executive summary. |
 | `tl report [--slack\|--github OWNER/REPO#N]` | Push the daily standup / weekly summary to stdout, a Slack webhook, or a GitHub issue/PR comment. |
-| `tl pull --github` | Pull tracked repos' commits / PRs / CI — including **bot/agent-authored** PRs — as events, so cloud work that never touched this machine shows up. |
 | `tl autostart` / `schedule` | Capture at login (no admin — Startup folder on Windows; launchd/cron elsewhere) + nightly synthesis. |
 
 **Agent-native.** Any AI agent — local or in the cloud — writes itself into your journal with one POST. See [`integrations/`](integrations/) for the documented report contract, a Python/JS SDK (`throughlog.agent_sdk`), and a drop-in **Claude Code hook**: "add one hook and Claude Code writes itself into your work journal," trust-classified and attributed to the right project.

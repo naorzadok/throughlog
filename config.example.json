@@ -68,10 +68,5 @@
   "report": {
     "slack_webhook": "",
     "github_token": ""
-  },
-  "integrations": {
-    "github": {
-      "token": ""
-    }
   }
 }

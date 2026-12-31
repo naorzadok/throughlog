@@ -73,7 +73,7 @@ STAGE_0["synthesis"].update(entry_max_tokens=4000, run_window_days=3, catch_up_d
 STAGE_1 = copy.deepcopy(STAGE_0)
 for _key in ("capture_diffs", "clipboard_preview", "clipboard_preview_chars"):
     del STAGE_1["privacy"][_key]
-del STAGE_1["relay"], STAGE_1["sync"]
+del STAGE_1["relay"], STAGE_1["sync"], STAGE_1["integrations"]
 STAGE_1["retention"]["auto_delete_agreed"] = ""
 
 # The first public release, before the privacy, capture and batching settings existed.
@@ -94,7 +94,7 @@ FIRST_RELEASE = {
 
 RAISED = ["llm.model_fallback", "llm.reasoning_effort", "synthesis.entry_max_tokens"]
 REMOVED = ("relay", "sync", "privacy.capture_diffs", "privacy.clipboard_preview",
-           "privacy.clipboard_preview_chars")
+           "privacy.clipboard_preview_chars", "integrations.github")
 
 
 def names(config) -> list[str]:

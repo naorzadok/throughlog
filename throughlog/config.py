@@ -322,6 +322,7 @@ _REMOVED_SETTINGS = (
     ("privacy", "capture_diffs"), ("privacy", "clipboard_preview"),
     ("privacy", "clipboard_preview_chars"),
     ("capture", "enable_clipboard"), ("capture", "clipboard_check_interval_sec"),
+    ("integrations", "github"),
 )
 
 

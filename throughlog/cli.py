@@ -1377,40 +1377,6 @@ def cmd_ask(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_pull(args: argparse.Namespace) -> int:
-    """Pull tracked remote accounts (GitHub) into the thin-log via the bus/gate."""
-    import os
-    from throughlog import config as cfgmod
-    from throughlog.bus import EventBus
-    from throughlog.sources import github_pull
-
-    cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
-    projects = load_projects()
-    token = (args.token or os.environ.get("GITHUB_TOKEN")
-             or cfg.get("integrations", {}).get("github", {}).get("token"))
-    if not token:
-        print("[tl] no GitHub token — set --token, $GITHUB_TOKEN, or "
-              "integrations.github.token in config.json.")
-        return 1
-
-    remotes = github_pull.tracked_remotes(projects)
-    pullable = [r for r in remotes if github_pull.owner_repo(r)]
-    if not pullable:
-        print("[tl] no GitHub remotes in projects.json signals.git_remotes — nothing to pull.")
-        return 0
-
-    ddir = cfgmod.data_dir(cfg)
-    bus = EventBus(ddir / "events", cfgmod.build_allowlist(cfg, projects),
-                   store=store.Database(ddir / store.DB_NAME))
-    print(f"[tl] pulling {len(pullable)} GitHub repo(s){' (watch)' if args.watch else ''}…")
-    try:
-        n = github_pull.pull_github_live(bus, token=token, projects=projects,
-                                         once=not args.watch, interval_sec=args.interval)
-    finally:
-        bus.close()
-    print(f"[tl] pulled {n} event(s). {bus.stats()}")
-    return 0
-
 
 def cmd_capture(args: argparse.Namespace) -> int:
     """Run the live capture supervisor until Ctrl+C."""
@@ -2154,16 +2120,6 @@ def build_parser() -> argparse.ArgumentParser:
     ak.add_argument("--show-sources", action="store_true",
                     help="print which journal sections were used")
     ak.set_defaults(func=cmd_ask)
-
-    pl = sub.add_parser("pull",
-                        help="pull tracked GitHub repos (commits/PRs/CI) into the thin-log")
-    pl.add_argument("--github", action="store_true", help="pull from GitHub (default)")
-    pl.add_argument("--token", metavar="TOKEN",
-                    help="GitHub token (else $GITHUB_TOKEN / integrations.github.token)")
-    pl.add_argument("--watch", action="store_true", help="keep polling instead of one pass")
-    pl.add_argument("--interval", type=float, default=300.0, metavar="SEC",
-                    help="poll interval when --watch (default 300s)")
-    pl.set_defaults(func=cmd_pull)
 
     cap = sub.add_parser("capture", help="run the live capture supervisor (Ctrl+C to stop)")
     _accept_removed_flags(cap)

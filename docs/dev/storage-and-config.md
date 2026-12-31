@@ -83,7 +83,7 @@ Per-project extras: `signals.entry_extract` (optional list) tunes what the entry
 
 ## `config.json`
 
-Gitignored; copy from `config.example.json`. Settings of removed features (`capture_diffs`, `clipboard_preview*`, `enable_clipboard`, relay/sync blocks) are ignored and named once, never errors. Several product defaults live in `config.example.json` while the dataclass/function default is off, so library callers and tests stay byte-identical.
+Gitignored; copy from `config.example.json`. Settings of removed features (`capture_diffs`, `clipboard_preview*`, `enable_clipboard`, relay/sync blocks, `integrations.github`) are ignored and named once, never errors. Several product defaults live in `config.example.json` while the dataclass/function default is off, so library callers and tests stay byte-identical.
 
 The dashboard writes through `appconfig.py` only: guarded, atomic, known keys only, one `update_*` per section, enums validated server-side.
 
