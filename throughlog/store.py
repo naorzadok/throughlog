@@ -1284,6 +1284,12 @@ class Database:
         want = set(marks)
         return want & {bytes(r[0]) for r in self._rows(f"SELECT id FROM {table}")}
 
+    def save_days(self, marks: Iterable[bytes]) -> dict[bytes, str]:
+        """The day each of these saves is counted under, for those that are counted."""
+        want = set(marks)
+        return {bytes(mark): day for mark, day in self._rows("SELECT id, day FROM save_ids")
+                if mark in want}
+
     def is_imported(self, day: str) -> bool:
         """Whether the day's old file was imported here and checked."""
         return bool(self._rows("SELECT 1 FROM save_ids WHERE id = ?", (_imported_mark(day),)))

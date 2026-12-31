@@ -611,9 +611,60 @@ class WholeEvent(OnlyGoodCopy):
             self.assertEqual(self.one(result, "20260625").differences["clashes"], clashes)
             self.assertEqual(other in importer.old_files(self.setup()).days, not clashes)
 
+    def test_a_save_counted_for_another_one_is_named(self) -> None:
+        there = save(1, 0)
+        for case, ev in (("path", save(1, 0, "~/work/throughlog/other.py")),
+                         ("time", save(1, 3000)),
+                         ("near", save(1, 3)),
+                         ("action", {**there, "payload": {**there["payload"],
+                                                          "action": "deleted"}}),
+                         ("folder", save(1, 0, REPO + "/build/a.o", generated=True))):
+            with self.subTest(case):
+                self.stored([there])
+                self.day_file([ev, focus(3, 20)])
+                seen = self.one(importer.preview(self.setup()))
+                result = self.run_import()
+                day = self.one(result)
+                self.assertEqual(seen, day)
+                self.assertEqual((day.problem, day.new, day.known, day.differences["clashes"],
+                                  day.differences["saves"], day.clash_lines),
+                                 ("", 1, 0, 1, 0, [1]))
+                self.assertIn(f"{DAY}: line 1 ",
+                              "\n".join(importer.sentences(result, done=True)))
+                self.assertIn("one id", importer.old_files(self.setup()).kept[self.file.name])
+                self.start_again()
+
+    def test_a_save_in_two_day_files_is_named_unless_it_is_the_same(self) -> None:
+        other = self.events_dir / "20260625.jsonl"
+        for ev, clashes in ((save(1, 0), 0), (save(1, 86400), 1)):
+            with self.subTest(clashes):
+                self.day_file([save(1, 0), save(2, 5)])
+                other.write_text(json.dumps(captured([ev])[0]) + "\n", "utf-8")
+                result = self.run_import()
+                self.assertEqual(self.one(result).clash_lines, [])
+                self.assertEqual(self.one(result, "20260625").clash_lines, [1] * clashes)
+                self.assertEqual(self.one(result, "20260625").known, 1 - clashes)
+                self.start_again()
+
+    def test_a_save_that_is_counted_is_no_clash(self) -> None:
+        events = [save(1, 0), save(2, 5), save(3, 3000), save(4, 9, "~/work/throughlog/b.py"),
+                  save(5, 7, REPO + "/build/a.o", generated=True), save(6, 9000)]
+        self.stored(events[:4])
+        self.day_file(events)
+        day = self.one(self.run_import())
+        self.assertEqual((day.problem, day.known, day.new, day.clash_lines), ("", 4, 2, []))
+        (self.dir / store.IMPORT_RECORD).unlink()
+        self.assertEqual(self.one(self.run_import()).known, 6)
+        self.assertEqual(importer.old_files(self.setup()).days, [self.file])
+
+    def start_again(self) -> None:
+        for p in [*self.dir.glob("throughlog.db*"), *self.dir.rglob("import_record.json")]:
+            p.unlink()
+
     def test_a_wrong_record_fails_the_day_at_the_import(self) -> None:
-        self.day_file([window(1, 0, "throughlog one"), focus(2, 5)])
-        self.stored([{**window(1, 0, "throughlog one"), "payload": {}}])
+        one = window(1, 0, "throughlog one")        # one receipt time: an earlier one would win
+        self.day_file([one, focus(2, 5)])
+        self.stored([{**one, "payload": {}}])
         self.assertIn("different", self.one(self.run_import()).problem)
         with store.Captured(self.events_dir) as captured_days:
             self.assertIsNone(captured_days.imported(DAY))

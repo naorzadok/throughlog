@@ -332,6 +332,57 @@ def _compare_elsewhere(db: Database, ready: _Prepared, what: list[str]) -> None:
             ready.clashes.add(i)
 
 
+def _compare_saves(db: Database, ready: _Prepared, what: list[str],
+                   before: store.DayRows) -> None:
+    """A save whose id was already counted must be one the database counts, or it clashes.
+    ``before`` is the day as it was without this file.
+
+    Only counts, times and actions are kept of a save, and the last one of a file whole. So a
+    different save of the same file, with the same action and within a stretch of others,
+    cannot be told from the one that was counted."""
+    at = [i for i, fate in enumerate(what)
+          if fate == "known" and store.is_countable_save(ready.lines[i].event)
+          and store.summary_of(ready.lines[i].event) is None]
+    if not at:
+        return
+    counted = db.save_days(ready.lines[i].mark for i in at)
+    today = ready.result.day
+    rows = {today: before}
+    left: dict[tuple[str, str], list[list[Any]]] = {}       # what no line has claimed yet
+    for i in at:
+        mark, ev, _ = ready.lines[i]
+        day = counted.get(mark, today)
+        if day not in rows:
+            rows[day] = db.day_rows(day)
+        folder = store.folder_of(ev)
+        if folder is not None:
+            row = rows[day].folders.get(folder)
+            spans = [] if row is None else [[row.first, row.last, {"": row.saves}]]
+            span = [ev["ts_wall"], ev["ts_wall"], {"": 1}]
+        else:
+            row = rows[day].files.get(store._text(ev["payload"]["path"]))
+            if row is not None and (row.last is None or row.spans is None
+                                    or sum(map(store._saves_in, row.spans)) != row.saves):
+                if day != today:
+                    raise CheckFailed(store.DAMAGED_DAY)
+                continue                # its times are lost; ``_file_is_held`` keeps the file
+            spans, span = row.spans if row else [], store.save_span(ev)
+            if row and ev.get("event_id") and row.last.get("event_id") == ev["event_id"] and \
+                    not (_at(row.last.get("ts_wall")) == _at(ev["ts_wall"])
+                         and _is_held(ready, i, row.last)):
+                ready.clashes.add(i)
+                continue
+        key = (day, folder if folder is not None else "\0" + ev["payload"]["path"])
+        free = left.setdefault(key, [[s, e, dict(a)] for s, e, a in spans])
+        action = next(iter(span[2]))
+        for stretch in free:
+            if store._covers(stretch, span) and stretch[2].get(action, 0) > 0:
+                stretch[2][action] -= 1
+                break
+        else:
+            ready.clashes.add(i)
+
+
 def verify(ready: _Prepared, done: ImportedDay) -> None:
     """Compare what the file held with what the database gives back: every event whole
     (``_is_held``), and every record of a file or folder with what its saves add up to.
@@ -556,7 +607,7 @@ def _ask_deleted(setup: Setup) -> set[str]:
         return set(purged.days(setup.journal))
     except purged.Unknown as exc:
         raise Refused(f"{exc}. Without it, days you deleted could come back, so nothing "
-                      "was imported.") from exc
+                      "was done.") from exc
 
 
 def _check_setup(setup: Setup) -> None:
@@ -571,10 +622,11 @@ def _fate_counts(ready: _Prepared, what: Iterable[str]) -> None:
     result = ready.result
     files, folders = set(), set()
     for i, ((_, ev, _), fate) in enumerate(zip(ready.lines, what)):
-        if i in ready.clashes and fate in ("again", "elsewhere"):
+        if i in ready.clashes and fate in ("again", "elsewhere", "known"):
             result.differences["clashes"] += 1
             result.clash_lines.append(ready.wholes[i].number)
-        elif fate == "new":
+            continue
+        if fate == "new":
             result.new += 1
         elif fate == "known":
             result.known += 1
@@ -641,6 +693,7 @@ def _foresee(db: Database | None, ready: _Prepared) -> list[str]:
             what[at] = fate
     if db is not None:
         _compare_elsewhere(db, ready, what)
+        _compare_saves(db, ready, what, rows)
     _fate_counts(ready, what)
     return what
 
@@ -790,6 +843,7 @@ def _one_day(setup: Setup, db: Database, path: Path, record: dict[str, Any],
         def check(done: ImportedDay) -> None:
             verify(ready, done)
             _compare_elsewhere(db, ready, done.what)
+            _compare_saves(db, ready, done.what, done.before)
             # Deleting a day may have begun while its file was read.
             if day in _ask_deleted(setup):
                 raise CheckFailed("the day was deleted in the meantime")
