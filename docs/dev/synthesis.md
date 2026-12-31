@@ -16,6 +16,7 @@ Three further model uses sit **outside** the pipeline: `tl ask`, the period summ
 - Phase 1: attribution becomes `method="needs_review"` and the project stays unassigned.
 - Phase 2: `archive.md` is still written, from event data alone and *first*. Overview, entries, daily and executive summary fall back to deterministic concatenation.
 - A period summary falls back to a concat of the period's per-project sections; init enrichment falls back to the deterministic project entry.
+- All three writers of a period summary (the run, catch-up, `tl summarize`) go through `refresh_period_summary`: a raw list never replaces a summary a model wrote, and the period goes into `.catch_up.json` as owed. `daily.md` has each day once: a later run replaces the paragraphs of its own projects. An overview reply with no overview in it keeps the old one.
 
 ## Event model (`throughlog/schema.py`)
 
@@ -54,7 +55,7 @@ The tray's *Synthesize now*, the dashboard button and `nightly.py` all start run
 
 A bounded window never goes back, so a day missed while the machine was off stayed missed. After a **bare** `tl synthesize` (never with `--events/--replay/--date/--redo/--all/--days`), `catchup.run` revisits up to `synthesis.catch_up_days` (3; `0` = off, junk = 3) older days that are owed an entry, newest first.
 
-- **A caught-up day writes only its own records** (`entries_only`): archive section, entry, shape and status, never the overview, `daily.md` or the executive summary. Otherwise old work reads as the current state. Affected period summaries are rebuilt once, and an existing one is replaced only by a successful model reply.
+- **A caught-up day writes only its own records** (`entries_only`): archive section, entry, shape and status, never the overview, `daily.md` or the executive summary. Otherwise old work reads as the current state. Affected period summaries are rebuilt once.
 - **It stops asking after two failures in a row** and still saves the remaining days as facts. It can never fail the main run. State: `journal/.catch_up.json`.
 - **`journal/day_status.json` holds what happened, not what was attempted**: only written or failed, with `pending`/`outdated` derived on read. A run whose model calls failed must not say "done"; the exit code stays 0. A record with a `database` and no `status` is left by a run that was killed: the day is owed, and clean-up keeps it.
 - **A failed retry never replaces prose with a raw list** (`synthesize._keep_written_prose`). The events are in the archive anyway, and the day stays failed so it is retried.

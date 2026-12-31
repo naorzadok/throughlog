@@ -1541,10 +1541,13 @@ def synthesize_project(project: dict[str, Any], events: list[NormalizedEvent],
         llm_calls += 1
         if DAILY_SEP in raw:
             head, tail = raw.split(DAILY_SEP, 1)
-            overview_md = head.strip() + "\n"
             daily_paragraph = tail.strip()
         else:
-            overview_md = raw.strip() + "\n"
+            head = raw
+        if head.strip():
+            overview_md = head.strip() + "\n"
+        else:
+            error = "the overview reply held no overview, so the earlier one was kept"
     except LLMError as exc:
         error = f"overview LLM failed: {exc}"
 
@@ -1591,17 +1594,39 @@ def synthesize_exec_summary(paragraphs: dict[str, str], day: str,
 def _prepend_daily(journal_dir: Path, today: str, paragraphs: dict[str, str]) -> None:
     if not paragraphs:
         return
+    daily_path = journal_dir / "daily.md"
+    existing = daily_path.read_text(encoding="utf-8") if daily_path.exists() else ""
+    # A second run on the same day replaces what the first one said of its projects. A
+    # project only the first run had keeps its paragraph.
+    said, rest = dict(paragraphs), []
+    for part in re.split(r"(?m)^(?=## \d{4}-\d\d-\d\d[ \t]*$)", existing):
+        if part.split("\n", 1)[0].strip() != f"## {today}":
+            rest.append(part)
+            continue
+        for pid, para in _daily_paragraphs(journal_dir, part).items():
+            said.setdefault(pid, para)
     lines = [f"## {today}", ""]
-    for pid, para in paragraphs.items():
+    for pid, para in said.items():
         lines.append(f"**{pid}** — {para}")
         lines.append("")
     lines.append("---")
     lines.append("")
-    section = "\n".join(lines)
+    daily_path.write_text("\n".join(lines) + "".join(rest), encoding="utf-8")
 
-    daily_path = journal_dir / "daily.md"
-    existing = daily_path.read_text(encoding="utf-8") if daily_path.exists() else ""
-    daily_path.write_text(section + existing, encoding="utf-8")
+
+def _daily_paragraphs(journal_dir: Path, section: str) -> dict[str, str]:
+    """``{project: text}`` of one day in ``daily.md``. Bold text at the start of a line
+    begins a project only when the journal has a folder for it."""
+    found: dict[str, str] = {}
+    pid = ""
+    for line in re.sub(r"\n---\s*\Z", "\n", section).splitlines()[1:]:
+        start = re.match(r"\*\*(.+?)\*\* — ?(.*)", line)
+        if start and (journal_dir / f"project_{start[1]}").is_dir():
+            pid = start[1]
+            found[pid] = start[2]
+        elif pid:
+            found[pid] += "\n" + line
+    return {p: text.strip() for p, text in found.items()}
 
 
 def _write_exec_summary(journal_dir: Path, today: str, body: str) -> None:
@@ -1708,6 +1733,40 @@ def _write_period_summary(journal_dir: Path, period_key: str, period: str, body:
     heading = "Weekly summary" if period == "week" else "Monthly summary"
     doc = f"# {heading} — {period_key}\n\n{body.rstrip()}\n"
     (sdir / f"{period_key}.md").write_text(doc, encoding="utf-8")
+
+
+# A summary no model wrote: right under its title come a project's dated sections.
+_RAW_SUMMARY = re.compile(r"\A(?:# [^\n]*\n+)?## [^\n]+\n---\n## \d{4}-\d\d-\d\d")
+
+
+def _has_written_summary(path: Path) -> bool:
+    try:
+        return path.exists() and not _RAW_SUMMARY.match(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return True                      # not known to be a raw list, so not replaced by one
+
+
+@dataclass
+class PeriodResult:
+    body: str                            # "" when the period has no activity
+    error: str | None = None
+    kept: bool = False                   # an earlier summary stands, nothing was written
+    owed: bool = False                   # a model still has to write it
+
+
+def refresh_period_summary(journal_dir: Path, period_key: str, period: str, *, client: Any,
+                           projects: list[dict[str, Any]] | None) -> PeriodResult:
+    """Write one period's summary. One a model wrote is replaced only by another; a raw list
+    in its place would be a loss no later run repairs, because nothing would look undone."""
+    body, error = summarize_period(journal_dir, period_key, period, client=client,
+                                   projects=projects)
+    if not body:
+        return PeriodResult("", error)
+    raw = client is None or bool(error) or bool(_RAW_SUMMARY.match(body))
+    kept = raw and _has_written_summary(journal_dir / "summaries" / f"{period_key}.md")
+    if not kept:
+        _write_period_summary(journal_dir, period_key, period, body)
+    return PeriodResult(body, error, kept, owed=bool(error) or kept)
 
 
 # --------------------------------------------------------------------------- #
@@ -2388,14 +2447,18 @@ def run(events: list[Any], projects: list[dict[str, Any]], *, journal_dir: str |
         gran = "week" if options.summary_cadence == "weekly" else "month"
         run_dates = {_date_key(e.ts_wall) for evlist in groups.values() for e in evlist}
         errs: list[str] = []
+        from throughlog import catchup               # it imports this module
         for pk in sorted({_period_key(d, gran) for d in run_dates}):
-            sbody, serr = summarize_period(journal_dir, pk, gran, client=client,
-                                           projects=projects)
-            if sbody:
-                _write_period_summary(journal_dir, pk, gran, sbody)
+            got = refresh_period_summary(journal_dir, pk, gran, client=client,
+                                         projects=projects)
+            try:
+                catchup.note_period(journal_dir, pk, gran, owed=got.owed)
+            except OSError as exc:
+                errs.append(f"period summary ({pk}): not noted for a later run: {exc}")
+            if got.body and not got.kept:
                 result.summaries.append(pk)
-            if serr:
-                errs.append(serr)
+            if got.error:
+                errs.append(got.error)
         result.summary_error = "; ".join(errs) if errs else None
         result.problems.extend(errs)
     return result

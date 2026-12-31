@@ -221,21 +221,34 @@ def _add_period(periods: dict[str, str], day: str, options: Any) -> None:
         periods[synthesize._period_key(day, gran)] = gran
 
 
+def note_period(journal_dir: Path, period_key: str, period: str, *, owed: bool) -> None:
+    """Remember a summary that a model still has to write, or that it now has."""
+    periods = _owed_periods(journal_dir)
+    if owed != (period_key in periods):
+        if owed:
+            periods[period_key] = period
+        else:
+            del periods[period_key]
+        _save_periods(journal_dir, periods)
+
+
+def has_owed_periods(journal_dir: Path) -> bool:
+    return bool(_owed_periods(journal_dir))
+
+
 def _rebuild(journal_dir: Path, periods: dict[str, str], client: Any, has_model: bool,
              report: Report, projects: list[dict[str, Any]] | None) -> None:
     """Rebuild each owed summary once. A summary already there is replaced only by one the
     model wrote; until then it stays owed."""
     for pk, gran in sorted(periods.items()):
-        exists = (journal_dir / "summaries" / f"{pk}.md").exists()
-        if client is None and (exists or has_model):
+        if client is None and has_model:
             continue
-        body, err = synthesize.summarize_period(journal_dir, pk, gran, client=client,
+        got = synthesize.refresh_period_summary(journal_dir, pk, gran, client=client,
                                                 projects=projects)
-        if err:
-            report.problems.append(err)
-        if body and not (err and exists):
-            synthesize._write_period_summary(journal_dir, pk, gran, body)
+        if got.error:
+            report.problems.append(got.error)
+        if got.body and not got.kept:
             report.summaries.append(pk)
-        if not err:
+        if not got.owed:
             del periods[pk]
     _save_periods(journal_dir, periods)

@@ -340,7 +340,7 @@ def _catch_up(cfg: dict[str, Any], ddir: Path, projects: list[dict[str, Any]],
     ran = {p.stem for p in done}
     files = {p.stem: p for p in store.captured_days(data_dir(cfg) / "events")
              if p.stem not in ran and len(p.stem) == 8 and p.stem.isdigit()}
-    if not files:
+    if not files and not catchup.has_owed_periods(journal_dir):
         return
 
     def run_day(path: Path, sizes: dict[str, int], day_client: Any) -> synthesize.SynthesisRun:
@@ -660,14 +660,18 @@ def cmd_summarize(args: argparse.Namespace) -> int:
     period_key = synthesize._period_key(anchor, period)
     client = build_client(cfg, enable=not args.no_llm)
 
-    body, err = synthesize.summarize_period(journal_dir, period_key, period, client=client,
+    got = synthesize.refresh_period_summary(journal_dir, period_key, period, client=client,
                                             projects=cfgmod.registered_projects())
-    if not body:
+    if not got.body:
         print(f"[tl] no activity recorded for {period} {period_key} under {journal_dir}.")
         return 0
-    synthesize._write_period_summary(journal_dir, period_key, period, body)
-    if err:
-        print(f"[tl] {err}")
+    catchup.note_period(journal_dir, period_key, period, owed=got.owed)
+    if got.error:
+        print(f"[tl] {got.error}")
+    if got.kept:
+        print(f"[tl] kept {journal_dir / 'summaries' / (period_key + '.md')} as it was: only "
+              "a model's text replaces it. A later run with a working model writes it again.")
+        return 0
     print(f"[tl] wrote {journal_dir / 'summaries' / (period_key + '.md')} "
           f"(llm={'on' if client else 'off'}).")
     return 0
