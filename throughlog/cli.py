@@ -997,11 +997,20 @@ def cmd_import(args: argparse.Namespace) -> int:
 
 def _import_export(setup: Any, args: argparse.Namespace) -> int:
     from throughlog import importer
-    written = importer.export(setup, Path(args.export))
-    print(f"[tl] {len(written)} days written to {args.export}. To go back to an older version, "
-          "copy the days that data/events does not have into it. ThroughLog does not remove "
-          "old window titles from this copy or delete it: that is up to you.")
-    return 0
+    done = importer.export(setup, Path(args.export))
+    print(f"[tl] {len(done.written)} days written to {args.export}. To go back to an older "
+          "version, quit ThroughLog and put these files in data/events in place of the ones "
+          "with the same name. Keep the old ones aside.")
+    print("[tl] A day not written is complete in data/events already, unless it is named here. "
+          "What is recorded from now on is not in this copy, so quit ThroughLog before the "
+          "export you use. ThroughLog does not remove old window titles from the copy or delete "
+          "it: that is up to you.")
+    if done.left_out:
+        print(f"[tl] Left out, because you deleted them: "
+              f"{', '.join(_label(d) for d in done.left_out)}.")
+    for problem in done.problems:
+        print(f"[tl] {problem}")
+    return 1 if done.problems else 0
 
 
 def _import_purged_days(setup: Any, args: argparse.Namespace) -> int:
@@ -2055,7 +2064,8 @@ def build_parser() -> argparse.ArgumentParser:
     what = im.add_mutually_exclusive_group()
     what.add_argument("--preview", action="store_true", help="only show it, write nothing")
     what.add_argument("--export", metavar="FOLDER",
-                      help="go back: write the days recorded since the import as day files")
+                      help="go back: write complete day files, from the database and the old "
+                           "files together, to put in place of those in data/events")
     what.add_argument("--purged-days", action="store_true",
                       help="list journal days whose events an older version deleted, and ask")
     what.add_argument("--old-files", action="store_true",

@@ -7,9 +7,12 @@ import contextlib
 import json
 import shutil
 import sqlite3
+import tempfile
 import time
 import unittest
+from collections import Counter
 from datetime import date, datetime
+from pathlib import Path
 from unittest import mock
 
 from tests.test_database import DAY, REPO, at, focus, save
@@ -326,6 +329,7 @@ class CopiedBack(Faults):
         self.day_file(self.sample())
         self.run_import(now=datetime.fromisoformat(at(0)))
         before = plain(self.read()[0])
+        self.file.unlink()                      # a whole one would not be written again
         out = self.dir / "back"
         importer.export(self.setup(), out)
         shutil.copyfile(out / self.file.name, self.file)
@@ -386,6 +390,439 @@ class CopiedBack(Faults):
         with store.Captured(self.events_dir) as captured:
             captured.read(self.file)
             self.assertIn("counts", captured.problem)
+
+
+class GoingBack(Faults):
+    """An export is judged from outside: the written files in place of the old ones must give
+    an empty store everything the old files and the database held together."""
+
+    def day_of(self, day: str, events: list[dict], extra: str = "") -> Path:
+        path = self.events_dir / f"{day}.jsonl"
+        path.write_text("".join(json.dumps(e) + "\n" for e in captured(events)) + extra, "utf-8")
+        return path
+
+    def back(self, everything: list[dict], *, written: list[str], name: str = "back",
+             **kw) -> importer.Exported:
+        """Export, start again from the files alone, and compare with all that was captured."""
+        before = ({p.name: p.read_bytes() for p in self.events_dir.iterdir()}, self.dump())
+        done = importer.export(self.setup(**kw), self.dir / name)
+        self.assertEqual(({p.name: p.read_bytes() for p in self.events_dir.iterdir()},
+                          self.dump()), before)
+        self.assertEqual([p.stem for p in done.written], written)
+        with tempfile.TemporaryDirectory() as tmp:
+            new = importer.Setup(Path(tmp), Path(tmp) / "journal", PROJECTS)
+            shutil.copytree(self.events_dir, new.events)
+            new.journal.mkdir()
+            for p in done.written:
+                shutil.copy(p, new.events)
+            self.assertEqual(importer.run(new).failed, [])
+            with store.open_reader(new.database) as db:
+                ids = {e["event_id"] for e in db.events()}
+                saves: Counter[str] = Counter()
+                for day in db.days():
+                    rows = db.day_rows(day)
+                    saves.update({p: r.saves for p, r in rows.files.items()})
+                    saves.update({f: r.saves for f, r in rows.folders.items()})
+        wanted: Counter[str] = Counter()
+        for ev in {e["event_id"]: e for e in captured(everything)
+                   if e["type"] == "FILE_CHANGE"}.values():
+            folder = store.folder_of(ev)
+            wanted[ev["payload"]["path"] if folder is None else folder] += 1
+        self.assertEqual(saves, wanted)
+        self.assertEqual(ids, {e["event_id"] for e in everything if e["type"] != "FILE_CHANGE"})
+        return done
+
+    def lines(self, done: importer.Exported, day: str = DAY) -> list[dict]:
+        return store.read_day(next(p for p in done.written if p.stem == day))[0]
+
+    def fail_at(self, day: str = DAY) -> None:
+        """An import in which this day does not pass its check."""
+        real = importer.verify
+
+        def check(ready, done) -> None:
+            if ready.result.day == day:
+                raise importer.CheckFailed("made to fail")
+            real(ready, done)
+        with mock.patch.object(importer, "verify", check):
+            self.assertEqual([d.day for d in self.run_import().failed], [day])
+
+    def test_a_day_split_between_file_and_database(self) -> None:
+        morning, noon = [focus(1), focus(2, 5)], [focus(3, 9000)]
+        self.day_file(morning)
+        self.stored(noon)
+        self.assertEqual(self.back(morning + noon, written=[DAY]).problems, [])
+
+    def test_an_import_that_stopped_midway(self) -> None:
+        first = [focus(11, -4 * 86400), save(12, -4 * 86400 + 5)]
+        self.day_of(OTHER, first)
+        self.run_import()
+        second, noon = self.sample(), [focus(3, 9000), save(7, 65), save(8, 9000)]
+        self.day_file(second)
+        self.stored(noon)
+        self.assertEqual(self.back(first + second + noon, written=[DAY]).problems, [])
+
+    def test_today_is_like_any_other_day(self) -> None:
+        now = datetime.now().astimezone().replace(hour=12)
+        stamp = lambda ev, h: {**ev, "ts_wall": now.replace(hour=h).isoformat()}
+        morning, noon = [stamp(focus(1), 8), stamp(save(2), 9)], [stamp(focus(3), 11)]
+        day = now.strftime("%Y%m%d")
+        self.day_of(day, morning)
+        self.stored(noon)
+        self.assertEqual(self.back(morning + noon, written=[day]).problems, [])
+
+    def test_a_failed_day_with_other_saves_in_the_database(self) -> None:
+        old = [focus(1), save(1, 10), save(2, 20), save(3, 30),
+               save(4, 40, f"{REPO}/build/a.o", generated=True)]
+        new = [save(5, 15), save(6, 45, f"{REPO}/build/b.o", generated=True)]
+        self.day_file(old)
+        self.stored(new)
+        self.fail_at()
+        self.assertEqual(self.back(old + new, written=[DAY]).problems, [])
+
+    def test_a_clash_writes_both_events_and_names_the_day(self) -> None:
+        one, other = window(1, 0, "throughlog one"), window(1, 7, "throughlog other")
+        for n, held in enumerate(("in the file twice", "in the database", "failed")):
+            with self.subTest(held):
+                if n:
+                    self.start_over()
+                    self.stored([other])
+                self.day_file([one, focus(2, 5)] + ([] if n else [other]))
+                if n == 0:
+                    self.run_import()
+                elif n == 2:
+                    self.fail_at()
+                done = self.back([one, focus(2, 5)], written=[DAY], name=f"back{n}")
+                self.assertEqual({e["payload"]["anchor"] for e in self.lines(done)
+                                  if e["event_id"] == "focus-1"},
+                                 {"throughlog one", "throughlog other"})
+                self.assertEqual(len(done.problems), 1)
+                self.assertIn("2026-06-24", done.problems[0])
+
+    def start_over(self) -> None:
+        for p in [*self.dir.glob("throughlog.db*"), *self.dir.rglob("import_record.json")]:
+            p.unlink()
+
+    def test_a_clash_with_another_day(self) -> None:
+        self.day_of(OTHER, [window(1, -4 * 86400, "throughlog one")])
+        self.day_file([window(1, 0, "throughlog other")])
+        self.run_import()
+        done = importer.export(self.setup(), self.dir / "back")
+        self.assertEqual([p.stem for p in done.written], [DAY])
+        self.assertEqual(self.lines(done)[0]["payload"]["anchor"], "throughlog other")
+        self.assertIn("2026-06-24", "".join(done.problems))
+
+    def test_a_save_with_the_id_of_another_one_is_counted_and_named(self) -> None:
+        self.day_file([save(1, 10), save(1, 20, f"{REPO}/other.py"), save(2, 9000)])
+        self.run_import()
+        done = importer.export(self.setup(), self.dir / "back")
+        self.assertEqual(sorted((e["payload"]["path"].rsplit("/")[-1], e["payload"]["saves"])
+                                for e in self.lines(done)),
+                         [("app.py", 1), ("app.py", 1), ("other.py", 1)])
+        self.assertEqual(len(done.problems), 1)
+
+    def test_a_failed_day_whose_file_was_deleted_is_named(self) -> None:
+        self.day_file([focus(1), focus(2, 5)])
+        self.stored([focus(3, 9)])
+        self.fail_at()
+        self.file.unlink()
+        for n in range(2):                      # another import does not forget it
+            done = self.back([focus(3, 9)], written=[DAY], name=f"back{n}")
+            self.assertEqual(len(done.problems), 1)
+            self.assertIn("2026-06-24 is not complete", done.problems[0])
+            self.run_import()
+
+    def test_a_file_deleted_before_any_import_is_named(self) -> None:
+        self.stored([focus(3, 9)])
+        self.assertIn("2026-06-24 is not complete",
+                      "".join(self.back([focus(3, 9)], written=[DAY]).problems))
+
+    def test_a_day_that_never_had_an_old_file_is_not_suspicious(self) -> None:
+        early = [focus(11, -4 * 86400)]
+        self.day_of(OTHER, early)
+        self.run_import(now=datetime.fromisoformat(at(-4 * 86400)))
+        self.stored([focus(3, 9)])
+        self.assertEqual(self.back([*early, focus(3, 9)], written=[DAY]).problems, [])
+
+    def test_counted_saves_whose_record_is_missing_are_left_out_and_named(self) -> None:
+        other = save(2, 20, f"{REPO}/other.py")
+        built = [save(n, 30 + n, f"{REPO}/build/{n}.o", generated=True) for n in (3, 4, 5)]
+        rest = [save(1, 10), focus(1), focus(2, 50)]
+        self.day_file([save(1, 10), other, focus(1), *built])
+        self.run_import()
+        self.stored([focus(2, 50)])             # so the day has to be written
+        for n, (text, kept, files) in enumerate((
+                ("DELETE FROM file_days WHERE path LIKE '%other.py'", built, 1),
+                ("UPDATE folder_counts SET saves = 1", built[:1], 3),
+                ("DELETE FROM folder_counts", [], 4))):
+            self.sql(text)
+            done = self.back([*rest, *kept], written=[DAY], name=f"back{n}")
+            self.assertLeftOut(done, files)
+
+    def assertLeftOut(self, done: importer.Exported, files: int, day: str = "2026-06-24") -> None:
+        """One message, about saves that are gone, that says what to do with the old file."""
+        self.assertEqual(len(done.problems), 1, done.problems)
+        said = done.problems[0]
+        self.assertIn(f"{day}: saves of {files} file{'s' * (files != 1)} were counted before", said)
+        self.assertIn("forgotten or lost", said)
+        self.assertIn("take that file out of data/events", said)
+        self.assertNotIn("different event", said)
+
+    def forget_without_the_file(self, criteria: forget.Criteria) -> None:
+        aside = self.file.read_bytes()
+        self.file.unlink()
+        self.assertEqual(forget.apply_forget(self.events_dir, criteria).errors, [])
+        self.file.write_bytes(aside)
+
+    BUSY = [save(1, 0), save(2, 5), save(3, 9), save(4, 12, f"{REPO}/other.py"),
+            save(5, 14, f"{REPO}/other.py"),
+            *(save(n, 20 + n, f"{REPO}/build/{n}.o", generated=True) for n in (6, 7))]
+
+    def test_a_day_forgotten_while_its_file_was_away_stays_forgotten(self) -> None:
+        self.day_file([focus(1), *self.BUSY])
+        self.run_import()
+        self.forget_without_the_file(forget.Criteria(since=datetime.fromisoformat(at(-60))))
+        with self.db() as db:
+            self.assertEqual(db.days(), [])
+        done = self.back([], written=[DAY])
+        self.assertEqual(self.lines(done), [])
+        self.assertLeftOut(done, 4)
+
+    def test_so_do_the_saves_of_a_day_that_keeps_other_things(self) -> None:
+        self.day_file([focus(1), *self.BUSY])
+        self.run_import()
+        self.forget_without_the_file(forget.Criteria(texts=("app.py",)))
+        self.assertLeftOut(self.back([focus(1), *self.BUSY[3:]], written=[DAY]), 1)
+
+    def test_and_those_captured_live_and_never_imported(self) -> None:
+        self.day_file([focus(1), *self.BUSY, focus(9, 40)])
+        self.stored(self.BUSY)
+        self.forget_without_the_file(forget.Criteria(texts=("app.py",)))
+        done = importer.export(self.setup(), self.dir / "back")
+        self.assertFalse([e for e in self.lines(done) if "app.py" in json.dumps(e)])
+        self.assertLeftOut(done, 1)
+
+    def test_forgetting_with_the_old_file_there_leaves_nothing_to_say(self) -> None:
+        events = [focus(1), *self.BUSY]
+        for n, (criteria, left) in enumerate((
+                (forget.Criteria(since=datetime.fromisoformat(at(-60))), []),
+                (forget.Criteria(texts=("app.py",)), [focus(1), *self.BUSY[3:]]))):
+            with self.subTest(n):
+                self.day_file(events)
+                whole = self.file.read_bytes()
+                self.run_import()
+                forget.apply_forget(self.events_dir, criteria)
+                done = importer.export(self.setup(), self.dir / f"a{n}")
+                self.assertEqual(done.problems, [])
+                self.assertNotIn("app.py", "".join(p.read_text("utf-8") for p in done.written))
+                self.file.write_bytes(whole)            # and with an old copy put back
+                self.assertEqual(self.back(left, written=[DAY], name=f"b{n}").problems, [])
+                self.start_over()
+
+    def test_forgetting_some_saves_of_a_file_keeps_its_others(self) -> None:
+        early, late = [save(1, 0), save(2, 5)], [save(3, 9000), save(4, 9005)]
+        self.day_file([focus(1), *early, *late])
+        self.run_import()
+        self.forget_without_the_file(forget.Criteria(until=datetime.fromisoformat(at(60))))
+        self.assertLeftOut(self.back(late, written=[DAY]), 1)
+
+    def test_a_damaged_record_does_not_bring_forgotten_saves_back(self) -> None:
+        self.day_file([save(1, 0), save(2, 5), save(3, 9000)])
+        self.run_import()
+        self.forget_without_the_file(forget.Criteria(until=datetime.fromisoformat(at(60))))
+        self.sql("UPDATE file_days SET spans = '['")
+        done = importer.export(self.setup(), self.dir / "back")
+        self.assertEqual(self.lines(done), [])          # which one is left is not known
+        self.assertIn("forgotten or lost", "".join(done.problems))
+        self.assertIn("damaged", "".join(done.problems))
+
+    def test_saves_counted_under_a_day_since_forgotten_stay_away(self) -> None:
+        self.day_of(OTHER, [save(1, 10), save(2, 15, f"{REPO}/other.py")])
+        self.run_import()                               # both counted there
+        self.sql("DELETE FROM file_days WHERE path LIKE '%app.py'")
+        self.day_file([save(1, 10), save(2, 15, f"{REPO}/other.py"), focus(1)])
+        purged.mark(self.journal, OTHER, unassigned={}, sizes=(0, 0), projects=[])
+        (self.events_dir / f"{OTHER}.jsonl").unlink()
+        done = importer.export(self.setup(), self.dir / "back")
+        self.assertEqual([e["payload"].get("path", "").rsplit("/")[-1] for e in self.lines(done)],
+                         ["", "other.py"])
+        self.assertLeftOut(done, 1)
+
+    def test_a_save_proven_to_share_an_id_is_still_written(self) -> None:
+        self.stored([save(1, 0)])                       # the last one of its file, kept whole
+        self.day_file([save(1, 0, f"{REPO}/other.py"), save(1, 0)])
+        done = importer.export(self.setup(), self.dir / "back")
+        self.assertEqual(sorted((e["payload"]["path"].rsplit("/")[-1], e["payload"]["saves"])
+                                for e in self.lines(done)), [("app.py", 1), ("other.py", 1)])
+        self.assertIn("different event", "".join(done.problems))
+
+    def test_a_deleted_day_whose_old_file_is_still_there_is_named(self) -> None:
+        for n, held in enumerate((False, True)):
+            with self.subTest(held):
+                self.day_file([focus(1)])
+                self.run_import()
+                self.day_of(OTHER, [focus(11, -4 * 86400)])
+                if held:
+                    self.stored([focus(12, -4 * 86400)])
+                purged.mark(self.journal, OTHER, unassigned={}, sizes=(0, 0), projects=[])
+                done = importer.export(self.setup(), self.dir / f"back{n}")
+                self.assertEqual((done.written, done.left_out), ([], [OTHER] * held))
+                self.assertEqual(len(done.problems), 1)
+                for words in ("2026-06-20 was deleted", "still in data/events", "would show"):
+                    self.assertIn(words, done.problems[0])
+
+    def test_a_day_that_cannot_be_worked_out_does_not_stop_the_others(self) -> None:
+        self.stored([focus(11, -4 * 86400), focus(1)])
+        real = importer._written_together
+
+        def one_fails(db, setup, day, *rest):
+            if day == OTHER:
+                raise store.DamagedStore("made to fail")
+            return real(db, setup, day, *rest)
+        with mock.patch.object(importer, "_written_together", one_fails):
+            done = importer.export(self.setup(), self.dir / "back")
+        self.assertEqual([p.stem for p in done.written], [DAY])
+        self.assertIn("2026-06-20 could not be written", done.problems[0])
+
+    def test_what_only_a_deleted_file_had_is_named(self) -> None:
+        for extra in ("{broken\n", json.dumps(captured([window(1, 9, "throughlog x")])[0]) + "\n"):
+            with self.subTest(extra[:7]):
+                self.day_file([focus(1)], extra=extra)
+                self.run_import()
+                self.file.unlink()
+                done = importer.export(self.setup(), self.dir / f"back{len(extra)}")
+                self.assertEqual(len(done.problems), 1)
+                self.assertIn("only in its old file", done.problems[0])
+                self.start_over()
+
+    def test_forgotten_events_stay_away_and_so_do_deleted_days(self) -> None:
+        old, new = [window(1, 0, "throughlog early"), focus(2, 5), save(3, 6)], [focus(4, 9)]
+        self.day_file(old)
+        whole = self.file.read_bytes()
+        self.stored(old + new)
+        forget.apply_forget(self.events_dir, forget.Criteria(texts=("early",)))
+        self.file.write_bytes(whole)            # an old copy, put back by hand
+        gone = self.day_of(OTHER, [focus(11, -4 * 86400)])
+        self.stored([focus(12, -4 * 86400)])
+        purged.mark(self.journal, OTHER, unassigned={}, sizes=(0, 0), projects=[])
+        done = importer.export(self.setup(), self.dir / "out")
+        self.assertEqual(([p.stem for p in done.written], done.left_out), ([DAY], [OTHER]))
+        gone.unlink()
+        with self.db() as db, db.editing():
+            db.remove_day(OTHER)
+        self.assertEqual(self.back(old[1:] + new, written=[DAY]).problems, [])
+
+    def test_lines_nobody_can_read_are_named_by_number(self) -> None:
+        self.day_file([focus(1)], extra="{broken\n")
+        self.stored([focus(2, 5)])
+        done = self.back([focus(1), focus(2, 5)], written=[DAY])
+        self.assertEqual(len(done.problems), 1)
+        self.assertRegex(done.problems[0], r"2026-06-24.*line 2\b")
+
+    def test_a_file_that_cannot_be_opened_is_named(self) -> None:
+        self.day_file([focus(1)])
+        self.stored([focus(2, 5)])
+        self.day_of(OTHER, [focus(11, -4 * 86400)])
+        with mock.patch.object(importer, "_prepare", side_effect=PermissionError(13, "denied")):
+            done = importer.export(self.setup(), self.dir / "back")
+        self.assertEqual([p.stem for p in done.written], [DAY])
+        self.assertEqual(len(done.problems), 2)
+
+    def test_lines_from_the_old_file_pass_todays_rules(self) -> None:
+        old = [window(1, 0, "Holiday plans"), window(2, 5, f"throughlog {KEY}"),
+               focus(3, 6, type="CLIPBOARD", payload={"chars": 4}), no_id(focus(5, 8))]
+        self.day_file(old)
+        self.stored([focus(4, 9)])
+        done = importer.export(self.setup(), self.dir / "back")
+        text = done.written[0].read_text("utf-8")
+        self.assertEqual((done.problems, len(self.lines(done))), ([], 4))
+        for word in ("Holiday", KEY, "CLIPBOARD"):
+            self.assertNotIn(word, text)
+
+    def test_equal_events_without_an_id_are_all_there(self) -> None:
+        twin = no_id(focus(1, 5))
+        self.stored([twin])
+        self.day_file([twin, twin])
+        done = importer.export(self.setup(), self.dir / "back")
+        self.file.write_bytes(done.written[0].read_bytes())
+        self.assertEqual(self.one(self.run_import()).problem, "")
+        self.assertEqual(len(self.held()), 2)
+        self.start_over()
+        self.run_import()
+        self.assertEqual(len(self.held()), 2)
+
+    def test_the_fuller_record_of_a_command_wins(self) -> None:
+        def command(seconds: float) -> dict:
+            return focus(1, type="SHELL_COMMAND",
+                         payload={"command": "make", "duration_sec": seconds})
+        for n, (old, new) in enumerate(((5, 60), (60, 5))):
+            with self.subTest(n):
+                self.day_file([command(old)])
+                self.stored([command(new)])
+                done = importer.export(self.setup(), self.dir / f"back{n}")
+                self.assertEqual((done.problems, [e["payload"]["duration_sec"]
+                                                  for e in self.lines(done)]), ([], [60]))
+                self.start_over()
+
+    def test_a_damaged_record_is_made_up_for_from_the_file(self) -> None:
+        events = self.sample()
+        self.day_file(events)
+        self.run_import()
+        self.damage_event("focus-1")
+        self.damage_file()
+        self.assertEqual(self.back(events, written=[DAY]).problems, [])
+        self.append(*captured([focus(9, 9)]))
+        self.file.write_bytes(b"".join(self.file.read_bytes().splitlines(True)[2:]))
+        self.assertIn("damaged", "".join(importer.export(self.setup(), self.dir / "2").problems))
+
+    def test_a_save_counted_under_another_day_is_not_lost(self) -> None:
+        both = save(1, 10)
+        self.day_of(OTHER, [both])
+        self.run_import()                       # counted there
+        self.day_file([both, save(2, 9000), focus(1)])
+        self.stored([focus(2, 5)])
+        done = self.back([both, save(2, 9000), focus(1), focus(2, 5)], written=[DAY])
+        self.assertEqual(done.problems, [])
+        purged.mark(self.journal, OTHER, unassigned={}, sizes=(0, 0), projects=[])
+        again = importer.export(self.setup(), self.dir / "again")
+        self.assertEqual(sum(save_count(e["payload"]) for e in self.lines(again)
+                             if e["type"] == "FILE_CHANGE"), 2)
+
+    def test_counts_that_do_not_fit_lose_nothing_and_are_named(self) -> None:
+        self.day_file(self.sample())
+        self.run_import()
+        self.file.unlink()
+        out = importer.export(self.setup(), self.dir / "one").written[0]
+        lines = store.read_day(out)[0]
+        line = next(e for e in lines if e["payload"].get("saves") == 2
+                    and not e["payload"].get("folder"))
+        line["payload"].update(saves=9, actions={"modified": 9}, until=line["ts_wall"])
+        self.file.write_text("".join(json.dumps(e) + "\n" for e in lines), "utf-8")
+        done = importer.export(self.setup(), self.dir / "two")
+        self.assertIn("counted twice", "".join(done.problems))
+        self.assertGreaterEqual(sum(save_count(e["payload"]) for e in self.lines(done)
+                                    if e["payload"].get("path", "").endswith("app.py")), 11)
+
+    def test_a_second_export_gives_the_same(self) -> None:
+        old, new = self.sample(), [focus(3, 9000), save(7, 65), save(8, 9000)]
+        self.day_file(old)
+        self.stored(new)
+        first = self.back(old + new, written=[DAY])
+        shutil.copy(first.written[0], self.file)
+        second = self.back(old + new, written=[DAY], name="second")
+        self.assertEqual(plain(self.lines(second)), plain(self.lines(first)))
+        self.assertEqual(second.problems, [])
+        self.assertEqual(self.run_import().failed, [])      # now the file is whole
+        self.back(old + new, written=[], name="third")
+
+    def test_a_whole_day_is_left_in_its_file(self) -> None:
+        events = [*self.sample(), window(9, 95, "Holiday plans"), no_id(focus(10, 99))]
+        self.day_file(events)
+        self.run_import()
+        self.assertEqual(importer.export(self.setup(), self.dir / "a"), importer.Exported())
+        self.append(*captured([focus(11, 100)]))            # the file may have more
+        self.assertEqual(importer.export(self.setup(), self.dir / "b"), importer.Exported())
+        self.stored([save(12, 61)])                         # but not less
+        self.assertEqual(len(importer.export(self.setup(), self.dir / "c").written), 1)
 
 
 class OddLines(Faults):
@@ -572,6 +1009,7 @@ class WholeEvent(OnlyGoodCopy):
     def test_exported_lines_are_compared_by_action_too(self) -> None:
         self.day_file([save(2, 5), save(3, 8)])
         self.run_import(now=datetime.fromisoformat(at(0)))
+        self.file.unlink()
         out = self.dir / "back"
         importer.export(self.setup(), out)
         shutil.copyfile(out / self.file.name, self.file)
@@ -611,9 +1049,60 @@ class WholeEvent(OnlyGoodCopy):
             self.assertEqual(self.one(result, "20260625").differences["clashes"], clashes)
             self.assertEqual(other in importer.old_files(self.setup()).days, not clashes)
 
+    def test_a_save_counted_for_another_one_is_named(self) -> None:
+        there = save(1, 0)
+        for case, ev in (("path", save(1, 0, "~/work/throughlog/other.py")),
+                         ("time", save(1, 3000)),
+                         ("near", save(1, 3)),
+                         ("action", {**there, "payload": {**there["payload"],
+                                                          "action": "deleted"}}),
+                         ("folder", save(1, 0, REPO + "/build/a.o", generated=True))):
+            with self.subTest(case):
+                self.stored([there])
+                self.day_file([ev, focus(3, 20)])
+                seen = self.one(importer.preview(self.setup()))
+                result = self.run_import()
+                day = self.one(result)
+                self.assertEqual(seen, day)
+                self.assertEqual((day.problem, day.new, day.known, day.differences["clashes"],
+                                  day.differences["saves"], day.clash_lines),
+                                 ("", 1, 0, 1, 0, [1]))
+                self.assertIn(f"{DAY}: line 1 ",
+                              "\n".join(importer.sentences(result, done=True)))
+                self.assertIn("one id", importer.old_files(self.setup()).kept[self.file.name])
+                self.start_again()
+
+    def test_a_save_in_two_day_files_is_named_unless_it_is_the_same(self) -> None:
+        other = self.events_dir / "20260625.jsonl"
+        for ev, clashes in ((save(1, 0), 0), (save(1, 86400), 1)):
+            with self.subTest(clashes):
+                self.day_file([save(1, 0), save(2, 5)])
+                other.write_text(json.dumps(captured([ev])[0]) + "\n", "utf-8")
+                result = self.run_import()
+                self.assertEqual(self.one(result).clash_lines, [])
+                self.assertEqual(self.one(result, "20260625").clash_lines, [1] * clashes)
+                self.assertEqual(self.one(result, "20260625").known, 1 - clashes)
+                self.start_again()
+
+    def test_a_save_that_is_counted_is_no_clash(self) -> None:
+        events = [save(1, 0), save(2, 5), save(3, 3000), save(4, 9, "~/work/throughlog/b.py"),
+                  save(5, 7, REPO + "/build/a.o", generated=True), save(6, 9000)]
+        self.stored(events[:4])
+        self.day_file(events)
+        day = self.one(self.run_import())
+        self.assertEqual((day.problem, day.known, day.new, day.clash_lines), ("", 4, 2, []))
+        (self.dir / store.IMPORT_RECORD).unlink()
+        self.assertEqual(self.one(self.run_import()).known, 6)
+        self.assertEqual(importer.old_files(self.setup()).days, [self.file])
+
+    def start_again(self) -> None:
+        for p in [*self.dir.glob("throughlog.db*"), *self.dir.rglob("import_record.json")]:
+            p.unlink()
+
     def test_a_wrong_record_fails_the_day_at_the_import(self) -> None:
-        self.day_file([window(1, 0, "throughlog one"), focus(2, 5)])
-        self.stored([{**window(1, 0, "throughlog one"), "payload": {}}])
+        one = window(1, 0, "throughlog one")        # one receipt time: an earlier one would win
+        self.day_file([one, focus(2, 5)])
+        self.stored([{**one, "payload": {}}])
         self.assertIn("different", self.one(self.run_import()).problem)
         with store.Captured(self.events_dir) as captured_days:
             self.assertIsNone(captured_days.imported(DAY))
