@@ -300,6 +300,16 @@ def read_record(folder: Path | str) -> dict[str, Any]:
     return safejson.read_object(Path(folder) / IMPORT_RECORD) or {}
 
 
+def _record(setup: Setup, folder: Path | None = None) -> dict[str, Any]:
+    folder = folder or setup.data
+    other = setup.journal if folder == setup.data else setup.data
+    try:
+        return read_record(folder)
+    except safejson.UnreadableFile as exc:
+        raise Refused(f"{folder / IMPORT_RECORD} is damaged. It says which days are in the "
+                      f"database. Copy {other / IMPORT_RECORD} over it and try again.") from exc
+
+
 def _days(record: dict[str, Any]) -> dict[str, Any]:
     days = record.get("days")
     return days if isinstance(days, dict) else {}
@@ -489,7 +499,7 @@ def preview(setup: Setup) -> Result:
     """What ``run`` would do. Writes nothing."""
     _check_setup(setup)
     deleted = _ask_deleted(setup)
-    entries = _days(read_record(setup.data))
+    entries = _days(_record(setup))
     paths, others = day_files(setup.events)
     out = Result(other_files=others)
     db = _reader(setup)
@@ -550,9 +560,9 @@ def run(setup: Setup, *, say: Callable[[str], None] = lambda text: None) -> Resu
 
 
 def _run(setup: Setup, say: Callable[[str], None]) -> Result:
-    record = read_record(setup.data)
+    record = _record(setup)
     if not record:                      # the copy in the journal outlives a lost data/
-        record = {"version": 1, "switched": read_record(setup.journal).get("switched")
+        record = {"version": 1, "switched": _record(setup, setup.journal).get("switched")
                   or setup.now.isoformat(timespec="seconds")}
     record["days"] = _days(record)
     record["unverified"] = {}
@@ -817,7 +827,7 @@ def old_files(setup: Setup) -> OldFiles:
     """What could be deleted once the owner trusts the database: every line of a day file
     is looked up in it first. Deletes nothing."""
     out = OldFiles()
-    entries = _days(read_record(setup.data))
+    entries = _days(_record(setup))
     today = datetime.now().strftime("%Y%m%d")
     db = _reader(setup)
     try:
@@ -866,7 +876,7 @@ def delete_old(setup: Setup, paths: Iterable[Path]) -> tuple[list[Path], list[st
     changed since the question."""
     days, backups = set(day_files(setup.events)[0]), set(_backups(setup))
     today = datetime.now().strftime("%Y%m%d")
-    record = read_record(setup.data)
+    record = _record(setup)
     done, problems = [], []
     db = _reader(setup)
     try:

@@ -877,23 +877,32 @@ def apply_forget(events_dir: Path | str, criteria: Criteria, *,
     return out
 
 
-def format_outcome(outcome: ForgetOutcome, plan: ForgetPlan) -> str:
+def format_outcome(outcome: ForgetOutcome, plan: ForgetPlan,
+                   still: Iterable[str] = ()) -> str:
+    """``still`` names the changed days whose journal section no ordinary run writes again,
+    because the day can no longer be read completely."""
     out = [f"[tl] forgot {outcome.removed} event(s); "
            f"{outcome.files_rewritten} file(s) rewritten, "
            f"{outcome.files_deleted} removed, "
            f"{outcome.sidecars_removed} diff sidecar(s) deleted."]
     if outcome.reports_removed:
         out.append(f"[tl] {outcome.reports_removed} processed agent report(s) deleted.")
-    days = sorted({d.date for d in plan.days})
+    still = sorted(still)
+    if still:
+        out.append("[tl] NOT forgotten in the journal: it still has the text for the day(s) "
+                   "below. They can no longer be read completely, so an ordinary run leaves "
+                   "them as they are. This writes one again from what can be read; it says "
+                   "what is lost and asks first:")
+        out += [f"       python -m throughlog.cli synthesize --date {d} --rebuild-partial"
+                for d in still]
+    days = sorted({d.date for d in plan.days} - set(still))
     if days:
         # Say this plainly. The journal is derived from these events but is not
         # rewritten here, and a "forget" that leaves the text in archive.md would be
         # a false assurance rather than a partial one.
-        shown = " ".join(f"--date {d}" for d in days[:3])
         out.append("[tl] journal/ is not rewritten by this command. Re-synthesize the "
                    "affected day(s) to rebuild their deterministic archive sections:")
-        out.append(f"       python -m throughlog.cli synthesize {shown}"
-                   + (" …" if len(days) > 3 else ""))
+        out += [f"       python -m throughlog.cli synthesize --date {d}" for d in days]
         out.append("[tl] LLM prose already written (overview.md, entries/) is not "
                    "regenerated without a key — check it if it may mention this.")
     if outcome.damaged_kept:

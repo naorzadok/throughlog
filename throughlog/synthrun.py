@@ -261,11 +261,12 @@ def model_problems(run: Any, client: Any) -> tuple[int, str | None]:
     Two sources, because neither sees everything: the client counts calls the provider
     never answered, and only the writer knows about an answer that arrived unusable
     (empty, an echo of the prompt, a day left out). They overlap, so the larger of the
-    two is reported rather than a sum that counts one failure twice."""
-    from throughlog.daystatus import clean_reason
+    two is reported rather than a sum that counts one failure twice. A day that could not
+    be read completely is a problem of the store and says nothing about the model."""
+    from throughlog.daystatus import PARTLY_READ, clean_reason
     if client is None:
         return 0, None                      # no model is a choice, not a failure
-    problems = list(getattr(run, "problems", None) or [])
+    problems = [p for p in getattr(run, "problems", None) or [] if PARTLY_READ not in p]
     try:
         degraded = int(client.metrics_summary()["degraded"])
     except (AttributeError, KeyError, TypeError, ValueError):

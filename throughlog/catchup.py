@@ -100,7 +100,9 @@ def owed(records: dict[str, dict[str, Any]], sizes: dict[str, int], *,
     for day, size in sizes.items():
         rec = records.get(day)
         status = daystatus.current_status(rec, size)
-        if status == daystatus.OUTDATED or not rec:
+        if status == daystatus.OUTDATED or not rec \
+                or rec.get("reason") == daystatus.PARTLY_READ:
+            # The last needs a day that can be read, not a model.
             out.append(day)
         elif has_model and (
                 status in (daystatus.PENDING, daystatus.FAILED)
@@ -161,6 +163,7 @@ def run(files: dict[str, Path], *, journal_dir: Path, client: Any, options: Any,
         for name in ("days_written", "days_skipped", "days_failed", "days_facts_only"):
             setattr(total, name, getattr(total, name) + getattr(got, name))
         total.problems.extend(got.problems)
+        total.partial.extend(got.partial)
         if not got.projects:
             continue                          # nothing tracked that day: costs no slot
         used += 1

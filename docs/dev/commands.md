@@ -25,6 +25,7 @@ python -m throughlog.cli synthesize --days 22 --redo       # rewrite 22 days, ig
 python -m throughlog.cli synthesize --all                  # every day on disk (expensive)
 python -m throughlog.cli synthesize --replay --no-llm      # deterministic; uses the demo day if there is no corpus
 python -m throughlog.cli synthesize --date 20260506        # data/events/<date>.jsonl
+python -m throughlog.cli synthesize --date 20260506 --rebuild-partial   # a day that can only be read in part; asks first
 python -m throughlog.cli synthesize --events path/to/log.jsonl
 # What the last run did (also in the dashboard control bar):
 #   data/synth_status.json and data/synthesize.log

@@ -7,7 +7,7 @@ what a model is sent. The rule is applied on reading only. The events, `archive.
 entries and the day shapes keep their durations, also when a day is written again: the raw
 events age out, and then the journal has the only copy, which a later stage may need.
 
-A leaf: it reads the import record and nothing else.
+A leaf: it reads the import record and nothing else, for itself and for `store.py`.
 """
 
 from __future__ import annotations
@@ -32,11 +32,32 @@ _TIMED_LINE = re.compile(r"(?m)^- (\d\d:\d\d) .*$")
 _SECONDS = re.compile(r"\(\d+s(?=[,)])")
 
 
-def until(folder: Path | str) -> datetime | None:
-    """When the first import began, from the record in ``folder``; ``None`` without one, or
-    with one that cannot be read."""
+def read_record(folder: Path | str) -> dict[str, Any]:
+    """The import record of a data or journal folder, ``{}`` when it has none. The other
+    folder's copy stands in for a damaged one; raises ``UnreadableFile`` or ``OSError`` when
+    that is no use either. The other folder is looked for where it is by default, ``data``
+    and ``journal`` side by side, or the journal inside the data: this has no settings to
+    ask, so the copy in a journal kept elsewhere is not found."""
+    folder = Path(folder)
     try:
-        record = safejson.read_object(Path(folder) / IMPORT_RECORD) or {}
+        return safejson.read_object(folder / IMPORT_RECORD) or {}
+    except (OSError, ValueError):
+        others = [folder.parent / "data", folder.parent] if folder.name == "journal" else \
+            [folder.parent / "journal", folder / "journal"]
+        for other in others:
+            try:
+                if record := safejson.read_object(other / IMPORT_RECORD):
+                    return record
+            except (OSError, ValueError):
+                pass
+        raise
+
+
+def until(folder: Path | str) -> datetime | None:
+    """When the first import began, by the record of ``folder``; ``None`` without one, or
+    when neither copy of it can be read."""
+    try:
+        record = read_record(folder)
         return datetime.fromisoformat(record.get("switched") or "").astimezone()
     except (OSError, ValueError, TypeError, AttributeError):
         return None

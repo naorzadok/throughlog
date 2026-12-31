@@ -9,7 +9,8 @@ record, and what a run says about itself is worked out from the days it touched.
 * ``facts only`` — saved from the events alone, and that is all this configuration
                    asked for (no model, entries off, nothing on a tracked project)
 * ``written``    — every project active that day has a real entry
-* ``failed``     — an entry was attempted and the model did not deliver
+* ``failed``     — an entry was attempted and the model did not deliver, or only a part
+                   of the day could be read
 * ``outdated``   — more was captured after the record was made. Never stored: it is a
                    comparison with the day file, so it is worked out on reading
 
@@ -39,6 +40,7 @@ NO_MODEL = "no model configured"
 ENTRIES_OFF = "daily entries are switched off"
 NO_ACTIVITY = "no tracked project activity"
 DELETED_RAW = "its captured events were deleted"
+PARTLY_READ = "its captured events could not be read completely"
 NOT_DUE = "waiting for the project's scheduled day"
 
 MAX_REASON_CHARS = 200

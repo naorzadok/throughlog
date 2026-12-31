@@ -75,14 +75,16 @@ class DatabaseFails(Faults):
         self.synth()
         before = self.written()
         self.assertEqual(len(before), 2)
+        status = daystatus.load(self.journal)[DAY]["status"]
         importer.delete_old(self.setup(), importer.old_files(self.setup()).days)
         self.append(window(3, 9, "throughlog late"))
         with self.unreadable():
             result = self.synth()
         self.assertEqual(self.written(), before)
         self.assertIn(LABEL, "\n".join(result.problems))
-        status = daystatus.load(self.journal)[DAY]
-        self.assertEqual(status["status"], daystatus.FAILED)
+        self.assertEqual(result.partial, [DAY])
+        # What was written is still there; ``test_partly_read`` has the day staying owed.
+        self.assertEqual(daystatus.load(self.journal)[DAY]["status"], status)
         self.synth()                                    # readable again: caught up
         self.assertIn("throughlog late", "".join(self.written().values()))
         self.assertNotEqual(daystatus.load(self.journal)[DAY]["status"], daystatus.FAILED)

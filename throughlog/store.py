@@ -49,7 +49,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, NamedTuple
 
-from throughlog import ownerfile, safejson
+from throughlog import oldtime, ownerfile, safejson
 from throughlog.generated import is_noise_event
 from throughlog.oldtime import IMPORT_RECORD
 from throughlog.privacy import titles
@@ -1550,10 +1550,11 @@ class Captured:
             return None
 
     def _entry(self, day: str) -> dict[str, Any] | None:
-        """What the import record says of a day, whatever the database says."""
+        """What the import record says of a day, whatever the database says. The copy in
+        the journal is used when the one in ``data/`` is damaged."""
         if self._record is None:
             try:
-                self._record = safejson.read_object(self.events_dir.parent / IMPORT_RECORD) or {}
+                self._record = oldtime.read_record(self.events_dir.parent)
             except (OSError, ValueError):
                 self._record, self._record_lost = {}, True
         days = self._record.get("days")
@@ -1568,19 +1569,29 @@ class Captured:
         entry = self._entry(day) if self._db is not None else None
         return entry if entry and self._ask(lambda db: db.is_imported(day)) else None
 
-    def _file_is_short(self, path: Path | str, day: str) -> bool:
-        """Whether a day file, without the database, is less than what was captured: the
-        old file was deleted after its import, and what is there came later."""
+    def _what_is_short(self, path: Path | str, day: str, answered: bool) -> str:
+        """Why a day file that is read without the imported part may be less than what was
+        captured, or "": its old file was deleted after the import, and what is there came
+        later. Without any import record only a database that does not answer
+        (``answered``) leaves that open; one that does has shown what it holds."""
         if database_beside(self.events_dir) is None:
-            return False
+            return ""
         entry = self._entry(day)
+        name = Path(path).name
         if entry is None:
-            return self._record_lost
+            return "" if answered or not self._record_lost else (
+                f"{IMPORT_RECORD} cannot be read either, so {name} may be only a part of "
+                "its day")
         try:
-            size = Path(path).stat().st_size
+            whole = not entry.get("file_deleted") and \
+                Path(path).stat().st_size >= entry["size"]
         except OSError:
-            return True
-        return bool(entry.get("file_deleted")) or size < entry["size"]
+            whole = False
+        if whole:
+            return ""
+        return f"{name} is only a part of its day, and the database with the rest " + (
+            "is missing" if self._db is None else
+            "does not have that day" if answered else "cannot be read")
 
     def _made_up_for(self, path: Path | str, end: int, day: str, rows: DayRows,
                      known: Known) -> tuple[list[dict[str, Any]], Known]:
@@ -1624,7 +1635,13 @@ class Captured:
     def paths(self) -> list[Path]:
         """Every day there is, oldest first, as the path of its day file."""
         found = set(self.events_dir.glob("*.jsonl"))
-        found |= {self.events_dir / f"{day}.jsonl" for day in self._ask(Database.days) or []}
+        days = self._ask(Database.days)
+        if days is None and database_beside(self.events_dir) is not None:
+            # No answer: a day whose old file is gone must not vanish without a word.
+            self._entry("")
+            listed = (self._record or {}).get("days")
+            days = [d for d in listed if self._entry(d)] if isinstance(listed, dict) else []
+        found |= {self.events_dir / f"{day}.jsonl" for day in days or []}
         return sorted(found)
 
     def texts(self, path: Path | str) -> list[tuple[str, dict[str, Any] | None]]:
@@ -1632,7 +1649,8 @@ class Captured:
         return self._ask(lambda db: list(db.texts(Path(path).stem))) or []
 
     def read(self, path: Path | str) -> tuple[list[dict[str, Any]], int]:
-        """``(events, damaged count)`` for one day. ``OSError`` when nothing holds it."""
+        """``(events, damaged count)`` for one day. ``OSError`` when nothing holds it, or
+        nothing that can be read; then the day is in ``incomplete`` too."""
         day = Path(path).stem
         lines: list[dict[str, Any]] = []
         damaged, missing, entry = 0, None, None
@@ -1645,12 +1663,13 @@ class Captured:
         if held is None and entry and entry["read"] and missing is None:
             lines, damaged = read_day(path)     # the database fails: all the file has
         rows, known = held or (DayRows([], {}, {}), Known({}, set(), set()))
-        if (held is None or entry is None) and self._file_is_short(path, day):
-            self.incomplete.add(day)
-            self.problem = self.problem or (
-                f"{Path(path).name} is only a part of its day, and the database with the "
-                "rest is missing")
+        if held is None or entry is None:
+            if short := self._what_is_short(path, day, held is not None):
+                self.incomplete.add(day)
+                self.problem = f"{self.problem}. {short}" if self.problem else short
         if missing is not None:
+            if held is None and self._db is not None:
+                self.incomplete.add(day)        # it may well be in there
             if rows.empty:
                 raise missing
             if not isinstance(missing, FileNotFoundError):

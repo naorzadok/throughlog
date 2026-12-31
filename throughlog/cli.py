@@ -242,7 +242,8 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
                  use_commit_bodies: bool = True,
                  day_sizes: dict[str, int] | None = None,
                  catch_up: bool = False,
-                 incomplete: set[str] | None = None
+                 incomplete: set[str] | None = None,
+                 rebuild: set[str] | None = None
                  ) -> synthesize.SynthesisRun:
     """Phase 0 (mark build output) then Phase 1 (categorize) then Phase 2 (synthesize).
 
@@ -254,12 +255,14 @@ def run_pipeline(events: list[NormalizedEvent], projects: list[dict[str, Any]], 
     this run, in memory only. The gate stops new ones being stored; this stops the
     ones stored earlier from still being sent to the model.
 
-    ``incomplete`` names the days ``gather_events`` could only read in part.
+    ``incomplete`` names the days ``gather_events`` could only read in part, and
+    ``rebuild`` those the owner asked to have written again all the same.
     """
     attribute(events, projects, client=client, use_commit_bodies=use_commit_bodies)
     return synthesize.run(events, projects, journal_dir=journal_dir,
                           client=client, today=today, options=options,
-                          day_sizes=day_sizes, catch_up=catch_up, incomplete=incomplete)
+                          day_sizes=day_sizes, catch_up=catch_up, incomplete=incomplete,
+                          rebuild=rebuild)
 
 
 def attribute(events: list[NormalizedEvent], projects: list[dict[str, Any]], *,
@@ -348,11 +351,88 @@ def _keep_day_results(ddir: Path, journal_dir: Path, say: Any) -> None:
         say(f"[tl] day results were not saved to the database: {exc}")
 
 
+def _label(day: str) -> str:
+    return f"{day[:4]}-{day[4:6]}-{day[6:]}"
+
+
+def _kept_by_journal(events_dir: Path, journal_dir: Path, day: str) -> tuple[list[str], str]:
+    """The projects whose journal keeps its section of ``day`` because the day cannot be
+    read completely, and what can be read of it, in words. No project when it can."""
+    notes: list[str] = []
+    count = damaged = 0
+    with store.Captured(events_dir) as captured:
+        try:
+            events, damaged = captured.read(events_dir / f"{day}.jsonl")
+            count = len(events)
+        except OSError:
+            pass
+        if day not in captured.incomplete:
+            return [], ""
+        if captured.problem:
+            notes.append(captured.problem)
+    held = synthesize.held_back(journal_dir, {day})
+    return sorted(held), ". ".join(
+        [f"{count} event(s) can be read, {damaged} record(s) are damaged", *notes])
+
+
+def _may_rebuild(args: argparse.Namespace, cfg: dict[str, Any],
+                 journal_dir: Path) -> tuple[set[str], int | None]:
+    """``--rebuild-partial``: the day to write again from a part of it, or the exit code to
+    stop with. Says what will be lost and asks every time, so there is no ``--yes``."""
+    from throughlog import purged
+    day = str(args.date or "")
+    if not (len(day) == 8 and day.isdigit()):
+        print("[tl] --rebuild-partial is for one named day: add --date YYYYMMDD.")
+        return set(), 2
+    try:
+        deleted = day in purged.days(journal_dir)
+    except purged.Unknown as exc:
+        print(f"[tl] the list of deleted days could not be read, so {_label(day)} is left "
+              f"as it is: {exc}")
+        return set(), 2
+    if deleted:
+        print(f"[tl] the captured events of {_label(day)} were deleted. Its journal is the "
+              "only record left and is not written again.")
+        return set(), 2
+    projects, readable = _kept_by_journal(data_dir(cfg) / "events", journal_dir, day)
+    if not projects:
+        print(f"[tl] nothing the journal has of {_label(day)} would be lost: an ordinary run.")
+        return set(), None
+    print(f"[tl] {_label(day)} cannot be read completely: {readable}.\n"
+          f"[tl] Its section in archive.md will be replaced for: {', '.join(projects)}.\n"
+          "[tl] What only the unreadable records held is then lost from the journal too, "
+          "for good. If you can restore the database from a backup, do that first.\n"
+          "[tl] The day's entries/ are only written again by a working model. The overview, "
+          "daily.md and the weekly and monthly summaries are not changed. Any of them may "
+          "still mention what you forgot.")
+    if not _agreed(f"[tl] write {_label(day)} again from what can be read?", False):
+        print("[tl] cancelled: the journal was not changed.")
+        return set(), 1
+    return {day}, None
+
+
+def _day_entries(journal_dir: Path, day: str) -> dict[str, str]:
+    """``{file: text}`` of the entries the journal has for one day."""
+    out = {}
+    for path in sorted(journal_dir.glob("project_*/entries/*.md")):
+        for label, chunk in synthesize._iter_dated_sections(path.read_text(encoding="utf-8")):
+            if label == _label(day):
+                out[path.relative_to(journal_dir).as_posix()] = chunk
+    return out
+
+
 def cmd_synthesize(args: argparse.Namespace) -> int:
     from throughlog import synthrun
 
     cfg = load_config() if (BASE_DIR / "config.json").exists() else {}
     ddir = data_dir(cfg)
+    journal_dir = Path(args.journal_dir) if args.journal_dir \
+        else BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
+    rebuild: set[str] = set()
+    if args.rebuild_partial:
+        rebuild, stop = _may_rebuild(args, cfg, journal_dir)
+        if stop is not None:
+            return stop
 
     # Everything this command says goes to `data/synthesize.log` as well as stdout.
     # Under `pythonw` — which is how all three automatic triggers launch it —
@@ -409,12 +489,10 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         sizes = daystatus.day_sizes(sources)
         events = gather_events(sources, partial)
 
-    if not events:
+    if not events and not partial:
         say(f"[tl] sources had no events: {[str(s) for s in sources]}")
         return finish(1, "sources had no events")
 
-    journal_dir = Path(args.journal_dir) if args.journal_dir \
-        else BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
     today = args.today or date.today().isoformat()
     client = build_client(cfg, enable=not args.no_llm)
 
@@ -428,6 +506,8 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         options = replace(options, skip_unchanged=args.skip_unchanged)
     if getattr(args, "redo", False):            # --redo ignores the per-day watermark
         options = replace(options, redo=True, skip_unchanged=False)
+    if rebuild:                                 # that day only, whatever else was asked
+        options = replace(options, redo=False, skip_unchanged=False)
 
     batch = options.entry_batch
     if batch != "day" and options.max_input_tokens > 0:
@@ -439,10 +519,12 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         f"skip_unchanged={'on' if options.skip_unchanged else 'off'}"
         f"{', redo' if options.redo else ''})")
     try:
+        entries = {d: _day_entries(journal_dir, d) for d in rebuild}
         res = run_pipeline(events, projects, journal_dir=journal_dir,
                            client=client, today=today, options=options,
                            use_commit_bodies=diff_policy_from(cfg, projects).commit_body,
-                           day_sizes=sizes or None, incomplete=partial)
+                           day_sizes=sizes or None, incomplete=partial,
+                           rebuild=rebuild, catch_up=bool(rebuild))
     except Exception as exc:                    # noqa: BLE001 — must not vanish silently
         import traceback
         say(f"[tl] FAILED: {exc.__class__.__name__}: {exc}")
@@ -463,7 +545,16 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
     if not (args.events or args.replay or args.journal_dir):
         _keep_day_results(ddir, journal_dir, say)
     say(f"[tl] days: {res.days_written} written, {res.days_facts_only} saved as facts only, "
-        f"{res.days_failed} failed, {res.days_skipped} already current")
+        f"{res.days_failed} failed, {res.days_skipped} already current"
+        + (f", {len(res.partial)} not read completely" if res.partial else ""))
+    for problem in res.problems:
+        if daystatus.PARTLY_READ in problem:
+            say(f"[tl] {problem}.")
+    for day, before in entries.items():
+        for name, text in _day_entries(journal_dir, day).items():
+            if before.get(name) == text:
+                say(f"[tl] {name}: the entry of {_label(day)} was not written again. Change "
+                    "it by hand if it holds something you forgot.")
     if res.summaries:
         say(f"[tl] period summaries: {', '.join(res.summaries)}")
     if res.summary_error:
@@ -717,13 +808,16 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     for day in sorted(days):
         partial: set[str] = set()
         events = gather_events([events_dir / f"{day}.jsonl"], partial)
-        if not events:
+        if not events and not partial:
             continue
         today = f"{day[:4]}-{day[4:6]}-{day[6:8]}" if len(day) == 8 else day
-        run_pipeline(events, projects, journal_dir=journal_dir,
-                     client=client, today=today, options=options,
-                     use_commit_bodies=diff_policy_from(cfg, projects).commit_body,
-                     incomplete=partial)
+        res = run_pipeline(events, projects, journal_dir=journal_dir,
+                           client=client, today=today, options=options,
+                           use_commit_bodies=diff_policy_from(cfg, projects).commit_body,
+                           incomplete=partial)
+        for problem in res.problems:
+            if daystatus.PARTLY_READ in problem:
+                print(f"  {problem}.")
         hit = sum(1 for e in events
                   if e.attribution and e.attribution.project_id in
                   {p.get("id") for p in targets})
@@ -825,8 +919,12 @@ def cmd_forget(args: argparse.Namespace) -> int:
             return 1
 
     outcome = forgetmod.apply_forget(events_dir, criteria, diffs_dir=ddir / "diffs")
-    print(forgetmod.format_outcome(outcome, plan))
-    return 0 if not outcome.errors else 1
+    # Asked after the removal: these days keep their journal section, forgotten text and all.
+    journal_dir = BASE_DIR / cfg.get("paths", {}).get("journal_dir", "journal")
+    still = [d for d in sorted({p.date for p in plan.days})
+             if _kept_by_journal(events_dir, journal_dir, d)[0]]
+    print(forgetmod.format_outcome(outcome, plan, still))
+    return 0 if not outcome.errors and not still else 1
 
 
 def _import_setup(args: argparse.Namespace) -> Any:
@@ -1823,6 +1921,9 @@ def build_parser() -> argparse.ArgumentParser:
     syn.add_argument("--redo", action="store_true",
                      help="re-write days the watermark already covers (use after "
                           "improving prompts, or to repair a journal)")
+    syn.add_argument("--rebuild-partial", action="store_true",
+                     help="with --date: write that day again although only a part of it can "
+                          "be read. Says what is lost and asks first")
     syn.add_argument("--journal-dir", help="output directory (default: config paths.journal_dir)")
     syn.add_argument("--today", metavar="YYYY-MM-DD", help="date label for this run")
     syn.add_argument("--no-llm", action="store_true",
